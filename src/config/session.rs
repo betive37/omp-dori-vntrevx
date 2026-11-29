@@ -129,6 +129,8 @@ pub(crate) struct LeadSettings {
     pub(crate) idle_sleep: Option<Duration>,
     /// Who takes the owner's messages in a lane's thread.
     pub(crate) lane_threads: LaneThreads,
+    /// How the lead answers owner messages (DISC-OUT req. 21).
+    pub(crate) answers: Answers,
 }
 
 /// `[lead] lane_threads`: who takes the owner's messages in a lane's thread.
@@ -149,6 +151,28 @@ fn lane_threads(errors: &mut Vec<ConfigError>, l: &mut Section<'_>) -> LaneThrea
         Some(_) => {
             errors.push(l.error("lane_threads", "expected lane or lead"));
             LaneThreads::Lane
+        }
+    }
+}
+
+/// `[lead] answers`: who posts the lead's answer to an owner message.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Answers {
+    /// The hub posts the final message of the turn the request started.
+    #[default]
+    Final,
+    /// Only what the lead posts with its tool's `answer` operation; final messages are not posted.
+    Tool,
+}
+
+/// `[lead] answers`: `final` (the default) or `tool`.
+fn answers(errors: &mut Vec<ConfigError>, l: &mut Section<'_>) -> Answers {
+    match l.string(errors, "answers") {
+        None | Some("final") => Answers::Final,
+        Some("tool") => Answers::Tool,
+        Some(_) => {
+            errors.push(l.error("answers", "expected final or tool"));
+            Answers::Final
         }
     }
 }
@@ -240,6 +264,7 @@ fn idle_sleep(errors: &mut Vec<ConfigError>, l: &mut Section<'_>) -> Option<Dura
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn parse(
     errors: &mut Vec<ConfigError>,
     root: &mut Section<'_>,
@@ -306,6 +331,7 @@ pub(super) fn parse(
         let autostart = l.bool(errors, "autostart").unwrap_or(true);
         let idle_sleep = idle_sleep(errors, &mut l);
         let lane_threads = lane_threads(errors, &mut l);
+        let answers = answers(errors, &mut l);
         l.finish(errors);
         if let Some(model) = model.filter(|m| model_selector(m)) {
             *lead = Some(LeadSettings {
@@ -317,6 +343,7 @@ pub(super) fn parse(
                 autostart,
                 idle_sleep,
                 lane_threads,
+                answers,
             });
         }
     }
@@ -385,6 +412,7 @@ mod tests {
         assert_eq!(config.sessions.cap, 4);
         assert_eq!(config.sessions.spend_phrases, ["top up"]);
         assert_eq!(config.lead.as_ref().unwrap().model, "p/m");
+        assert_eq!(config.lead.as_ref().unwrap().answers, Answers::Final);
         assert_eq!(config.fallback.chains["default"], ["p/n"]);
         assert_eq!(
             config.lead.as_ref().unwrap().lane_threads,
@@ -396,6 +424,9 @@ mod tests {
         assert!(
             crate::config::parse("[lead]\nmodel = \"p/m\"\nlane_threads = \"both\"\n").is_err()
         );
+        let tool = crate::config::parse("[lead]\nmodel = \"p/m\"\nanswers = \"tool\"\n").unwrap();
+        assert_eq!(tool.lead.unwrap().answers, Answers::Tool);
+        assert!(crate::config::parse("[lead]\nmodel = \"p/m\"\nanswers = \"auto\"\n").is_err());
         let errors = crate::config::parse(
             "[sessions]\ncap = 99\ncredentials = [\"CATALY_X\"]\n[lead]\nmodel = \"bad\"\n\
              [fallback]\non = \"never\"\n[fallback.chains]\ndefault = [\"x\"]\n",
