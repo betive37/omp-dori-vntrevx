@@ -275,6 +275,10 @@ pub(crate) struct Snapshot {
     pub(crate) model: Option<String>,
     pub(crate) requested_model: String,
     pub(crate) turn_started_ms: Option<i64>,
+    /// When the last turn was seen over. Delivery confirmation times a follow-up, which waited
+    /// behind the running turn, from there (`host::inbox`).
+    #[serde(skip)]
+    pub(crate) turn_ended_ms: Option<i64>,
     /// Fault or hold reason.
     pub(crate) reason: Option<String>,
     pub(crate) quota_blocked: Option<String>,
@@ -296,6 +300,17 @@ impl Snapshot {
         } else {
             None
         }
+    }
+
+    /// Whether a turn runs or waits on a dialog, as OMP's events and readbacks show it: a turn start
+    /// not read back as idle since (its readback may be stale meanwhile), a working readback, or an
+    /// open dialog. A fault or a stop ends it. A status that is merely not idle (a goal blocked by
+    /// its budget, no binding, no fresh readback) is none without one of these, however long.
+    pub(crate) fn in_turn(&self) -> bool {
+        self.stop.is_none()
+            && self.status != Status::Error
+            && (self.busy().is_some()
+                || (self.turn_started_ms.is_some() && self.status != Status::Idle))
     }
 }
 
