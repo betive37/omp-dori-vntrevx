@@ -756,7 +756,7 @@ async fn start<T: Runtime>(
             rx,
             env.config.clone(),
             |c| c.telegram.clone(),
-            &shared.kick,
+            &shared,
             shutdown,
         )
         .await

@@ -1744,11 +1744,12 @@ impl<R: Runtime> Lead<R> {
                             .with("reason", &reason),
                     );
                     if notify {
+                        let tool_answers = self.env.config.borrow().tool_answers();
                         let _ = self
                             .mailbox
                             .admit(&Message {
                                 sender: HUB_SENDER.into(),
-                                text: inbox::in_doubt_notice(LEAD, &rows, &reason),
+                                text: inbox::in_doubt_notice(LEAD, &rows, &reason, tool_answers),
                                 urgent: true,
                                 owner: false,
                                 identity: Some(inbox::in_doubt_identity(&delivery)),
