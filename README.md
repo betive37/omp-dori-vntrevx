@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="docs/cataly-portrait.webp" width="320" alt="Portrait of Cataly">
-</p>
-
 <h1 align="center">Cataly</h1>
 
 <p align="center">
