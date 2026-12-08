@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Advice from a ChatGPT Web model through web-gpt-agent (optional)
+
+- `docs/web-pro/` holds an OMP skill (`web-pro-advisor`) and the script it calls (`ask-web-pro`),
+  for owners with a ChatGPT plan that has a Pro-level model on the web. It asks that model
+  one question: the script makes a filtered copy of the files you name (refused names left out,
+  credential-looking values replaced) and stops; nothing is sent until the owner or a lead has
+  read the message and the files it would hand over and approved their digest (`review`,
+  `approve`), and a copy, files or a question that changed since need a new approval. It
+  then starts one work on that copy in an unmodified [web-gpt-agent](https://github.com/dbc-hbin/web-gpt-agent)
+  daemon, and prints the advice the model wrote into the work's checkpoint. It refuses to send unless the daemon is
+  read-only, approves no folder of yours and has multi-agent mode off, as far as that can be
+  told before the daemon has the question; your project folder is never approved and the copy
+  is deleted when the ask ends. One ask runs at a time, with a daily ceiling. The consulted
+  model can still list this daemon's earlier consultations, ChatGPT's own tools are not
+  narrowed, masking goes by shape and name only and is not complete (the approver reads the
+  copy), the script cannot tell who ran `approve`, and web-gpt-agent may add status or recovery
+  messages of its own to the chat; the README says what is and is not covered. It was run
+  against the real daemon with a scripted page, not against ChatGPT itself. Nothing in Cataly
+  changes; see `docs/web-pro/README.md` to install and connect it.
+
 ## 0.2.12 (2026-12-08)
 
 ### Upgrade notes
