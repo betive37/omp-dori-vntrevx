@@ -393,7 +393,7 @@ params! {
     /// Steering a message.
     STEER: "steer", Type::Flag, "steer the work session now instead of queueing the message", [Lead], false;
     /// How many lines to read.
-    COUNT: "count", Type::Int, "how many lines to read", [Lead], false;
+    COUNT: "count", Type::Int, "how many lines to read (work.read, docs.read) or matching lines to show (docs.search)", [Lead, Lane], false;
     /// A dialog.
     DIALOG: "dialog", Type::Text, "the dialog ID", [Lead], false;
     /// The answer to a dialog.
@@ -414,6 +414,12 @@ params! {
     WORK: "work", Type::Int, "worker.add: work sessions it runs at once, 1 to 8", [Lead], false;
     /// Resolve the worker through Tailscale.
     TAILSCALE: "tailscale", Type::Flag, "worker.add: resolve the host with tailscale ip", [Lead], false;
+    /// An embedded documentation page.
+    PAGE: "page", Type::Text, "docs.read, docs.search: a documentation page as docs.list names it", [Lead, Lane], false;
+    /// Where a page read starts.
+    FROM: "from", Type::Int, "docs.read: the first line to show (default 1)", [Lead, Lane], false;
+    /// What to search the documentation for.
+    QUERY: "query", Type::Text, "docs.search: words to find; lines holding more of them come first", [Lead, Lane], false;
     /// A saved reset.
     RESET: "reset", Type::Text, "omp.reset: the saved reset to spend, <provider>/<credential id> as listed", [Lead], false;
 }
@@ -472,6 +478,7 @@ mod tests {
     /// The files whose functions read a tool's input.
     const OP_FILES: &[&str] = &[
         "src/hub/tool.rs",
+        "src/hub/tool/docs.rs",
         "src/hub/owner.rs",
         "src/hub/persona.rs",
         "src/hub/streams.rs",
@@ -484,17 +491,22 @@ mod tests {
         "src/lanes/remote.rs",
     ];
 
-    /// The functions each tool's input enters through.
+    /// The functions each tool's input enters through. The bridge sends the `docs.*` ops of
+    /// both tools to `docs::call`.
     fn entries(tool: Tool) -> Vec<(&'static str, &'static str)> {
         match tool {
             Tool::Lead => vec![
                 ("src/hub/tool.rs", "call"),
+                ("src/hub/tool/docs.rs", "call"),
                 ("src/hub/streams.rs", "start"),
                 ("src/hub/timers.rs", "set"),
                 // The hub delegates lane operations across a receiver boundary.
                 ("src/lanes/mod.rs", "call"),
             ],
-            Tool::Lane => vec![("src/lanes/mod.rs", "lane_call")],
+            Tool::Lane => vec![
+                ("src/lanes/mod.rs", "lane_call"),
+                ("src/hub/tool/docs.rs", "call"),
+            ],
         }
     }
 

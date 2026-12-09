@@ -18,7 +18,7 @@ mod streams;
 pub(crate) mod supervisor;
 mod timers;
 mod to_lead;
-mod tool;
+pub(crate) mod tool;
 mod updater;
 #[cfg(feature = "voice")]
 pub(crate) mod voice;

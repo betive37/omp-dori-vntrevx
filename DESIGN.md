@@ -730,6 +730,7 @@ path. The values come from the specs; the main ones:
 | Job commands | per job (default 30 s, max 1 day) |
 | Bridge: connect / report tool / job tool / shell veto / stop gate | 1 s / 10 s / 60 s (longer for `answer`, `hub.restart.result`, `avatar.set`; a stopped turn ends the wait at once) / 2 s / 1 s |
 | Session file reads | header 64 KiB (1 MiB for reopen); replies start at retained request/search offsets or the last 8 MiB, searching the unread prefix within 2 s; delivery-marker search whole file within 10 s; over 64 MiB, only positive reply or marker evidence in the last 8 MiB is usable |
+| Documentation ops | `docs.read` 200 lines by default, at most 500 lines and 32 KiB for the whole answer (a longer line is cut and marked) / `docs.search` 20 lines by default, at most 100, each cut to 240 characters; out-of-range inputs are refused |
 | Release check / install downloads | 15 s, 1 MiB / connect 10 s, 120 s per asset, binary ≤ 128 MiB |
 
 ### 9.5 No panics
@@ -776,7 +777,9 @@ with the largest share is split out then, along a module line that already exist
 | Atomic owner-only file write | `sys::fs` | overlay, spill files, config setup, install |
 | Secret-shape masking | `sys::secrets` | backup scan, outbound posts, recall store, profile check |
 
-No `build.rs` beyond embedding the version and migrations. The extension's version constant is generated from
+No `build.rs` beyond embedding the version and migrations. Cataly's own documentation pages are embedded
+with an explicit `include_str!` list in `hub::tool::docs`; a test fails when a Markdown file under `docs/` is
+neither on that list nor on its exclusion list. The extension's version constant is generated from
 the Cargo manifest at release time (IR requirement 6).
 
 ### 10.2 Dependencies
@@ -879,6 +882,10 @@ one client connection with hello, heartbeat, reconnect and bounded buffer; forwa
 tools registered after hello with schemas and descriptions supplied by the hub: `cataly` for Cataly and
 `cataly_work` for work sessions. Each takes an `op` and typed arguments, so new operations need no bridge
 release. Call these tools directly, not through `bash`: inside OMP the tool name can shadow the CLI.
+Both tools carry the read-only `docs.list`, `docs.read` and `docs.search` ops over the documentation
+pages built into the binary (the configuration reference, the README, the product decisions and the
+principles), so a session reads the pages of the version that runs; `cataly docs` shows the same to
+the owner.
 The hello's `renamed_tools` capability selects those names. Without it, the hub advertises only
 `cataly_lead` or `cataly_lane` for the authenticated role, including after a session switch, so an
 older extension still executes its tool. Version-1 CLI wire method and status-area names stay stable.

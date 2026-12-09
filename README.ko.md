@@ -147,6 +147,7 @@ cataly setup
 | --- | --- |
 | `cataly status [영역]` | 허브 상태를 봅니다. `chat`, `work`, 메신저 이름, `voice`, `jobs`, `workers`, `stats`로 자세히 봅니다. |
 | `cataly health` | 아직 고칠 것과 고치는 방법을 알려줍니다. |
+| `cataly docs [페이지]`, `cataly docs search <단어>` | 설치된 버전의 문서를 봅니다. Cataly가 답할 때 읽는 것과 같은 페이지입니다. |
 | `cataly update` | 허브를 순서대로 멈추고(작업 중인 세션은 끊지 않습니다) 새 버전을 설치한 뒤 다시 띄워 돌던 세션을 이어갑니다(일시 정지한 세션은 그대로 둡니다). 새 버전이 응답하지 않으면 되돌립니다. |
 | `cataly rollback` | 이전 버전으로 돌아갑니다(`install.sh` 설치). |
 | `cataly service disable` 후 `cataly uninstall` | 서비스와 프로그램을 지웁니다. 설정(`~/.config/cataly`)과 상태(`~/.local/state/cataly`)는 남깁니다. |

@@ -158,6 +158,7 @@ limits of 30 minutes and 3 USD. Without a key, text chat still works. Use
 | --- | --- |
 | `cataly status [area]` | The hub at a glance; choose `chat`, `work`, a messenger, `voice`, `jobs`, `workers`, or `stats` for detail. |
 | `cataly health` | What still needs fixing, and how. |
+| `cataly docs [page]`, `cataly docs search <words>` | The documentation of the installed version, the same pages Cataly reads to answer you. |
 | `cataly update` | Stops the hub in order (a working session is never cut off), installs the new version, starts it again and resumes the sessions that were running (one you paused stays paused). If the new version does not answer, it goes back. |
 | `cataly rollback` | Steps back to the previous version (`install.sh` installs). |
 | `cataly service disable` then `cataly uninstall` | Removes the service and the program. Your configuration (`~/.config/cataly`) and state (`~/.local/state/cataly`) are kept. |

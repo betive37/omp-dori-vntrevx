@@ -131,6 +131,71 @@ fn status_stats_and_usage_errors() {
     hub.stop();
 }
 
+/// `cataly docs` reads the pages the binary carries with no hub and no home: the list, one page
+/// as it is, a search of several words in all pages or one, and a bad page or query refused as a
+/// usage error.
+#[test]
+fn docs_need_no_hub() {
+    let hub = TestHub::new("");
+    let homeless = |args: &[&str]| {
+        hub.command(args)
+            .env_remove("HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_RUNTIME_DIR")
+            .output()
+            .unwrap()
+    };
+    let list = homeless(&["docs"]);
+    assert!(list.status.success(), "{list:?}");
+    assert!(String::from_utf8_lossy(&list.stdout).contains("\n- config (docs/config.md, "));
+    let page = homeless(&["docs", "config"]);
+    let config =
+        std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/config.md"));
+    assert_eq!(page.stdout, config.unwrap());
+    for args in [
+        &["docs", "search", "idle_sleep", "wakes"][..],
+        &["docs", "search", "idle_sleep", "--page", "config"],
+    ] {
+        let found = homeless(args);
+        let text = String::from_utf8_lossy(&found.stdout);
+        assert!(found.status.success(), "{args:?}: {found:?}");
+        assert!(
+            text.lines()
+                .nth(1)
+                .is_some_and(|l| l.starts_with("config:")),
+            "{text}"
+        );
+    }
+    let flag = homeless(&["docs", "search", "--page", "config", "--", "--json"]);
+    let text = String::from_utf8_lossy(&flag.stdout);
+    assert!(flag.status.success(), "{flag:?}");
+    let hit = text.lines().nth(1).unwrap_or_default();
+    assert!(
+        hit.starts_with("config:") && hit.contains("--json"),
+        "{text}"
+    );
+    let long = "q".repeat(201);
+    for (args, needle) in [
+        (&["docs", "nope"][..], "no page nope; the pages are config"),
+        (
+            &["docs", "search", "idle", "--page", "nope"],
+            "no page nope",
+        ),
+        (
+            &["docs", "search", long.as_str()],
+            "query must be one line of 1 to 200 characters",
+        ),
+        (&["docs", "search", "a\nb"], "query must be one line"),
+        (&["docs", "search"], "needs <words...>"),
+    ] {
+        let refused = homeless(args);
+        assert_eq!(refused.status.code(), Some(2), "{args:?}");
+        let err = String::from_utf8_lossy(&refused.stderr);
+        assert!(err.contains(needle), "{args:?}: {err}");
+    }
+}
+
 /// Spellings 0.2.11 kept for two versions are refused as any unknown command, argument or flag
 /// is: a usage error that runs nothing.
 #[test]

@@ -36,6 +36,13 @@
   only records what is listed, as it does for levels. Nothing is stored that 0.2.11 or 0.2.12
   cannot read; a config that names the new event (a template or a route for it) is one they
   refuse, so take that line out before rolling back.
+- Cataly and its work sessions can read the documentation of the version that runs. Both tools
+  have `docs.list`, `docs.read` (page, from a line, a count of lines) and `docs.search` (words,
+  optionally in one page), read-only and bounded (at most 500 lines or 32 KiB an answer, 100
+  matching lines a search). The pages are the configuration reference, the README, the product
+  decisions and the design principles, built into the binary (109,510 bytes); `cataly docs
+  [page]` and `cataly docs search <words> [--page <page>]` show the same in a terminal, with no
+  hub needed. Cataly is told to search these before answering a question about itself.
 - `cataly status stats --json` shows where an answer's time goes, per relay (`discord_answer`,
   `telegram_answer`, `slack_answer`): one read of the waiting answers, one lookup of the room an
   answer goes to, one part's post, and an answer stored to its first part's post stored. Nothing

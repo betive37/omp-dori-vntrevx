@@ -2,6 +2,7 @@
 //! whose `op` names the operation, so new operations need no bridge release. The bridge forwards
 //! each call; every rule is applied here.
 
+pub(crate) mod docs;
 mod inbox;
 
 use std::sync::Arc;
@@ -61,6 +62,9 @@ pub(crate) fn definition(name: &str) -> Value {
     a transcript that could not be searched, its messages left queued and none resent; any other hold stays for \
     the owner); pr.follow|pr.unfollow (pr, name?: the pr job; no message needed: follow a PR you opened or \
     worked on and its feedback and checks reach the owner, unfollow when it is done). \
+    docs.list, docs.read (page, from?, count?), docs.search (query, page?, count?): Cataly's own documentation \
+    as built into this version (every setting with its default, setup, commands, decisions); search, then read \
+    from the line a hit names. \
     call.result (call: the tool call ID of one of your own calls this tool gave up \
     waiting for, as its error names it): that call's own result, exactly as it would have come, \
     once it has finished (it waits up to 50 s while the call still runs); never repeat such a \

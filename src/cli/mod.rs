@@ -82,6 +82,9 @@ pub(crate) fn main() -> ExitCode {
             return ExitCode::from(exit::USAGE);
         }
     };
+    if parsed.spec.path.first() == Some(&"docs") {
+        return ExitCode::from(docs(&parsed));
+    }
     let paths = match Paths::from_env() {
         Ok(p) => p,
         Err(e) => {
@@ -129,6 +132,28 @@ impl From<ClientError> for Failure {
 
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Failure> {
     serde_json::from_value(value).map_err(|e| Failure::Refused(format!("unexpected reply: {e}")))
+}
+
+/// `cataly docs`: the documentation this binary carries, as the tools' `docs.*` ops read it. It
+/// reads no path, so it runs without a home; a bad page or query is a usage error.
+fn docs(p: &Parsed) -> u8 {
+    use crate::hub::tool::docs;
+    let shown = if p.is(&["docs", "search"]) {
+        p.value("--page")
+            .map(docs::find)
+            .transpose()
+            .and_then(|page| docs::search(&p.args.join(" "), page, docs::HITS_MAX))
+            .map(|found| out::line(&found))
+    } else if let Some(name) = p.args.first() {
+        docs::find(name).map(|page| out::text(page.text))
+    } else {
+        out::line(&docs::list());
+        Ok(())
+    };
+    match shown {
+        Ok(()) => exit::OK,
+        Err(m) => fail(exit::USAGE, &m),
+    }
 }
 
 fn execute(p: &Parsed, paths: &Paths) -> Result<(), Failure> {

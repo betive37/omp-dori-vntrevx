@@ -1,6 +1,7 @@
 //! The in-house argument parser (COORD-53): a verb path, then flags. A value flag always takes the next
 //! word verbatim, even when it starts with dashes; a value flag at the end, an unknown flag, a missing
-//! or extra argument and an empty argument are refused with one line. `--help` prints usage and runs
+//! or extra argument and an empty argument are refused with one line. A last argument named
+//! `<name>...` takes every remaining word. After `--` every word is an argument as it is. `--help` prints usage and runs
 //! nothing.
 
 use std::fmt::Write as _;
@@ -15,7 +16,7 @@ pub(crate) struct Spec {
     pub(crate) summary: &'static str,
 }
 
-pub(crate) const COMMANDS: [Spec; 42] = [
+pub(crate) const COMMANDS: [Spec; 44] = [
     Spec {
         path: &["work", "interrupt"],
         args: &["key"],
@@ -88,6 +89,23 @@ pub(crate) const COMMANDS: [Spec; 42] = [
         flags: &[],
         values: &[],
         summary: "print the bridge file this binary installs (the release's extension asset)",
+    },
+    Spec {
+        path: &["docs"],
+        args: &["page?"],
+        flags: &[],
+        values: &[],
+        summary: "list the documentation built into this version, or print one page; needs no \
+                  config and no hub",
+    },
+    Spec {
+        path: &["docs", "search"],
+        args: &["words..."],
+        flags: &[],
+        values: &["--page"],
+        summary: "the lines of the built-in documentation (or of --page <page>) holding these \
+                  words, those holding more of them first; after --, words such as --json are \
+                  searched as they are",
     },
     Spec {
         path: &["install"],
@@ -422,8 +440,17 @@ pub(crate) fn parse(words: &[String]) -> Result<Invocation, String> {
         values: Vec::new(),
     };
     let mut rest = words.iter().skip(spec.path.len());
+    let mut only_arguments = false;
     while let Some(word) = rest.next() {
         let word = word.as_str();
+        if only_arguments {
+            push_argument(&mut parsed, word)?;
+            continue;
+        }
+        if word == "--" {
+            only_arguments = true;
+            continue;
+        }
         if word == "--help" || word == "-h" {
             return Ok(Invocation::Help(Some(spec)));
         }
@@ -440,19 +467,8 @@ pub(crate) fn parse(words: &[String]) -> Result<Invocation, String> {
             parsed.flags.push(name);
         } else if word.starts_with('-') && word.len() > 1 {
             return Err(format!("unknown flag {word} for '{}'", spec.path.join(" ")));
-        } else if parsed.args.len() < spec.args.len() {
-            if word.trim().is_empty() {
-                return Err(format!(
-                    "empty {} refused",
-                    spec.args.get(parsed.args.len()).unwrap_or(&"argument")
-                ));
-            }
-            parsed.args.push(word.to_string());
         } else {
-            return Err(format!(
-                "unexpected argument '{word}' for '{}'",
-                spec.path.join(" ")
-            ));
+            push_argument(&mut parsed, word)?;
         }
     }
     if let Some(missing) = spec
@@ -463,6 +479,26 @@ pub(crate) fn parse(words: &[String]) -> Result<Invocation, String> {
         return Err(format!("'{}' needs <{missing}>", spec.path.join(" ")));
     }
     Ok(Invocation::Run(parsed))
+}
+
+/// Adds one argument where the command takes another; an empty one is refused.
+fn push_argument(parsed: &mut Parsed, word: &str) -> Result<(), String> {
+    let spec = parsed.spec;
+    if parsed.args.len() >= spec.args.len() && !spec.args.last().is_some_and(|a| a.ends_with("..."))
+    {
+        return Err(format!(
+            "unexpected argument '{word}' for '{}'",
+            spec.path.join(" ")
+        ));
+    }
+    if word.trim().is_empty() {
+        return Err(format!(
+            "empty {} refused",
+            spec.args.get(parsed.args.len()).unwrap_or(&"argument")
+        ));
+    }
+    parsed.args.push(word.to_string());
+    Ok(())
 }
 
 fn synopsis(spec: &Spec) -> String {
@@ -560,6 +596,33 @@ mod tests {
             assert!(err.contains(needle), "{input:?}: {err}");
             assert!(!err.contains('\n'));
         }
+    }
+
+    /// An argument named `<name>...` takes every remaining word; flags still parse among them.
+    #[test]
+    fn a_last_argument_with_dots_takes_the_remaining_words() {
+        let p = run(&["docs", "search", "idle", "--page", "config", "sleep"]);
+        assert!(p.is(&["docs", "search"]));
+        assert_eq!(p.args, ["idle", "sleep"]);
+        assert_eq!(p.value("--page"), Some("config"));
+        let err = parse(&words(&["docs", "config", "extra"])).unwrap_err();
+        assert!(err.contains("unexpected argument 'extra'"), "{err}");
+        let err = parse(&words(&["docs", "search"])).unwrap_err();
+        assert!(err.contains("'docs search' needs <words...>"), "{err}");
+    }
+
+    /// After `--` every word is an argument as it is, a flag's spelling or `--help` included.
+    #[test]
+    fn words_after_two_dashes_are_arguments() {
+        let p = run(&[
+            "docs", "search", "--page", "config", "--", "--json", "--help", "--page",
+        ]);
+        assert_eq!(p.args, ["--json", "--help", "--page"]);
+        assert_eq!(p.value("--page"), Some("config"));
+        let err = parse(&words(&["docs", "search", "--json"])).unwrap_err();
+        assert!(err.contains("unknown flag --json"), "{err}");
+        let err = parse(&words(&["job", "run", "--", "a", "b"])).unwrap_err();
+        assert!(err.contains("unexpected argument 'b'"), "{err}");
     }
 
     #[test]

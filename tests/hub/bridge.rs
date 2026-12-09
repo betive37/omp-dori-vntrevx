@@ -355,3 +355,34 @@ fn bridge_switch_rechecks_lead_and_lane_identity_except_for_new() {
     drop(bridge);
     hub.stop();
 }
+
+/// The documentation ops answer both roles' tools from the pages the binary carries, and the
+/// schemas both roles see offer their inputs.
+#[test]
+fn bridge_docs_ops_answer_lead_and_lane() {
+    let (mut hub, lead) = lead_hub();
+    let mut bridge = Bridge::connect(&hub, &lead, "lead");
+    let lane = open_lane(&hub);
+    let config = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/config.md"),
+    )
+    .unwrap();
+    let first = config.lines().next().unwrap();
+    for (session, role, call) in [(&lead, "lead", "docs-lead"), (&lane, "lane", "docs-lane")] {
+        let answer = bridge.switch(session, "resume");
+        assert_eq!(answer["role"], role, "{answer}");
+        let schema = &answer["tools"][0]["parameters"]["properties"];
+        for input in ["page", "from", "count", "query"] {
+            assert!(schema[input].is_object(), "{role}: no {input} in {schema}");
+        }
+        let read = bridge.call(
+            "bridge.tool",
+            &json!({"call":call,"input":{"op":"docs.read","page":"config","count":1}}),
+        );
+        assert_eq!(read["ok"]["error"], false, "{read}");
+        let text = read["ok"]["text"].as_str().unwrap();
+        assert!(text.contains(&format!("\n1: {first}\n")), "{role}: {text}");
+    }
+    drop(bridge);
+    hub.stop();
+}

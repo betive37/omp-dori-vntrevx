@@ -87,7 +87,9 @@ fn lane_tool(name: &str) -> Value {
         "timeout_ms": 10_000,
         "description": "Report to Cataly from this work session. op report: text, needs? (owner or cataly), attach? (up to 10 files \
     from your working directory shown in your Discord thread with the post, images inline). \
-    op submit: run the agreed proof, with optional shareable evidence. op worktree: path (a worktree you created).",
+    op submit: run the agreed proof, with optional shareable evidence. op worktree: path (a worktree you created). \
+    op docs.list, docs.read (page, from?, count?), docs.search (query, page?, count?): Cataly's own documentation \
+    as built into this version.",
         "parameters": crate::params::parameters(crate::params::Tool::Lane),
     })
 }
@@ -830,17 +832,22 @@ async fn tool(hub: &Arc<Hub>, lane: Option<(&str, &str)>, params: &Value) -> Val
             }
         }
     };
-    let result = match lane {
-        Some((handle, session)) => {
-            hub.lanes
-                .lane_call(handle, session, &input)
-                .await
-                .map(|v| match v {
-                    Value::String(s) => s,
-                    other => other.to_string(),
-                })
+    // The documentation ops read only what the binary carries, the same for both tools.
+    let result = if let Some(docs_op) = op.strip_prefix("docs.") {
+        super::tool::docs::call(docs_op, &input)
+    } else {
+        match lane {
+            Some((handle, session)) => {
+                hub.lanes
+                    .lane_call(handle, session, &input)
+                    .await
+                    .map(|v| match v {
+                        Value::String(s) => s,
+                        other => other.to_string(),
+                    })
+            }
+            None => super::tool::call(hub, &input).await,
         }
-        None => super::tool::call(hub, &input).await,
     };
     let (text, error) = match result {
         Ok(text) => (text, false),
