@@ -705,9 +705,12 @@ attach files.
 On `submit`, Cataly runs the work session's proof in its working directory. For a command, set `argv` and
 optionally `expected_exit` (default 0), `pattern` (a regular expression on stdout), and `timeout`
 in seconds (default 30). An item such as `{"kind":"owner","text":"Check the exported image"}`
-waits for your decision. The thread card shows the results and masked excerpts. Successful proof
-closes the work session without an objection period. Failed proof returns to the same session; on an owner
-check, only you can finish or send the work back. Closing still protects unsent work and messages.
+waits for your decision. The thread card shows the results and masked excerpts. A submission can
+also list what the work session did not check (`unchecked`: at most 8 items of up to 200 characters
+each); the card and Cataly show them, masked, after the evidence. The list never fails a proof: what
+decides is the proof itself. Successful proof closes the work session without an objection period.
+Failed proof returns to the same session; on an owner check, only you can finish or send the work
+back. Closing still protects unsent work and messages.
 
 No longer used: `[work] objection`, `post_kinds` and `post_raw`. `cataly config check` warns
 once for each; the hub ignores their values. A 0.2.10 file with `post_kinds = []` or

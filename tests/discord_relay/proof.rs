@@ -91,6 +91,34 @@ fn command_proof_results_are_posted_in_the_threads_without_owner_actions() {
 }
 
 #[test]
+fn the_proof_card_lists_what_the_session_did_not_check() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) = lane_hub(&fake, &[], "fake/primary");
+    let review = "check the export";
+    let thread = open(
+        &hub,
+        &fake,
+        &work,
+        "unchecked",
+        &json!([{ "kind": "owner", "text": review }]),
+    );
+    hub.call(
+        "lane",
+        json!({
+            "op": "submit", "key": "unchecked", "evidence": "exported once",
+            "unchecked": ["the macOS build", "large files"],
+        }),
+    )
+    .unwrap();
+    let posted = card(&fake, &thread, review);
+    assert!(
+        contains(&posted, "확인하지 않은 것: the macOS build; large files"),
+        "{posted}"
+    );
+    assert!(hub.stop().success());
+}
+
+#[test]
 fn the_same_review_buttons_work_only_for_the_owner_after_restart() {
     let fake = FakeDiscord::start();
     let (mut hub, work) = lane_hub(&fake, &[], "fake/primary");

@@ -1189,6 +1189,51 @@ fn submission_returns_failures_and_close_survives_a_crash() {
     hub.stop();
 }
 
+/// What a submission says it did not check reaches Cataly with the proof, masked like the
+/// evidence; a list over its bounds or not a list of strings is refused and submits nothing.
+#[test]
+fn a_submission_names_what_it_did_not_check() {
+    let (mut hub, _work) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "u-1", &json!({}));
+    for (unchecked, refusal) in [
+        (json!(vec!["a"; 9]), "at most 8"),
+        (json!(["x".repeat(201)]), "200 characters"),
+        (json!("the macOS build"), "a list of strings"),
+        (json!(["the macOS build", 1]), "a list of strings"),
+    ] {
+        let refused = lane(
+            &hub,
+            "submit",
+            &json!({ "key": "u-1", "unchecked": unchecked }),
+        )
+        .unwrap_err();
+        assert!(refused.contains(refusal), "{refused}");
+        assert_eq!(record(&hub, "u-1")["state"], "running");
+    }
+    lane(
+        &hub,
+        "submit",
+        &json!({
+            "key": "u-1",
+            "evidence": "unit tests",
+            "unchecked": ["the Windows build", " ", "the log at /home/someone/run.log"],
+        }),
+    )
+    .unwrap();
+    let shown = hub.until(WAIT, || {
+        let submitted = events_of(&hub, "work.submitted");
+        let text = serde_json::to_string(&submitted).unwrap();
+        text.contains("u-1").then_some(text)
+    });
+    assert!(
+        shown.contains("Not checked: the Windows build; the log at [path removed]")
+            && !shown.contains("/home/someone"),
+        "{shown}"
+    );
+    hub.stop();
+}
+
 /// Stopping preserves the work and conversation, stays stopped over a hub restart, and only
 /// an explicit reopen starts another run on that same conversation.
 #[test]

@@ -90,7 +90,7 @@ pub(crate) fn definition(name: &str) -> Value {
     workspace? (empty: for work on a worker without a Git checkout; give worker and omit cwd and worktree), \
     expires_hours? (worker-offline wait), message?: owner's word to bypass the session or worker cap), \
     work.status (key? for one work session, all? to include closed sessions; includes live state, last report and delivery doubt), \
-    work.stop (key, message: the owner's request, reason?), work.submit (key, evidence?), \
+    work.stop (key, message: the owner's request, reason?), work.submit (key, evidence?, unchecked?), \
     work.close (key, note?, message?: close on owner's word despite unsent work or failing checks), \
     work.reopen (key, note?, message?: restart now even while live, keeping the session and work), \
     work.send (key, text, id?, steer?), work.read (key, count?), work.answer (key, dialog, answer), \

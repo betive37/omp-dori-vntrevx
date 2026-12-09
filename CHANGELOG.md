@@ -98,6 +98,14 @@
   built 21,878,424 (-4.2 %). Store reads, supervised hub tasks and the part of the relay pipeline
   that does not depend on the relay are each built once, where every caller, task and relay had
   its own copy. Nothing they do changes.
+- A work session can say what it did not check when it submits: `submit` (and Cataly's
+  `work.submit`) takes `unchecked`, at most 8 items of up to 200 characters each. The proof card,
+  the `work.submitted` event and a proof sent back to the session show them on one "Not checked"
+  line after the evidence, masked like it. The list is for the owner to see; it never fails or
+  holds a proof. Leaving `unchecked` out or giving `null` means nothing is listed; an array of
+  strings is the list; any other value (a single string, an array with a non-string item) is
+  refused, as is a longer list, and nothing is submitted. Records with the list still read in
+  0.2.11 and 0.2.12, which ignore it.
 
 ### Fixes
 

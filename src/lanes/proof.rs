@@ -71,6 +71,35 @@ pub(super) struct Submission {
     results: Vec<Outcome>,
     attempt_room: Option<String>,
     receipt: Option<ProofReceipt>,
+    /// What the work session says it did not check, masked; shown, never judged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unchecked: Vec<String>,
+}
+
+/// The most items a submission's `unchecked` list holds, and the characters of each.
+const UNCHECKED_ITEMS: usize = 8;
+const UNCHECKED_CHARS: usize = 200;
+
+/// The non-blank items of a submission's `unchecked` list, trimmed and masked for the thread; a
+/// list over its bounds is refused, as over-long evidence is.
+fn unchecked_items(list: &[String]) -> Result<Vec<String>, String> {
+    let items: Vec<&str> = list
+        .iter()
+        .map(|item| item.trim())
+        .filter(|item| !item.is_empty())
+        .collect();
+    if items.len() > UNCHECKED_ITEMS {
+        return Err(format!("unchecked lists at most {UNCHECKED_ITEMS} items"));
+    }
+    if items
+        .iter()
+        .any(|item| item.chars().count() > UNCHECKED_CHARS)
+    {
+        return Err(format!(
+            "an unchecked item exceeds {UNCHECKED_CHARS} characters"
+        ));
+    }
+    Ok(items.into_iter().map(evidence::thread_text).collect())
 }
 
 /// The checks' results for the lead, the work session and the close note: English marks.
@@ -101,7 +130,7 @@ fn marked(results: &[Outcome], language: Language) -> Vec<String> {
 }
 
 impl Submission {
-    fn new(run: String, note: &str) -> Self {
+    fn new(run: String, note: &str, unchecked: Vec<String>) -> Self {
         Self {
             id: crate::host::random_hex(16),
             run,
@@ -111,6 +140,7 @@ impl Submission {
             results: Vec::new(),
             attempt_room: None,
             receipt: None,
+            unchecked,
         }
     }
 
@@ -118,14 +148,23 @@ impl Submission {
         self.body_in(Language::English)
     }
 
-    /// The results and the note; the owner's card marks the results in his language.
+    /// The results, the note and what was not checked; the owner's card marks the results and
+    /// labels the unchecked line in his language.
     fn body_in(&self, language: Language) -> String {
-        let items = marked(&self.results, language).join("\n");
-        if self.note.is_empty() {
-            items
-        } else {
-            format!("{items}\n{}", self.note)
+        let mut body = marked(&self.results, language).join("\n");
+        if !self.note.is_empty() {
+            body.push('\n');
+            body.push_str(&self.note);
         }
+        if !self.unchecked.is_empty() {
+            body.push('\n');
+            body.push_str(match language {
+                Language::English => "Not checked: ",
+                Language::Korean => "확인하지 않은 것: ",
+            });
+            body.push_str(&self.unchecked.join("; "));
+        }
+        body
     }
 }
 
@@ -176,11 +215,13 @@ impl<R: Runtime> Lanes<R> {
         key: &str,
         run: Option<&str>,
         note: Option<&str>,
+        unchecked: &[String],
     ) -> Result<String, String> {
         let note = note.unwrap_or_default();
         if note.chars().count() > 4000 {
             return Err("submission evidence exceeds 4000 characters".into());
         }
+        let unchecked = unchecked_items(unchecked)?;
         let _turn = self.turn(key).await?;
         let (mut rec, rev) = self.load(key).await?;
         if run.is_some_and(|r| r != rec.run_id)
@@ -198,7 +239,7 @@ impl<R: Runtime> Lanes<R> {
                 .is_some_and(|r| r.render == ProofRender::Result)
         });
         rec.submissions
-            .push(Submission::new(rec.run_id.clone(), note));
+            .push(Submission::new(rec.run_id.clone(), note, unchecked));
         rec.state = State::Claimed;
         rec.claim = None;
         rec.objection.clear();
@@ -289,7 +330,7 @@ impl<R: Runtime> Lanes<R> {
             // Finish a submission that was pending when the hub was upgraded.
             let note = rec.claim.take().map_or_else(String::new, |c| c.evidence);
             rec.submissions
-                .push(Submission::new(rec.run_id.clone(), &note));
+                .push(Submission::new(rec.run_id.clone(), &note, Vec::new()));
         }
         let phase = rec.submission()?.phase;
         if matches!(phase, Phase::Queued | Phase::Checking) {
@@ -562,5 +603,71 @@ impl<R: Runtime> Lanes<R> {
         self.save(&rec, Some(rev), Some(outcome.into())).await?;
         self.dialogs_changed();
         Ok(outcome.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texts(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn the_unchecked_list_is_bounded_trimmed_and_masked() {
+        assert_eq!(
+            unchecked_items(&texts(&[
+                "  the Windows build ",
+                "",
+                " ",
+                "/srv/app/run.log"
+            ])),
+            Ok(texts(&["the Windows build", "[path removed]"]))
+        );
+        // Blank items do not count toward the bound.
+        let mut eight = vec!["x".to_string(); UNCHECKED_ITEMS];
+        eight.push(" ".into());
+        assert_eq!(
+            unchecked_items(&eight).map(|v| v.len()),
+            Ok(UNCHECKED_ITEMS)
+        );
+        eight.push("y".into());
+        assert!(unchecked_items(&eight).is_err());
+        let long = "z".repeat(UNCHECKED_CHARS);
+        assert!(unchecked_items(std::slice::from_ref(&long)).is_ok());
+        assert!(unchecked_items(&[format!("{long}z")]).is_err());
+    }
+
+    #[test]
+    fn the_body_names_what_was_not_checked_in_the_owners_language() {
+        let s = Submission::new("run".into(), "tests ran", texts(&["docs", "macOS"]));
+        assert_eq!(s.body(), "\ntests ran\nNot checked: docs; macOS");
+        assert_eq!(
+            s.body_in(Language::Korean),
+            "\ntests ran\n확인하지 않은 것: docs; macOS"
+        );
+        let none = Submission::new("run".into(), "tests ran", Vec::new());
+        assert_eq!(none.body(), "\ntests ran");
+    }
+
+    /// A submission without the list is stored as before, so the two previous releases read it,
+    /// and one stored by them reads here.
+    #[test]
+    fn a_submission_without_the_list_is_stored_as_before() {
+        let s = Submission::new("run".into(), "tests ran", Vec::new());
+        let stored = serde_json::to_value(&s).unwrap();
+        assert!(stored.get("unchecked").is_none(), "{stored}");
+        let mut old = stored.as_object().unwrap().clone();
+        old.remove("unchecked");
+        let read: Submission = serde_json::from_value(serde_json::Value::Object(old)).unwrap();
+        assert_eq!(read, s);
+        let listed = Submission::new("run".into(), "", texts(&["docs"]));
+        let stored = serde_json::to_value(&listed).unwrap();
+        assert_eq!(stored["unchecked"], serde_json::json!(["docs"]));
+        assert_eq!(
+            serde_json::from_value::<Submission>(stored).unwrap(),
+            listed
+        );
     }
 }

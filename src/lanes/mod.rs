@@ -716,7 +716,15 @@ impl<R: Runtime> Lanes<R> {
                     .await?,
                 )
             }
-            "submit" => text(self.submit(key()?, None, p::EVIDENCE.text(input)).await?),
+            "submit" => text(
+                self.submit(
+                    key()?,
+                    None,
+                    p::EVIDENCE.text(input),
+                    &p::UNCHECKED.texts(input)?,
+                )
+                .await?,
+            ),
             "close" => text(
                 self.close(
                     key()?,
@@ -843,9 +851,14 @@ impl<R: Runtime> Lanes<R> {
                 if !current {
                     return Err(crate::store::lanes::MOVED_ON.into());
                 }
-                self.submit(&key, Some(&rec.run_id), p::EVIDENCE.text(input))
-                    .await
-                    .map(Value::String)
+                self.submit(
+                    &key,
+                    Some(&rec.run_id),
+                    p::EVIDENCE.text(input),
+                    &p::UNCHECKED.texts(input)?,
+                )
+                .await
+                .map(Value::String)
             }
             "worktree" => {
                 if !current {

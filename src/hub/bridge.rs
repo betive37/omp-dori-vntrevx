@@ -87,7 +87,7 @@ fn lane_tool(name: &str) -> Value {
         "timeout_ms": 10_000,
         "description": "Report to Cataly from this work session. op report: text, needs? (owner or cataly), attach? (up to 10 files \
     from your working directory shown in your Discord thread with the post, images inline). \
-    op submit: run the agreed proof, with optional shareable evidence. op worktree: path (a worktree you created).",
+    op submit: run the agreed proof, with optional shareable evidence and unchecked? (what you did not check). op worktree: path (a worktree you created).",
         "parameters": crate::params::parameters(crate::params::Tool::Lane),
     })
 }

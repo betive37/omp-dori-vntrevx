@@ -164,6 +164,20 @@ impl Param {
             })
     }
 
+    /// A list of strings, strictly: absent or null is empty; any other value that is not an array
+    /// of strings is refused, so a wrongly typed list never reads as an empty one.
+    pub(crate) fn texts(&self, input: &Value) -> Result<Vec<String>, String> {
+        let refused = || format!("{} must be a list of strings", self.name);
+        match input.get(self.name) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|v| v.as_str().map(str::to_string).ok_or_else(refused))
+                .collect(),
+            Some(_) => Err(refused()),
+        }
+    }
+
     /// The value as it came.
     pub(crate) fn raw<'a>(&self, input: &'a Value) -> Option<&'a Value> {
         input.get(self.name)
@@ -400,6 +414,8 @@ params! {
     ANSWER: "answer", Type::Open, "the answer, in the shape the dialog asks for", [Lead], false;
     /// A submission's evidence.
     EVIDENCE: "evidence", Type::Text, "a link or path that shows it", [Lead, Lane], false;
+    /// What a submission did not check.
+    UNCHECKED: "unchecked", Type::Texts, "submit: what you did not check, at most 8 items of up to 200 characters; omit when nothing", [Lead, Lane], false;
     /// A worktree path.
     PATH: "path", Type::Text, "a worktree path", [Lane], false;
     /// Who the work session needs a reply from.
@@ -901,7 +917,7 @@ mod tests {
             "text" | "some" | "need" => &[Type::Text, Type::Choice(&[])],
             "int" | "uint" => &[Type::Int],
             "flag" => &[Type::Flag],
-            "list" => &[Type::Texts],
+            "list" | "texts" => &[Type::Texts],
             _ => &[],
         }
     }
