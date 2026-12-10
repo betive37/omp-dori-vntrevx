@@ -1459,20 +1459,22 @@ impl Reads {
             .optional()
     }
 
-    /// Unlike other owner-bound operations, a Superkit citation requires explicit proof of an
-    /// original, platform-authenticated owner message. Legacy owed replies never carry it.
-    pub(crate) fn superkit_word(
+    /// An original, platform-authenticated owner message eligible to authorize a control.
+    /// Legacy owed replies and messages containing examples never carry this proof.
+    pub(crate) fn original_owner_word(
         &self,
-        source: &SuperkitSource,
-    ) -> rusqlite::Result<Option<(String, i64)>> {
+        relay: &str,
+        room: &str,
+        message: &str,
+    ) -> rusqlite::Result<Option<(String, i64, i64)>> {
         self.0
             .query_row(
-                "SELECT COALESCE(o.superkit_text, o.text), o.original_owner_sent_ms \
+                "SELECT COALESCE(o.superkit_text, o.text), o.original_owner_sent_ms, o.admitted_ms \
                  FROM handoffs h JOIN owed_replies o USING (relay, room, message) \
                  WHERE h.relay = ?1 AND h.room = ?2 AND h.message = ?3 AND h.target = ?4 \
                  AND h.state IN ('handed', 'delivered') AND o.original_owner_sent_ms IS NOT NULL",
-                params![source.relay, source.room, source.message, inbox::LEAD],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                params![relay, room, message, inbox::LEAD],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
     }
@@ -1518,6 +1520,23 @@ impl Reads {
                 handoff_from_row,
             )
             .optional()
+    }
+
+    /// Whether an owner message in `room` was admitted after `since_ms`: a phone escalation for a
+    /// question asked there is dropped once he answers in that room.
+    pub(crate) fn owner_spoke_since(
+        &self,
+        relay: &str,
+        room: &str,
+        since_ms: i64,
+    ) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM owed_replies WHERE relay = ?1 AND room = ?2 \
+             AND admitted_ms > ?3) OR EXISTS(SELECT 1 FROM handoffs WHERE relay = ?1 \
+             AND room = ?2 AND created_ms > ?3 AND target = ?4)",
+            params![relay, room, since_ms, inbox::LEAD],
+            |r| r.get(0),
+        )
     }
 
     /// Original transcripts of recently delivered requests, restricted to proven retired leads.

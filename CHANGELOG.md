@@ -79,6 +79,30 @@
 
 ### Changes
 
+- Phone calls. Cataly can phone you through your own Twilio account, or 한국AI통신 (a Korean 070 number, `provider = "koreaaitel"`), and OpenAI's GPT-Live when a
+  question that stops work goes unanswered, and talk it through. It asks in the channel first and
+  calls after `escalate_after` (30 minutes by default); a reply in that room cancels the call. You
+  set call hours in three tiers (call, avoid, never) and can edit when it calls with `call_for` and
+  `skip_for`. Say "set up phone calls" to Cataly: it asks for the hours and conditions, saves the
+  keys into owner-only files, and offers a test call. It can also set up the accounts in your
+  browser, asking before every step that costs money. It is off by default (`[phone]`,
+  `enabled = false`); see `docs/phone.md`. With 한국AI통신 and `inbound = true` it also answers
+  when caller ID matches your configured phone, but only to take an unverified message for review
+  in trusted chat. Otherwise nothing runs between calls: with Twilio each call starts a
+  local listener and a `cloudflared` quick tunnel and stops both at the end; with 한국AI통신 every
+  connection goes out from your machine, with no tunnel and no `cloudflared`. On your request it can also call someone else for an errand (`phone.call` with a number): it
+  needs a single-use `APPROVE PHONE` message in trusted chat naming the exact number and purpose.
+  Cataly says it is your AI assistant, keeps to the
+  callee's quiet hours (`others_quiet_hours`), a short limit (`others_max_call`) and a daily cap
+  (`others_daily_calls`), and keeps only the last four digits of the number. Records are kept in the state
+  folder for `keep_days` (30), audio is not recorded, and Cataly never hangs up first. New
+  operations: `phone.status`, `phone.setup`, `phone.call` and `phone.cancel`.
+  Phone calls make the binary about 2.4 % larger with voice and 3.5 % without; CI's size limits
+  follow (about 2 % above the new figures).
+  Incoming calls don't disclose status or history or connect to Cataly in chat live. The caller's
+  message goes to Cataly after the call as unverified data (`[event phone.intake]`). A call record
+  for an outbound call names which side ended it, as 한국AI통신 reports it.
+
 - A new Cataly chat session without `[cataly] cwd` works in its own folder, `~/cataly-lead`
   (made owner-only the first time), instead of your home folder, so its files, and what keys on
   the working folder (project rules, memory tools), no longer mix with everything else started
