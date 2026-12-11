@@ -1003,7 +1003,7 @@ remain Unix-specific.
 | --- | --- |
 | Program folder | `$XDG_DATA_HOME/cataly` or `~/.local/share/cataly`: `versions/<v>/{cataly, cataly.ts}` (read-only), `current` link, version records, lock, staging |
 | Command | `~/.local/bin/cataly` → `current/cataly` |
-| Managed hub executable | `<program folder>/bin/cataly`, a verified copy at a stable path |
+| Native hub executable | `<program folder>/runtime/cataly`, a verified copy at a stable path |
 | Extension link | `<OMP agent dir>/extensions/cataly.ts` → `current/cataly.ts` (agent dir as OMP resolves it: `PI_CODING_AGENT_DIR` when set, else `agent` in `~/<PI_CONFIG_DIR>` when that is set, else `~/.omp/agent`) |
 | Config and secrets | `$XDG_CONFIG_HOME/cataly` or `~/.config/cataly` |
 | State | `$XDG_STATE_HOME/cataly` or `~/.local/state/cataly` |
@@ -1013,6 +1013,9 @@ Installing never starts the hub, writes config, enables a service or touches OMP
 link (IR requirement 20). One atomic rename of `current` switches the command link and extension;
 the managed hub's verified executable is installed at its stable path by a separate atomic rename.
 Running processes keep their executable and the extension they loaded; the hello catches skew.
+On macOS, `cataly hub` invoked through the command link also re-executes this copy before starting
+the hub. This keeps manual launches and launchd on the same privacy identity without changing the
+command or extension links that older updaters and rollback versions expect.
 
 **npm and Bun installs.** Either package manager installs the same launcher (`bin/cataly.js`).
 The `cataly` command requires Node.js 18 or newer on `PATH` and runs the binary of the
@@ -1072,7 +1075,8 @@ rest on the registry's own integrity check, not on the release signature (11.4).
   protocol, or an npm or Bun install, is named for a manual update; a worker is never updated past the
   hub. This is part of the owner's `cataly update`, not something that installs by itself
   (docs/design/workers.md 2.8).
-- Rollback keeps exactly one previous version; its two files are re-hashed against its record before switching.
+- Successful updates remove obsolete version folders and keep exactly one previous version for
+  rollback; its two files are re-hashed against its record before switching.
 - Store compatibility across versions follows 7.2 (migrations, minimum reader version, backup).
 - **Store gate before a switch.** `cataly version --json` reports `store_reader`, the newest schema the binary
   reads. Reports without it use an exact released-version table: 0.2.0–0.2.5 read schema 9 and 0.2.6
@@ -1101,11 +1105,14 @@ rest on the registry's own integrity check, not on the release signature (11.4).
   `cargo deny`, build and both contract jobs on all five targets; a push to `main` or a dispatch with `os` =
   `all`) is reused and linked from the run; otherwise the full CI runs. Each build job uploads its binary and
   notices as the artifact `binary-<target>` and reports the final binary's SHA-256 as the check-run annotation
-  `sha256 cataly-<version>-<target>`. For a stable macOS privacy identity, configure `CATALY_MACOS_TEAM_ID`
-  and the `CATALY_MACOS_CERTIFICATE` (base64 PKCS#12) and `CATALY_MACOS_CERTIFICATE_PASSWORD` secrets. The
-  macOS jobs code-sign with the verified Developer ID Application identity and the fixed identifier
-  `dev.cataly.hub` after the reproducibility comparison and before calculating the digest. Without those
-  settings, the workflow warns that the executable does not have a stable privacy identity. It does not publish.
+  `sha256 cataly-<version>-<target>`. The macOS jobs sign with Developer ID Application, Hardened
+  Runtime and a secure timestamp after the reproducibility comparison. Their designated requirement
+  binds the identifier `dev.cataly.hub` to the Apple team, not to a per-build hash. They submit the
+  signed executable inside a ZIP to Apple and require an `Accepted` result before hashing or uploading.
+  The release still ships the original executable asset name and exact signed bytes so older
+  updaters can read it. Apple does not support stapling tickets to standalone executables; Gatekeeper
+  can look up the ticket online. See [CONTRIBUTING.md](CONTRIBUTING.md#releasing) for the required
+  credentials. There is no ad-hoc fallback.
 - The release key stays on the owner's machine (`~/.config/cataly-release`); the public key is compiled into
   the binary and pinned in the bootstrap installers. `scripts/publish.sh <version> [--prerelease] [--dry-run]
   [--notes <file>]`, run in a clean checkout of the tag, requires the tag's release run to have succeeded on
