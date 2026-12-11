@@ -2,8 +2,16 @@
 
 ## Unreleased
 
+## 0.2.16 (2026-12-11)
+
 ### Fixes
 
+- Windows Setup now installs Cataly, connects Discord, starts the hub in the background, and opens
+  the verified panel without a terminal. Reopen Setup to connect Discord on an existing install;
+  start at Windows sign-in remains optional (#710).
+- Discord invites include the permissions needed for panel artwork and embedded alerts. If
+  posting is refused, Cataly tells the owner which channel permissions to check.
+- Lead wake-time statistics include messages sent by the background delivery loop.
 - macOS releases use a stable Developer ID signing identity and are notarized. The native hub
   runs from one path even when started with `cataly hub`. The first update from an ad-hoc build
   or a version-specific executable path can require granting Accessibility and Screen Recording
