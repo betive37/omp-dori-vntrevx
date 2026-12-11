@@ -223,8 +223,9 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     build paths remapped to a fixed prefix, fixed timestamp, incremental compilation off, single codegen unit.
 44. Each runner builds twice in two separate fresh folders and compares the binaries byte for byte. A difference
     fails the release. The runner also checks the executable format (requirement 23) and runs the version report.
-    When a macOS Developer ID is configured, the runner signs after the comparison, verifies the fixed
-    identifier and team, then measures the executable digest for distribution.
+    On macOS the runner signs after the comparison with Developer ID Application, Hardened Runtime
+    and a secure timestamp, verifies the fixed identifier and team, and requires Apple to accept
+    notarization before measuring the executable digest for distribution.
 45. Each build job passes its binary to the publish job together with its SHA-256 as a job output; the publish job
     recomputes the hash and stops on mismatch.
 46. The publish job generates the extension file and the checksum list, then: if no release exists for the tag,
@@ -343,8 +344,6 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 6. Windows: no release and no CI for the Rust daemon (consistent with session-host), or should CI at least build it?
 7. Does the product still ship an OMP skill next to the extension? If so it is a third file per release and needs a
    link in OMP's skill folder, installed the same way as the extension.
-8. macOS: is notarisation or a Developer ID signature wanted? Files fetched with `curl` carry no quarantine flag, so
-   the install script works without it, but a browser download would be blocked.
 
 ## Naming correspondence in 0.2.11
 

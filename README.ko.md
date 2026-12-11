@@ -149,6 +149,11 @@ bun add --global cataly
 `install.sh`는 최신 정식 릴리스를 받아 해시와 서명을 확인한 뒤 `~/.local/bin`에
 `cataly`를 설치합니다. npm과 Bun은 `cataly` 패키지로 같은 실행 파일을 설치합니다.
 
+**macOS:** 임시(ad-hoc) 서명 버전에서 Developer ID 서명 버전으로 처음 업데이트한 뒤에는
+**시스템 설정 → 개인정보 보호 및 보안**에서 Cataly가 사용하는 손쉬운 사용, 화면 기록 등의
+권한을 다시 승인해야 할 수 있습니다. 같은 경로에 설치하면 이후 업데이트는 동일한 앱
+식별 정보를 유지합니다.
+
 **Windows:** [Cataly 설치 파일 다운로드](https://github.com/vntrevx/Cataly/releases/latest/download/cataly-windows-x64-setup.exe)를
 누른 뒤, 받은 파일을 더블클릭하고 **설치**를 누르세요.
 현재 Windows 계정에 설치하고 사용자 `Path`에 `cataly`를 등록합니다.

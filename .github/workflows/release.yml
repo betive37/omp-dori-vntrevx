@@ -7,8 +7,9 @@ name: release
 # binaries must be identical, and the job uploads the binary and its notices as the artifact
 # binary-<target> and reports its SHA-256 as the annotation "sha256 cataly-<version>-<target>".
 # The Windows artifact also contains the native graphical Setup and reports its digest separately.
-# macOS builds may be code-signed after the reproducibility check. The owner keeps the separate
-# checksum signing key on his machine and runs `sh scripts/publish.sh <version>`, which checks
+# macOS builds must be Developer ID signed and notarized after the reproducibility check.
+# The owner keeps the separate checksum signing key on his machine and runs
+# `sh scripts/publish.sh <version>`, which checks
 # this run and those digests, signs with scripts/release.sh, and publishes the release and npm packages.
 #
 # The owner provides, once:
@@ -16,6 +17,8 @@ name: release
 #                                printed in install.sh
 # To preserve macOS privacy grants across releases: variable CATALY_MACOS_TEAM_ID and secrets
 # CATALY_MACOS_CERTIFICATE (base64 PKCS#12) and CATALY_MACOS_CERTIFICATE_PASSWORD.
+# For notarization: secrets CATALY_MACOS_NOTARY_KEY (base64 App Store Connect team .p8),
+# CATALY_MACOS_NOTARY_KEY_ID and CATALY_MACOS_NOTARY_ISSUER_ID.
 
 on:
   push:
@@ -205,13 +208,16 @@ jobs:
           done
           cmp "$RUNNER_TEMP/cataly-1$exe" "$RUNNER_TEMP/cataly-2$exe"
           echo "reproducible: two builds are identical"
-      - name: Sign the macOS executable for a stable privacy identity
+      - name: Sign and notarize the macOS executable
         if: runner.os == 'macOS'
         shell: bash
         env:
           CATALY_MACOS_TEAM_ID: ${{ vars.CATALY_MACOS_TEAM_ID }}
           CATALY_MACOS_CERTIFICATE: ${{ secrets.CATALY_MACOS_CERTIFICATE }}
           CATALY_MACOS_CERTIFICATE_PASSWORD: ${{ secrets.CATALY_MACOS_CERTIFICATE_PASSWORD }}
+          CATALY_MACOS_NOTARY_KEY: ${{ secrets.CATALY_MACOS_NOTARY_KEY }}
+          CATALY_MACOS_NOTARY_KEY_ID: ${{ secrets.CATALY_MACOS_NOTARY_KEY_ID }}
+          CATALY_MACOS_NOTARY_ISSUER_ID: ${{ secrets.CATALY_MACOS_NOTARY_ISSUER_ID }}
         run: bash scripts/macos-code-sign.sh "$RUNNER_TEMP/cataly-1"
       - name: Executable format and version report (IR req. 23, 44)
         if: runner.os != 'Windows'

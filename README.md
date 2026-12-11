@@ -161,6 +161,10 @@ bun add --global cataly
 signature, and puts `cataly` in `~/.local/bin`. npm and Bun install the same
 binary from the `cataly` package.
 
+**macOS:** On your first update from an ad-hoc build to a Developer ID-signed release,
+reapprove any permissions Cataly uses in **System Settings → Privacy & Security**. Subsequent
+updates keep the same privacy identity as long as you keep the same installation path.
+
 **Windows:** [Download Cataly Setup](https://github.com/vntrevx/Cataly/releases/latest/download/cataly-windows-x64-setup.exe), double-click it,
 and choose **Install**. It installs just for your Windows account and adds `cataly` to your
 user `Path`. No WSL, administrator account, npm, or PowerShell commands are needed.

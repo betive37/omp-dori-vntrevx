@@ -167,14 +167,22 @@ and run `cargo test --release --test soak -- --ignored --nocapture --test-thread
 
 ## Releasing
 
+Before tagging, configure the `CATALY_MACOS_TEAM_ID` Actions repository variable with the
+10-character Apple Team ID. Set `CATALY_MACOS_CERTIFICATE` (base64 Developer ID Application
+PKCS#12 containing the private key) and `CATALY_MACOS_CERTIFICATE_PASSWORD` as Actions secrets.
+For Apple notarization, set the `CATALY_MACOS_NOTARY_KEY` (base64 App Store Connect team API
+key `.p8`), `CATALY_MACOS_NOTARY_KEY_ID`, and `CATALY_MACOS_NOTARY_ISSUER_ID` secrets. Keep the
+same team when renewing the certificate. Missing credentials or a rejected submission fail the
+release job; it cannot publish an ad-hoc build.
+
 1. Merge the release pull request (version in `Cargo.toml`, `CHANGELOG.md`, and the GitHub
    release notes as `release-notes/v<version>.md`) and wait until ci on `main` is green for that
    commit.
 2. Tag that commit `v<version>` and push the tag. `.github/workflows/release.yml` checks the tag
    and that the commit is on `main`, reuses the green ci run of that commit (its link is in the
    run; without one the full CI runs again, about an hour and a half), builds each target twice
-   and compares the builds, and uploads `binary-<target>` with each binary's SHA-256. Its summary
-   lists the digests and the next command.
+   and compares the builds, signs and notarizes the macOS builds, and uploads `binary-<target>`
+   with each binary's SHA-256. Its summary lists the digests and the next command.
 3. In a clean checkout of the tag, on Linux x64, with `gh` and `npm` logged in and the release key
    in `~/.config/cataly-release`: `sh scripts/publish.sh <version>` (add `--prerelease` for a
    version such as `1.2.0-rc.1`, `--notes <file>` for notes kept elsewhere). It checks the run and
