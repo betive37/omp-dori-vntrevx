@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixes
+
+- Accept `수퍼킷` and `수퍼키트` in standalone Superkit requests. The owner's words must
+  still ask for the exact setting, and Slack messages addressed to someone else cannot authorize
+  a change.
+
 ## 0.2.16 (2026-12-11)
 
 ### Changes
