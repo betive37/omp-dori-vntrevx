@@ -292,15 +292,29 @@ const KINDS: [KindRow; 74] = [
         EventKind::QuotaLevel,
         "quota.level",
         &[
-            "limit", "provider", "account", "percent", "window", "reset_in",
+            "limit",
+            "provider",
+            "account",
+            "account_name",
+            "provider_account",
+            "percent",
+            "window",
+            "reset_in",
         ],
-        "quota {provider} account {account} {limit}: {percent}% used of the {window} window, resets in {reset_in}",
+        "quota {provider_account} account {account} {limit}: {percent}% used of the {window} window, resets in {reset_in}",
     ),
     (
         EventKind::QuotaRecovered,
         "quota.recovered",
-        &["limit", "provider", "account", "percent"],
-        "quota {provider} account {account} {limit} is back to {percent}%",
+        &[
+            "limit",
+            "provider",
+            "account",
+            "account_name",
+            "provider_account",
+            "percent",
+        ],
+        "quota {provider_account} account {account} {limit} is back to {percent}%",
     ),
     (
         EventKind::QuotaPace,
@@ -309,18 +323,20 @@ const KINDS: [KindRow; 74] = [
             "limit",
             "provider",
             "account",
+            "account_name",
+            "provider_account",
             "percent",
             "window",
             "reset_in",
             "runs_out_in",
         ],
-        "quota {provider} account {account} {limit}: {percent}% used with {reset_in} left of the {window} window; at this rate it runs out in {runs_out_in}",
+        "quota {provider_account} account {account} {limit}: {percent}% used with {reset_in} left of the {window} window; at this rate it runs out in {runs_out_in}",
     ),
     (
         EventKind::QuotaLoginExpired,
         "quota.login_expired",
-        &["provider", "since"],
-        "OMP dropped a login for {provider} {since} ago; it works again after `omp login`",
+        &["provider", "account_name", "provider_account", "since"],
+        "OMP dropped a login for {provider_account} {since} ago; it works again after `omp login`",
     ),
     (
         EventKind::BackupRefused,
@@ -907,18 +923,17 @@ pub(crate) fn submitted_proof(event: &EventRecord) -> Option<String> {
     }
 }
 
+/// Whether [`one_line`] flattens `c` to a space: a control character, a line or paragraph
+/// separator, or a bidirectional mark or override.
+pub(crate) fn blanked(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// Flattens control characters, line separators and bidirectional overrides to spaces and cuts to
 /// `max` characters, ending a cut with an ellipsis.
 pub(crate) fn one_line(text: &str, max: usize) -> String {
-    let clean = |c: char| {
-        if c.is_control()
-            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        {
-            ' '
-        } else {
-            c
-        }
-    };
+    let clean = |c: char| if blanked(c) { ' ' } else { c };
     let mut chars = text.chars();
     let mut out: String = chars.by_ref().take(max).map(clean).collect();
     if chars.next().is_some() {
