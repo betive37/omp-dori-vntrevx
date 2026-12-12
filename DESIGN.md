@@ -920,7 +920,7 @@ OMP version under test, `biome` for lint and format.
 | On every pull request and push to `main` | `ubuntu-latest` (x64; the owner's self-hosted `cue` runner for `targets`, `cargo deny` and the two x64 build jobs while the variable `CUE_RUNNER` is `on`, never for a fork's pull request), `ubuntu-24.04-arm`, `macos-latest` (arm64), `macos-15-intel`; a pull request runs the macOS rows only with the label `macos` | fmt, clippy `-D warnings`, tests with `--locked`, `cargo deny`, bridge type check and tests, release build, binary size and idle memory, each failing past its per-target limit in `ci.yml`; every `contract*` suite against both OMP 19.1.1 (the minimum) and the latest stock release, resolved once per run, each verified against its published `SHA256SUMS.txt` |
 | Nightly | same four | The same minimum/latest stock-OMP contract jobs (IR-38) |
 | After a nightly or dispatched run on `main` (`omp-follow.yml`) | `ubuntu-latest` | Reads the run's latest-OMP contract jobs. A release newer than `TESTED` that passed on all four targets: a pull request raising `TESTED`, its body linking the run. One that failed: the issue "OMP vX.Y.Z breaks the contract suite" with the failing tests, targets, run link and log excerpts. An open pull request or issue is updated, never duplicated (`scripts/omp-follow.sh`) |
-| Release (tag `v*`) | same four | Green full CI on the tag commit: a successful `ci` run on it from a push to `main` or a dispatch that ran every job on all four targets is reused, otherwise the full reusable CI runs; then the double build and the artifacts `binary-<target>` with their digests. Signing and publication are `scripts/publish.sh` on the owner's machine (section 11.4) |
+| Release (tag `v*`) | all five targets | Requires a green full `ci` on the tag commit from a push to `main` or an all-platform dispatch. It never starts CI itself; then the double build and the artifacts `binary-<target>` with their digests. Signing and publication are `scripts/publish.sh` on the owner's machine (section 11.4) |
 
 Third-party actions are pinned by commit hash; workflow permissions are read-only (`contents: read`; the release
 lookup of a green `ci` run has `actions: read` alone) except, in `omp-follow.yml`, the job that writes the
@@ -1101,9 +1101,10 @@ rest on the registry's own integrity check, not on the release signature (11.4).
 - Releases come only from the tag workflow: tag equals `v` + Cargo version, tagged commit is on `main`, the full CI
   is green on the tag commit, each target builds twice on its native runner and the two binaries must be identical
   (reproducible build: pinned toolchain, `--locked`, remapped paths, `SOURCE_DATE_EPOCH`, one codegen unit).
-  A successful `ci` run on that exact commit that ran every job the release's own `ci` call would run (targets,
-  `cargo deny`, build and both contract jobs on all five targets; a push to `main` or a dispatch with `os` =
-  `all`) is reused and linked from the run; otherwise the full CI runs. Each build job uploads its binary and
+  The tag gate requires and links an existing successful `ci` run on that exact commit from a push to `main`
+  or a dispatch with `os=all`: targets, cargo deny, both feature builds, release build, both OMP contract
+  jobs and signed release smoke on all five targets. With no matching green run, it fails before starting
+  the native builds and never invokes CI itself. Each build job uploads its binary and
   notices as the artifact `binary-<target>` and reports the final binary's SHA-256 as the check-run annotation
   `sha256 cataly-<version>-<target>`. The macOS jobs sign with Developer ID Application, Hardened
   Runtime and a secure timestamp after the reproducibility comparison. Their designated requirement
