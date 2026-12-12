@@ -24,7 +24,7 @@ use std::process::Command;
 
 use serde_json::json;
 use support::TempRoot;
-use support::release::{copy_tree, sha256};
+use support::release::{copy_tree, hex, sha256};
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 const V: &str = "9.9.9";
@@ -749,12 +749,7 @@ fn a_valid_signature_does_not_make_an_incomplete_release_publishable() {
         .output()
         .unwrap();
     assert!(signed.status.success(), "{signed:?}");
-    let hex: String = signed
-        .stdout
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    std::fs::write(folder.join("SHA256SUMS.sig"), hex).unwrap();
+    std::fs::write(folder.join("SHA256SUMS.sig"), hex(&signed.stdout)).unwrap();
 
     let (ok, out) = s.publish();
     assert!(!ok, "{out}");

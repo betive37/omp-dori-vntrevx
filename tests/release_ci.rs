@@ -29,7 +29,7 @@ impl Gate {
         Self(root)
     }
 
-    fn write(&self, file: &str, body: Value) {
+    fn write(&self, file: &str, body: &Value) {
         fs::write(self.0.join("gh-data").join(file), body.to_string()).unwrap();
     }
 
@@ -93,7 +93,7 @@ fn full_jobs() -> Vec<Value> {
 #[test]
 fn queued_main_ci_blocks_the_tag_without_starting_another_ci() {
     let gate = Gate::new();
-    gate.write(LIST, json!({"workflow_runs": [main_run("queued", None)]}));
+    gate.write(LIST, &json!({"workflow_runs": [main_run("queued", None)]}));
     gate.refuses("CI is already running");
     let calls = fs::read_to_string(gate.0.join("gh-data/calls.log")).unwrap();
     assert_eq!(calls.lines().count(), 1, "{calls}");
@@ -106,30 +106,30 @@ fn only_completed_full_ci_on_the_exact_tagged_commit_passes() {
     let exact = main_run("completed", Some("success"));
     let mut other = exact.clone();
     other["head_sha"] = json!("different-commit");
-    gate.write(JOBS, json!({"jobs": full_jobs()}));
-    gate.write(LIST, json!({"workflow_runs": [other]}));
+    gate.write(JOBS, &json!({"jobs": full_jobs()}));
+    gate.write(LIST, &json!({"workflow_runs": [other]}));
     gate.refuses("No green full CI");
 
     let mut dispatch = exact.clone();
     dispatch["event"] = json!("workflow_dispatch");
     dispatch["head_branch"] = json!("v1.2.3");
-    gate.write(LIST, json!({"workflow_runs": [dispatch]}));
+    gate.write(LIST, &json!({"workflow_runs": [dispatch]}));
     let partial: Vec<_> = full_jobs()
         .into_iter()
         .filter(|job| job["name"] != "release smoke (darwin-arm64)")
         .collect();
-    gate.write(JOBS, json!({"jobs": partial}));
+    gate.write(JOBS, &json!({"jobs": partial}));
     gate.refuses("missing: release smoke (darwin-arm64)");
 
     gate.write(
         LIST,
-        json!({"workflow_runs": [main_run("completed", Some("failure"))]}),
+        &json!({"workflow_runs": [main_run("completed", Some("failure"))]}),
     );
     gate.refuses("CI did not pass");
 
-    gate.write(JOBS, json!({"jobs": full_jobs()}));
+    gate.write(JOBS, &json!({"jobs": full_jobs()}));
     for ci in [exact, dispatch] {
-        gate.write(LIST, json!({"workflow_runs": [ci]}));
+        gate.write(LIST, &json!({"workflow_runs": [ci]}));
         let out = gate.run();
         assert!(out.status.success(), "{out:?}");
         let summary = fs::read_to_string(gate.0.join("summary")).unwrap();
