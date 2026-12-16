@@ -11,6 +11,7 @@ const CH: &str = "600000000000000001";
 const WAIT: Duration = Duration::from_secs(30);
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn progress_report_keeps_request_authority_until_final_post() {
     let fake = FakeDiscord::start();
     let mut hub = TestHub::new("");
