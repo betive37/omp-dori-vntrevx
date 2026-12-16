@@ -175,8 +175,14 @@ Verdict count: KEEP 67, SIMPLIFY 21, DROP 5.
 
 ### Progress reporting
 
-20. A progress post is allowed only for: new evidence, a newly observed failure, a completion, or a new blocker. The
-    daemon drops a post identical to the previous one for the same thread.
+Before investigating a request that cannot be answered immediately, Cataly tells the owner an
+observable next step with `answer` and `progress: true`. This is a nonfinal owner reply, not a
+work-session progress mark or a reminder. Cataly reports the outcome without another prompt,
+including failure or blockage, with a final answer. `answer` is final by default, and only
+successful final delivery settles the owed reply. Owner-requested reminders remain watches (23).
+
+20. A work-session progress report is allowed only for: new evidence, a newly observed failure, a completion, or a
+    new blocker. The daemon drops a report identical to the previous one for the same thread.
 21. Unchanged waits (CI, review, an external party) produce no post.
 22. Neither the lead nor a worker may create a goal, timer or polling turn whose only purpose is a status update. The
     extension refuses goal creation whose text has no executable work and stop condition.

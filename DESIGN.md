@@ -49,7 +49,7 @@ These are the public names used in 0.2.11. The frozen specs use the earlier term
 | Question | An OMP form shown to the owner for an answer. | owner question ledger entry |
 | Form / approval / dialog | OMP's `ask` form / a tool-approval prompt / any `extension_ui_request` awaiting an answer. | owner question (OMP), permission request |
 | Grant | A recorded owner authorisation naming act and target. | grant |
-| Owed reply | An admitted request that has not yet received a linked answer. | obligation |
+| Owed reply | An admitted request that has not yet received a successfully delivered linked final answer. Progress answers leave it owed. | obligation |
 | Work request | The task, evidence and constraints handed to a work session through `request` or `request_file`. It is not an owner authorization. | brief |
 | Board / board post | The read-only status view / its copy kept current in a chat. | status view / status message |
 | Restart notice | A status line about resumed sessions and pending replies. | recap, recovery summary |

@@ -109,6 +109,7 @@ pub(crate) struct LeadAnswer {
     /// Checked files posted after the text (canonical paths).
     pub(crate) files: Vec<String>,
     pub(crate) restart_result: bool,
+    pub(crate) progress: bool,
     /// The follow-up's own ID (a timer's occurrence): the same text under another ID is a new
     /// follow-up, not a repeat.
     pub(crate) occurrence: Option<String>,
@@ -160,6 +161,7 @@ impl Shared {
         files: Vec<String>,
         restart_result: bool,
         occurrence: Option<&str>,
+        progress: bool,
     ) -> Result<String, String> {
         if self.health().state == "off" {
             return Err("this messenger's intake is off: nothing can be posted there".into());
@@ -174,6 +176,7 @@ impl Shared {
             to: to.map(str::to_string),
             files,
             restart_result,
+            progress,
             occurrence: occurrence.map(str::to_string),
             done,
         });

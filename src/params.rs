@@ -405,6 +405,8 @@ params! {
     COUNT: "count", Type::Int, "how many lines to read", [Lead], false;
     /// A dialog.
     DIALOG: "dialog", Type::Text, "the dialog ID", [Lead], false;
+    /// A non-final owner report.
+    PROGRESS: "progress", Type::Flag, "answer: post a progress report without settling the owner's request (default false)", [Lead], false;
     /// The answer to a dialog.
     ANSWER: "answer", Type::Open, "the answer, in the shape the dialog asks for", [Lead], false;
     /// A submission's evidence.

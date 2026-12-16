@@ -16,6 +16,10 @@ pub(crate) const QUEUE_CAP_BYTES: i64 = 256 * 1024 * 1024;
 pub(super) const KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
 /// The restart result has one outbox key per original message, independent of the answer text.
 pub(crate) const RESTART_RESULT_SUFFIX: &str = "~restart";
+/// Progress reports have their own durable keys and never settle the request.
+pub(crate) const PROGRESS_SUFFIX: &str = "~progress~";
+/// A final replacement for an earlier answer whose outcome was uncertain.
+pub(crate) const FINAL_SUFFIX: &str = "~final~";
 /// Recent owed-reply rows kept in addition to any older outstanding ones (DISC-OUT req. 34).
 const OWED_KEEP: i64 = 200;
 /// The relay's recent-reply window, not the lifetime of an outstanding reply.
@@ -1124,6 +1128,16 @@ fn write_replies(
                     entry.answer(tx, relay, room, now)?;
                 }
             }
+            if let Some((message, _)) = source.rsplit_once(PROGRESS_SUFFIX) {
+                tx.execute(
+                    "UPDATE handoffs SET answer = 'waiting', updated_ms = ?4 WHERE relay = ?1 \
+                     AND room = ?2 AND message = ?3 AND answer = 'abandoned' \
+                     AND EXISTS (SELECT 1 FROM owed_replies WHERE relay = ?1 AND room = ?2 \
+                                 AND message = ?3 AND settled_ms IS NULL) \
+                     AND NOT EXISTS (SELECT 1 FROM outbox_parts WHERE relay = ?1 AND room = ?2 AND source = ?3)",
+                    params![relay, room, message, now],
+                )?;
+            }
             // A late answer to a request let go with nothing stored is its answer all the same.
             tx.execute(
                 "UPDATE handoffs SET answer = 'posting', updated_ms = ?4 WHERE relay = ?1 AND room = ?2 \
@@ -1163,6 +1177,20 @@ fn write_replies(
                  WHERE relay = ?1 AND room = ?2 AND source = ?3 AND idx = ?4",
                 params![relay, room, source, idx, remote, linked, now],
             )?;
+            if let Some((message, _)) = source.rsplit_once(FINAL_SUFFIX) {
+                tx.execute(
+                    "UPDATE owed_replies SET settled_ms = ?4 WHERE relay = ?1 AND room = ?2 AND message = ?3 \
+                     AND settled_ms IS NULL AND NOT EXISTS (SELECT 1 FROM outbox_parts WHERE relay = ?1 \
+                     AND room = ?2 AND source = ?5 AND state != 'confirmed')",
+                    params![relay, room, message, now, source],
+                )?;
+                tx.execute(
+                    "UPDATE handoffs SET answer = 'posted', updated_ms = ?4 WHERE relay = ?1 AND room = ?2 \
+                     AND message = ?3 AND NOT EXISTS (SELECT 1 FROM outbox_parts WHERE relay = ?1 \
+                     AND room = ?2 AND source = ?5 AND state != 'confirmed')",
+                    params![relay, room, message, now, source],
+                )?;
+            }
             tx.execute(
                 "UPDATE handoffs SET answer = CASE WHEN EXISTS (SELECT 1 FROM outbox_parts \
                  WHERE relay = ?1 AND room = ?2 AND source = ?3 AND uncertain = 1) \
@@ -1313,6 +1341,9 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
          WHERE q.relay = h.relay AND q.room = h.room AND q.message = h.message) \
          AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
                         AND p.source = h.message || ?5 AND p.state = 'pending') \
+         AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
+                        AND (substr(p.source, 1, length(h.message || ?6)) = h.message || ?6 \
+                          OR substr(p.source, 1, length(h.message || ?7)) = h.message || ?7) AND p.state = 'pending') \
          AND EXISTS (SELECT 1 FROM positions p WHERE p.relay = h.relay AND p.room = h.room \
          AND p.position >= h.seq) \
          AND h.relay || ':' || h.room || '/' || h.message \
@@ -1322,7 +1353,9 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
             super::coord::TIMER,
             super::coord::PROMISE,
             inbox::LEAD,
-            RESTART_RESULT_SUFFIX
+            RESTART_RESULT_SUFFIX,
+            PROGRESS_SUFFIX,
+            FINAL_SUFFIX
         ],
     )?;
     // A surviving hand-off needs the answer's route and every follow-up's deduplication key.
@@ -1333,8 +1366,10 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
                          AND o.source = p.source AND o.state = 'pending') \
          AND NOT EXISTS (SELECT 1 FROM handoffs h WHERE h.relay = p.relay AND h.room = p.room \
                          AND h.message = CASE WHEN instr(p.source, '~') > 0 \
-                         THEN substr(p.source, 1, instr(p.source, '~') - 1) ELSE p.source END)",
-        [old],
+                         THEN substr(p.source, 1, instr(p.source, '~') - 1) ELSE p.source END) \
+         AND NOT EXISTS (SELECT 1 FROM owed_replies o WHERE o.relay = p.relay AND o.room = p.room \
+                         AND o.settled_ms IS NULL AND substr(p.source, 1, length(o.message || ?2)) = o.message || ?2)",
+        params![old, PROGRESS_SUFFIX],
     )?;
     super::promise::maintain(tx, old)?;
     lead::prune_answer_bounds(tx)?;
@@ -1595,6 +1630,43 @@ impl Reads {
             .collect()
     }
 
+    /// Pending progress and replacement final reports retain their own sources.
+    pub(crate) fn report_pending(
+        &self,
+        relay: &str,
+    ) -> rusqlite::Result<Vec<(HandoffRow, String, bool)>> {
+        let mut stmt = self.0.prepare(
+            "SELECT h.room, h.message, h.seq, h.target, h.request_id, h.digest, h.state, h.answer, \
+             h.created_ms, p.source FROM handoffs h JOIN outbox_parts p \
+             ON p.relay = h.relay AND p.room = h.room \
+             AND (substr(p.source, 1, length(h.message || ?2)) = h.message || ?2 \
+                  OR substr(p.source, 1, length(h.message || ?3)) = h.message || ?3) \
+             WHERE h.relay = ?1 AND p.state = 'pending' \
+             GROUP BY h.relay, h.room, h.message, p.source ORDER BY MIN(p.created_ms), h.seq",
+        )?;
+        stmt.query_map(params![relay, PROGRESS_SUFFIX, FINAL_SUFFIX], |r| {
+            let source: String = r.get(9)?;
+            let h = handoff_from_row(r)?;
+            let final_report = source.starts_with(format!("{}{FINAL_SUFFIX}", h.message).as_str());
+            Ok((h, source, final_report))
+        })?
+        .collect()
+    }
+
+    pub(crate) fn has_progress(
+        &self,
+        relay: &str,
+        room: &str,
+        message: &str,
+    ) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM outbox_parts WHERE relay = ?1 AND room = ?2 \
+             AND substr(source, 1, length(?3 || ?4)) = ?3 || ?4)",
+            params![relay, room, message, PROGRESS_SUFFIX],
+            |r| r.get(0),
+        )
+    }
+
     /// An external reply can have finished posting before the lane watch sees the turn end.
     /// Keep completed hand-offs from this turn, not every reply retained for a week.
     pub(crate) fn has_external_handoff(
@@ -1713,13 +1785,16 @@ impl Reads {
              JOIN receipts r ON (r.target, r.request_id) = (h.target, h.request_id) \
              JOIN inbox i ON i.id = r.inbox_id \
              JOIN deliveries d ON d.id = i.delivery_id AND d.target = h.target \
-             WHERE h.relay = ?1 AND h.target = ?2 AND h.created_ms >= ?3 \
+             WHERE h.relay = ?1 AND h.target = ?2 AND (h.created_ms >= ?3 OR \
+               (h.answer = 'waiting' AND EXISTS (SELECT 1 FROM outbox_parts p \
+                WHERE p.relay = h.relay AND p.room = h.room \
+                AND substr(p.source, 1, length(h.message || ?4)) = h.message || ?4))) \
                AND h.answer IN ('waiting', 'posting', 'posted') \
                AND h.state IN ('handed', 'delivered') \
                AND EXISTS (SELECT 1 FROM sessions s WHERE s.session_file = d.session_file \
                            AND s.role = 'lead' AND s.stop_how = 'rolled_over')",
         )?;
-        stmt.query_map(params![relay, inbox::LEAD, since], |r| {
+        stmt.query_map(params![relay, inbox::LEAD, since, PROGRESS_SUFFIX], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?
         .collect()

@@ -31,10 +31,11 @@ const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (m
     from your working directory or an open work session's, \
     named by path or by a report-file reference from a held report; posted after the text as Discord attachments, \
     only on Discord and only when message is the owner's own words; \
+    progress?: true for a progress report that leaves the request open; default false for the final answer; \
     id?: only the ID a timer.fired or promise.due event names for that message, so each occurrence's \
     follow-up posts once): \
     posts your answer to that owner message like an automatic answer (split, into the thread started from \
-    it if any) and settles it; later calls for the same message post follow-ups. A repeat with the same text posts \
+    it if any); a confirmed final answer settles it, while progress does not. Later calls for the same message post follow-ups. A repeat with the same text posts \
     only what is missing, where it went (naming another room is refused): after \"still being posted by itself\" it \
     is not needed; after \"may already be posted\" check the room first. With [cataly] answers = \"tool\" it is \
     the only way an answer reaches the owner: your final message is not posted. hub.restart.result (message, text, \
@@ -469,6 +470,10 @@ async fn answer(hub: &Hub, input: &Value, restart_result: bool) -> Result<String
     }
     let mut to = answer_room(input, relay, room)?;
     let occurrence = p::ID.text(input);
+    let progress = p::PROGRESS.flag(input);
+    if restart_result && progress {
+        return Err("the restart result is final: omit progress".into());
+    }
     // An id given at all is checked: a blank one makes no plain answer.
     let id_given = p::ID.raw(input).is_some_and(|id| !id.is_null());
     if restart_result && id_given {
@@ -512,7 +517,16 @@ async fn answer(hub: &Hub, input: &Value, restart_result: bool) -> Result<String
         _ => &hub.slack,
     };
     shared
-        .answer(room, message, text, to, files, restart_result, occurrence)
+        .answer(
+            room,
+            message,
+            text,
+            to,
+            files,
+            restart_result,
+            occurrence,
+            progress,
+        )
         .await
 }
 

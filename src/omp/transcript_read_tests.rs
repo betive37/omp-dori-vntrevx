@@ -718,6 +718,7 @@ fn a_kept_line_that_moved_is_not_trusted() {
         identity: offsets.identity,
         length: offsets.length,
         tags: offsets.tags.clone(),
+        joined: offsets.joined.clone(),
         spoken: None,
     };
     let with_kept = replies(
@@ -789,6 +790,7 @@ fn a_kept_line_that_stopped_speaking_is_not_trusted() {
         identity: offsets.identity,
         length: offsets.length,
         tags: offsets.tags.clone(),
+        joined: offsets.joined.clone(),
         spoken: None,
     };
     let with_kept = replies(
