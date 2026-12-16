@@ -1078,6 +1078,7 @@ fn release_doubts(
     Ok(RelayDone::Released(held))
 }
 
+#[allow(clippy::too_many_lines)]
 fn write_replies(
     tx: &Transaction<'_>,
     change: &RelayWrite,
