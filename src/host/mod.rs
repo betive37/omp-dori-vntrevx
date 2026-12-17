@@ -402,6 +402,13 @@ pub(crate) enum SessionEvent {
     CostCapped {
         message: String,
     },
+    /// A run OMP ended for good on a model error (its last assistant message stopped with `error`,
+    /// after OMP's own retries and fallbacks): nothing answered the input it took in. `message` is
+    /// OMP's error, masked, on one line. Once until the next input or model answer, so a goal or
+    /// background work that fails again by itself is told once.
+    TurnFailed {
+        message: String,
+    },
     /// The session is faulted or fenced; nothing more is delivered.
     Fault {
         reason: String,

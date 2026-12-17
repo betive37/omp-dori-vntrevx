@@ -762,6 +762,9 @@ struct State {
     quota_blocked: Option<String>,
     /// OMP refused a request at the cost cap and it was told, until a model answer comes after it.
     cost_capped: bool,
+    /// A run ended for good on a model error and it was told, until the next input or model
+    /// answer: a goal or background work that fails again on its own is told once.
+    turn_failed: bool,
     spend_offers: VecDeque<i64>,
     cancelled_offers: VecDeque<String>,
     /// The fallback OMP moved to and the hub reported, until the requested model is back.
@@ -980,6 +983,30 @@ fn cut(text: &str) -> (String, bool) {
 
 /// How OMP and providers word a usage limit.
 const USAGE_LIMIT: [&str; 4] = ["usage limit", "quota", "limit reached", "limit exceeded"];
+
+/// Why a run OMP ended for good failed: its last assistant message stopped on an error (OMP's
+/// retries and fallbacks are over once the run ends), in OMP's words, masked and on one line. An
+/// interrupt or the cost cap ends it `aborted`, which is told elsewhere or not at all.
+fn run_failure(frame: &Value) -> Option<String> {
+    let last = frame
+        .get("messages")?
+        .as_array()?
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))?;
+    if last.get("stopReason").and_then(Value::as_str) != Some("error") {
+        return None;
+    }
+    let why = last
+        .get("errorMessage")
+        .and_then(Value::as_str)
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or("the model request failed");
+    Some(crate::jobs::event::one_line(
+        &crate::sys::secrets::mask(why),
+        crate::jobs::event::TEXT_MAX,
+    ))
+}
 
 /// OMP's cost cap (`session.maxCost`): not a usage limit, and no fallback model lifts it.
 fn is_cost_cap(error: &Value) -> bool {
@@ -1328,9 +1355,13 @@ impl Session {
         let (result, written) = inner.rpc.call_at(command, RESPONSE_TIMEOUT).await;
         match result {
             Ok(reply) if reply.success => {
+                let mut st = inner.lock();
                 if idle && !d.steer {
-                    inner.lock().wake_written = written;
+                    st.wake_written = written;
                 }
+                // New input can fail on its own: its failure is told again.
+                st.turn_failed = false;
+                drop(st);
                 DeliverOutcome::Delivered {
                     turn_started: idle && !d.steer,
                     written,
@@ -2114,6 +2145,13 @@ impl Inner {
         st.fresh = false;
         st.awaiting = awaiting;
         st.turn_done = (!will_continue).then(|| Self::terminal_requires_file(frame));
+        if !will_continue
+            && !st.turn_failed
+            && let Some(message) = run_failure(frame)
+        {
+            st.turn_failed = true;
+            self.emit(&mut st, SessionEvent::TurnFailed { message });
+        }
         self.emit(
             &mut st,
             SessionEvent::TurnEnded {
@@ -2233,7 +2271,9 @@ impl Inner {
                 Some("stop" | "toolUse" | "length")
             );
         if answered {
-            self.lock().cost_capped = false;
+            let mut st = self.lock();
+            st.cost_capped = false;
+            st.turn_failed = false;
         }
         let Some(text) = dialogs::message_text(message).filter(|t| !t.trim().is_empty()) else {
             return;
@@ -3523,6 +3563,93 @@ mod tests {
         assert!(told[0].1.starts_with("Cost cap reached"), "{told:?}");
         assert_eq!(told[1].0, 2, "told again only after the answer: {told:?}");
         assert_eq!(session.snapshot().quota_blocked, None);
+    }
+
+    /// OMP's frames, read until `turns` runs ended: the failures told meanwhile.
+    async fn read(
+        fake: &Fake,
+        events: &mut broadcast::Receiver<(u64, SessionEvent)>,
+        frames: Vec<Value>,
+        turns: usize,
+    ) -> Vec<String> {
+        for frame in frames {
+            fake.push(frame);
+        }
+        let (mut ended, mut failed) = (0, Vec::new());
+        while ended < turns {
+            let (_, event) = tokio::time::timeout(Duration::from_secs(3), events.recv())
+                .await
+                .expect("the runs never ended")
+                .unwrap();
+            match event {
+                SessionEvent::TurnEnded { .. } => ended += 1,
+                SessionEvent::TurnFailed { message } => failed.push(message),
+                _ => {}
+            }
+        }
+        failed
+    }
+
+    /// A run OMP ends for good on a model error is told, in OMP's words on one line, once until
+    /// new input or a model answer: a goal or background turn failing again by itself is not told
+    /// again. A retry inside the run and an interrupt are no failure.
+    #[tokio::test]
+    async fn a_failed_run_is_told_once_until_new_input_or_a_model_answer() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let mut events = session.subscribe();
+        let ended = |stop: &str, why: &str, terminal: bool| {
+            json!({"type": "agent_end", "isTerminal": terminal, "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "do it"}]},
+                {"role": "assistant", "content": [], "stopReason": stop, "errorMessage": why}]})
+        };
+        let answer = json!({"type": "message_end", "message": {"role": "assistant",
+            "stopReason": "stop", "content": [{"type": "text", "text": "the answer"}]}});
+        let mut failed = read(
+            &fake,
+            &mut events,
+            vec![
+                ended("error", "overloaded, retrying", false),
+                ended("error", "Provider finish_reason:\ncontent_filter", true),
+                ended("error", "the same again by itself", true),
+                ended("aborted", "interrupted", true),
+                answer,
+                ended("error", "", true),
+            ],
+            5,
+        )
+        .await;
+        let outcome = session
+            .deliver(Delivery {
+                expected_session: fake.session_id(),
+                text: "try once more".into(),
+                timing: Timing::Any,
+                steer: false,
+                fresh: false,
+            })
+            .await;
+        assert!(
+            matches!(outcome, DeliverOutcome::Delivered { .. }),
+            "{outcome:?}"
+        );
+        // The fake answers the prompt with a run of its own; the failing run follows it.
+        failed.extend(
+            read(
+                &fake,
+                &mut events,
+                vec![ended("error", "after new input", true)],
+                2,
+            )
+            .await,
+        );
+        assert_eq!(
+            failed,
+            [
+                "Provider finish_reason: content_filter",
+                "the model request failed",
+                "after new input"
+            ]
+        );
     }
 
     /// Acceptance check 9 (session side): one fallback event per move OMP makes, however often it

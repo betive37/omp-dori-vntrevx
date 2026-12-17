@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A work session whose turn ends on a model error, such as a provider's content filter,
+  now says so in its thread with the error, instead of leaving your message unanswered.
+  Each new message that fails is reported again.
+
 ## 0.2.24 (2026-12-17)
 
 - Windows Setup lets you choose your OMP connection and chat model, even when OMP

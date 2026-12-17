@@ -1142,21 +1142,25 @@ fn check_owner_alerts(lead: &str, urgent_deliveries: i64) {
     hub.stop();
 }
 
-/// The `work.alert`s of OMP's cost cap for work session `key` (owner words in full, urgent), oldest
+/// The `work.alert`s named `what` for work session `key` (owner words in full, urgent), oldest
 /// first. The store is read directly, so it also counts after the hub stopped.
-fn cap_alerts(hub: &TestHub, key: &str) -> Vec<(String, bool)> {
+fn alerts_of(hub: &TestHub, key: &str, what: &str) -> Vec<(String, bool)> {
     let db = recovery::db(hub);
     let mut q = db
         .prepare(
             "SELECT json_extract(fields, '$.notice'), urgent FROM events WHERE kind = 'work.alert' \
-             AND json_extract(fields, '$.what') = 'cost cap reached' \
+             AND json_extract(fields, '$.what') = ?2 \
              AND json_extract(fields, '$.lane') = ?1 ORDER BY id",
         )
         .unwrap();
-    q.query_map([key], |row| Ok((row.get(0)?, row.get(1)?)))
+    q.query_map([key, what], |row| Ok((row.get(0)?, row.get(1)?)))
         .unwrap()
         .map(Result::unwrap)
         .collect()
+}
+
+fn cap_alerts(hub: &TestHub, key: &str) -> Vec<(String, bool)> {
+    alerts_of(hub, key, "cost cap reached")
 }
 
 /// A work session whose turns reach OMP's cost cap during their run raises one urgent alert, not
@@ -1201,6 +1205,37 @@ fn a_cost_capped_work_session_alerts_once_until_the_model_answers_again() {
         "{:?}",
         cap_alerts(&hub, "capped")
     );
+}
+
+/// A work session whose run ends for good on a model error (a provider's content filter) has no
+/// last words to post, so the owner hears it as an urgent alert with OMP's error instead of an
+/// unanswered message; a new message that fails again is told again.
+#[test]
+fn a_run_ending_on_a_model_error_alerts_for_each_failed_message() {
+    let (mut hub, _) = lane_hub("");
+    hub.fixture("omp", "fail", Some("FILTERED"));
+    start(&mut hub);
+    open(
+        &hub,
+        "filtered",
+        &json!({ "brief": "FILTERED: do the work." }),
+    );
+    let failed = |hub: &TestHub| alerts_of(hub, "filtered", "turn failed");
+    hub.until(WAIT, || (failed(&hub).len() == 1).then_some(()));
+    let first = failed(&hub);
+    assert!(first[0].1, "urgent: {first:?}");
+    for said in ["모델 오류", "content_filter"] {
+        assert!(first[0].0.contains(said), "{said}: {first:?}");
+    }
+    lane(
+        &hub,
+        "send",
+        &json!({ "key": "filtered", "text": "FILTERED again" }),
+    )
+    .unwrap();
+    hub.until(WAIT, || (failed(&hub).len() == 2).then_some(()));
+    hub.stop();
+    assert_eq!(failed(&hub).len(), 2, "{:?}", failed(&hub));
 }
 
 /// A report needs the current run, not a category or separate evidence.
