@@ -6,6 +6,8 @@
   It checks for OMP before installation, shows download and installation progress,
   and tells you when progress has stopped updating. Reopen Setup to diagnose
   unresponsive chat and review available repairs before applying them.
+- On Windows, checking whether Cataly is running no longer makes a restarting
+  hub give up immediately when the check briefly holds a shared lock.
 
 ## 0.2.25 (2026-12-17)
 

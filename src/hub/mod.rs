@@ -384,7 +384,7 @@ pub(crate) fn run(paths: &Paths) -> ExitCode {
             ],
         );
     }));
-    let hub_lock = match lock::acquire(&paths.lock_file()) {
+    let hub_lock = match lock::acquire_hub(&paths.lock_file()) {
         Ok(LockOutcome::Acquired(lock)) => lock,
         Ok(LockOutcome::Held { pid }) => {
             let who = pid.map_or_else(|| "another process".to_string(), |p| format!("pid {p}"));
