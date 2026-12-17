@@ -44,9 +44,18 @@ fn closed(fake: &FakeDiscord, thread: &str, id: &str) {
 fn responses(hub: &TestHub) -> Vec<Value> {
     std::fs::read_to_string(hub.root.join("bin/omp-data/responses"))
         .unwrap_or_default()
-        .lines()
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+// Closing a card and an idle readback can both precede OMP reading the pipe.
+fn wait_responses(hub: &TestHub, count: usize) -> Vec<Value> {
+    hub.until(WAIT, || {
+        let replies = responses(hub);
+        (replies.len() >= count).then_some(replies)
+    })
 }
 
 #[test]
@@ -87,7 +96,7 @@ fn only_the_owner_in_the_work_thread_can_answer_a_radio_form() {
     fake.press(OWNER, &thread, id, &button(&card, 0));
     assert_eq!(callback(&fake, 3).body["type"], 4);
     assert_eq!(
-        responses(&hub),
+        wait_responses(&hub, 1),
         [json!({"type":"extension_ui_response", "id":"review",
             "data":{"result":"rollback", "branch":"unshown"}})]
     );
@@ -108,6 +117,8 @@ fn a_reused_work_dialog_id_does_not_inherit_the_previous_press() {
     assert_eq!(callback(&fake, 0).body["type"], 6);
     let local = hub.cli(&["work", "answer", "w-1", "same", r#"{"confirmed":false}"#]);
     assert!(local.status.success(), "{local:?}");
+    let local_answer = json!({"type":"extension_ui_response", "id":"same", "confirmed":false});
+    assert_eq!(wait_responses(&hub, 1), std::slice::from_ref(&local_answer));
     desk_idle(&hub);
     ask(&hub, confirm("Second request?"));
     let second = posted(&fake, &thread, "Second request?");
@@ -116,7 +127,6 @@ fn a_reused_work_dialog_id_does_not_inherit_the_previous_press() {
     closed(&fake, &thread, old);
     fake.press(OWNER, &thread, current, &button(&first, 0));
     assert_eq!(callback(&fake, 1).body["type"], 4);
-    let local_answer = json!({"type":"extension_ui_response", "id":"same", "confirmed":false});
     assert_eq!(responses(&hub), std::slice::from_ref(&local_answer));
     let reply = now_id();
     let mut yes = FakeDiscord::message(&thread, reply, OWNER, "Yes");
@@ -125,7 +135,7 @@ fn a_reused_work_dialog_id_does_not_inherit_the_previous_press() {
     closed(&fake, &thread, current);
     desk_idle(&hub);
     assert_eq!(
-        responses(&hub),
+        wait_responses(&hub, 2),
         [
             local_answer,
             json!({"type":"extension_ui_response", "id":"same", "confirmed":true})
@@ -186,7 +196,7 @@ fn a_work_form_default_submits_the_checked_value_to_the_lane() {
     closed(&fake, &thread, card["id"].as_str().unwrap());
     desk_idle(&hub);
     assert_eq!(
-        responses(&hub),
+        wait_responses(&hub, 1),
         [json!({
             "type":"extension_ui_response", "id":"d1", "data":{"color":"Blue"}
         })]
