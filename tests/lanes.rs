@@ -1231,6 +1231,9 @@ fn a_run_ending_on_a_model_error_settles_the_owners_message_as_failed() {
         (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
     let id = 700_000_000_000_000_021_u64;
+    let mark = |emoji: &str| format!("/messages/{id}/reactions/{emoji}/@me");
+    let warning = mark("%E2%9A%A0%EF%B8%8F");
+    let receipt = fake.hold("PUT", &format!("/channels/{THREAD}{warning}"));
     fake.say(FakeDiscord::message(
         THREAD,
         id,
@@ -1255,16 +1258,11 @@ fn a_run_ending_on_a_model_error_settles_the_owners_message_as_failed() {
             })
             .then_some(())
     });
-    let mark = |emoji: &str| format!("/messages/{id}/reactions/{emoji}/@me");
-    hub.until(WAIT, || {
-        (!fake.calls("DELETE", &mark("%E2%8F%B3")).is_empty()).then_some(())
+    // Discord has received the warning but has not acknowledged it. The failure must
+    // already be committed, independently of the speed of the reaction requests.
+    fake.wait(WAIT, |f| {
+        (!f.calls("PUT", &warning).is_empty()).then_some(())
     });
-    assert_eq!(fake.calls("PUT", &mark("%E2%9A%A0%EF%B8%8F")).len(), 1);
-    assert!(
-        fake.calls("PUT", &mark("%E2%9C%85")).is_empty(),
-        "never marked done"
-    );
-    // The hand-off is let go after the marks change: wait for it rather than read it once.
     let answer = |hub: &TestHub| -> String {
         recovery::db(hub)
             .query_row(
@@ -1275,6 +1273,19 @@ fn a_run_ending_on_a_model_error_settles_the_owners_message_as_failed() {
             .unwrap()
     };
     hub.until(WAIT, || (answer(&hub) == "abandoned").then_some(()));
+    assert!(
+        fake.calls("DELETE", &mark("%E2%8F%B3")).is_empty(),
+        "warning not acknowledged"
+    );
+    receipt.send(()).unwrap();
+    hub.until(WAIT, || {
+        (!fake.calls("DELETE", &mark("%E2%8F%B3")).is_empty()).then_some(())
+    });
+    assert_eq!(fake.calls("PUT", &warning).len(), 1);
+    assert!(
+        fake.calls("PUT", &mark("%E2%9C%85")).is_empty(),
+        "never marked done"
+    );
     lane(
         &hub,
         "send",
