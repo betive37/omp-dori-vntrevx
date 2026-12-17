@@ -12,6 +12,7 @@ use serde::Deserialize;
 use crate::relay::http;
 use crate::sys::fs::write_atomic;
 
+use super::Activation;
 use super::package::{self, ARCHIVE_MAX, LICENSE_MAX, Revision};
 
 const GITHUB: &str = "https://github.com/dbc-hbin/omp-superkit";
@@ -51,7 +52,7 @@ pub(crate) async fn prepare_worker(
     }
     let published = Published::resolve(&release).await?;
     require_ahead(SEED_COMMIT, &published.revision.commit).await?;
-    Ok(published.install(&root, (omp, path)).await?.path)
+    Ok(published.install(&root, (omp, path), None).await?.path)
 }
 
 fn package_url(tag: &str) -> String {
@@ -200,6 +201,7 @@ impl<'a> Published<'a> {
         &self,
         root: &Path,
         omp: (&Path, Option<&str>),
+        activation: Option<&Activation>,
     ) -> Result<package::Package, String> {
         let license_commit = if self.revision.tag == SEED_TAG {
             LICENSE_COMMIT
@@ -208,6 +210,9 @@ impl<'a> Published<'a> {
         };
         let (archive, license) =
             download_bundle(&self.asset.browser_download_url, license_commit).await?;
+        if let Some(activation) = activation {
+            activation.verifying();
+        }
         package::install(
             root,
             &self.revision,
@@ -322,9 +327,13 @@ async fn seed(root: &Path, omp: &Path) -> Result<String, String> {
     Ok(revision.tag)
 }
 
-pub(super) async fn update(root: &Path, omp: &Path) -> Result<Option<String>, String> {
+pub(super) async fn update(
+    root: &Path,
+    omp: &Path,
+    activation: &Activation,
+) -> Result<Option<String>, String> {
     let current = package::active(root)?;
-    let latest = update_latest(root, omp, current.as_ref().map(|(r, _)| r)).await;
+    let latest = update_latest(root, omp, current.as_ref().map(|(r, _)| r), activation).await;
     if current.is_none() && matches!(latest, Err(_) | Ok(None)) {
         match seed(root, omp).await {
             Ok(tag) => return Ok(Some(tag)),
@@ -343,9 +352,10 @@ async fn update_latest(
     root: &Path,
     omp: &Path,
     current: Option<&Revision>,
+    activation: &Activation,
 ) -> Result<Option<String>, String> {
     let latest: Release = json("releases/latest").await?;
-    update_from_release(root, omp, current, &latest).await
+    update_from_release(root, omp, current, &latest, activation).await
 }
 
 async fn update_from_release(
@@ -353,6 +363,7 @@ async fn update_from_release(
     omp: &Path,
     current: Option<&Revision>,
     latest: &Release,
+    activation: &Activation,
 ) -> Result<Option<String>, String> {
     let (_, digest) = latest.package()?;
     let tag = latest.tag_name.as_str();
@@ -369,7 +380,9 @@ async fn update_from_release(
     let published = Published::resolve(latest).await?;
     let base = current.map_or(SEED_COMMIT, |r| r.commit.as_str());
     require_ahead(base, &published.revision.commit).await?;
-    published.install(root, (omp, None)).await?;
+    published
+        .install(root, (omp, None), current.map(|_| activation))
+        .await?;
     // A prior attempt may already have staged this revision without activating it. The source
     // proof can be reused, but current release metadata must still match before activation.
     published.recheck().await?;
@@ -494,9 +507,11 @@ mod tests {
         // Exercise the ordinary upgrade path, not the compiled-in seed exception.
         let previous: Release = json("releases/tags/v0.5.3").await.unwrap();
         let previous = Published::resolve(&previous).await.unwrap();
-        let updated = update_from_release(&root, &omp, Some(&previous.revision), &release)
-            .await
-            .unwrap();
+        let activation = Activation::default();
+        let updated =
+            update_from_release(&root, &omp, Some(&previous.revision), &release, &activation)
+                .await
+                .unwrap();
         assert_eq!(updated.as_deref(), Some(SEED_TAG));
         let (active, installed) = package::active(&root).unwrap().unwrap();
         assert_eq!(active, seed_revision());
@@ -510,9 +525,10 @@ mod tests {
 
         // A staged copy can survive an interrupted update that did not write the active pointer.
         std::fs::remove_file(root.join("active.json")).unwrap();
-        let updated = update_from_release(&root, &omp, Some(&previous.revision), &release)
-            .await
-            .unwrap();
+        let updated =
+            update_from_release(&root, &omp, Some(&previous.revision), &release, &activation)
+                .await
+                .unwrap();
         assert_eq!(updated.as_deref(), Some(SEED_TAG));
         assert_eq!(
             package::active(&root).unwrap().unwrap().1.path,

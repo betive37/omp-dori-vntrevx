@@ -31,10 +31,11 @@ const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (m
     from your working directory or an open work session's, \
     named by path or by a report-file reference from a held report; posted after the text as Discord attachments, \
     only on Discord and only when message is the owner's own words; \
+    progress?: true for a progress report that leaves the request open; default false for the final answer; \
     id?: only the ID a timer.fired or promise.due event names for that message, so each occurrence's \
     follow-up posts once): \
     posts your answer to that owner message like an automatic answer (split, into the thread started from \
-    it if any) and settles it; later calls for the same message post follow-ups. A repeat with the same text posts \
+    it if any); a confirmed final answer settles it, while progress does not. Later calls for the same message post follow-ups. A repeat with the same text posts \
     only what is missing, where it went (naming another room is refused): after \"still being posted by itself\" it \
     is not needed; after \"may already be posted\" check the room first. With [cataly] answers = \"tool\" it is \
     the only way an answer reaches the owner: your final message is not posted. hub.restart.result (message, text, \
@@ -108,6 +109,9 @@ const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (m
     evidence: the owner named it or a platform only it has, or the repository is listed for it), \
     workspace? (empty: for work on a worker without a Git checkout; give worker and omit cwd and worktree), \
     expires_hours? (worker-offline wait), message?: owner's word to bypass the session or worker cap), \
+    For checks, prefer reproducible commands that test the task's exact artifacts (PR number, branch, or commit), \
+    not broad date or author searches. Check any time bound against current UTC before opening. \
+    Use an owner check only when a person must judge the result. \
     work.status (key? for one work session, all? to include closed sessions; includes live state, last report and delivery doubt; \
     with key, its row lists workflows when that lane can activate them), \
     work.stop (key, message: the owner's request, reason?), work.submit (key, evidence?), \
@@ -116,9 +120,10 @@ const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (m
     work.clean (key, message: the owner's word; removes a closed session's kept worktree when only ignored files \
     such as build caches remain, deleting them with it), \
     work.send (key, text, id?, steer?, workflow?), work.read (key, count?), work.answer (key, dialog, answer). \
-    For authorized substantive work, choose a suitable managed workflow yourself when available. Use workflow on work.open \
-    to select the initial brief's mode or on work.send to select the mode for a new brief in an existing lane \
-    (choose from that lane's work.status workflows, and do not use steer). Use super for general work, super-plan for planning, \
+    For authorized substantive work, choose a suitable managed workflow yourself when available. Set workflow on the first \
+    work.open so the initial brief uses it. For a new brief in an existing lane, work.send with workflow waits for the \
+    current turn to end; choose from that lane's work.status workflows and do not use steer. \
+    Use super for general work, super-plan for planning, \
     super-run for an approved plan, super-research for deep investigation, super-graph for a task graph; \
     superstack for one-turn skill routing, orchestrate for subagent coordination, workflowz for eval workflows, \
     or jevify for bulk judging against a rubric. Omit workflow for ordinary conversation, look-only work or when unavailable. \
@@ -469,6 +474,10 @@ async fn answer(hub: &Hub, input: &Value, restart_result: bool) -> Result<String
     }
     let mut to = answer_room(input, relay, room)?;
     let occurrence = p::ID.text(input);
+    let progress = p::PROGRESS.flag(input);
+    if restart_result && progress {
+        return Err("the restart result is final: omit progress".into());
+    }
     // An id given at all is checked: a blank one makes no plain answer.
     let id_given = p::ID.raw(input).is_some_and(|id| !id.is_null());
     if restart_result && id_given {
@@ -512,7 +521,16 @@ async fn answer(hub: &Hub, input: &Value, restart_result: bool) -> Result<String
         _ => &hub.slack,
     };
     shared
-        .answer(room, message, text, to, files, restart_result, occurrence)
+        .answer(
+            room,
+            message,
+            text,
+            to,
+            files,
+            restart_result,
+            occurrence,
+            progress,
+        )
         .await
 }
 

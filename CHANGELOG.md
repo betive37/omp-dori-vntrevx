@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## 0.2.25 (2026-12-17)
+
+- Answer a headless work session's questions in its Discord thread. Answers are bound to the
+  original session and question. Permission approvals keep their existing restrictions.
+- A work session reports a terminal model error instead of failing silently. Its affected
+  thread messages get a warning mark. A new failed input gets a new alert.
+- `cataly status discord`, `telegram` or `slack` shows how to release a conversation held
+  for a failed hand-off. `cataly relay release <relay:room/message>` gives up that one
+  message without resending it, preserving other messages and rooms.
+- `answer` accepts `progress: true`. A progress report leaves the original reply open
+  through retries and restarts; only a fully posted final answer settles it.
+- Continue on a submission card returns work without confirming it and tells the work session
+  to wait for instructions instead of resubmitting unchanged work.
+- Cataly is guided to select a managed workflow when opening work and to check the exact
+  artifacts, asking the owner only when a person must judge.
+- A local session whose cached Superkit fails its startup check can use a replacement
+  already being verified, within the existing startup limit. Initial asset downloads
+  do not delay startup, and running sessions are unchanged.
+- This release has Cataly's signed checksums but no Apple Developer ID signature or notarization.
+  macOS may ask for renewed approval or privacy permissions.
+
 ## 0.2.24 (2026-12-17)
 
 - Windows Setup lets you choose your OMP connection and chat model, even when OMP

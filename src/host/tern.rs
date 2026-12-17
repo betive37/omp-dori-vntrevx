@@ -84,6 +84,7 @@ pub(crate) struct Tern {
     pub(crate) omp: PathBuf,
     pub(crate) state: PathBuf,
     pub(crate) store: Store,
+    pub(crate) superkit_activation: superkit::Activation,
     pub(crate) socket: PathBuf,
     /// Where deliveries over 64 KiB are written for the agent to read.
     pub(crate) spill: PathBuf,
@@ -252,7 +253,14 @@ impl Runtime for Tern {
             deadline,
             spec.recovery_deadline,
             superkit::LOCAL_PREPARE_LIMIT,
-            superkit::selected_for_omp(&self.store, &self.state, role, &self.omp, &mut cancel),
+            superkit::selected_for_omp(
+                &self.store,
+                &self.state,
+                role,
+                &self.omp,
+                &self.superkit_activation,
+                &mut cancel,
+            ),
         )
         .await?;
         super::startup::check_spawn_cancel(&cancel)?;
@@ -934,6 +942,7 @@ impl Port {
                 let id = text_of(params, "call").unwrap_or(kind).to_string();
                 let dialog = Dialog {
                     id,
+                    opened: st.log.last() + 1,
                     title: text_of(params, "tool").map(str::to_string),
                     message: None,
                     kind: DialogKind::Unsupported,
@@ -1051,6 +1060,7 @@ impl Port {
         }
         let dialog = Dialog {
             id: call.to_string(),
+            opened: st.log.last() + 1,
             title: None,
             message: None,
             kind: DialogKind::Ask,
@@ -1694,10 +1704,11 @@ impl Control for Session {
         Ok(goal)
     }
 
-    async fn answer(
+    async fn answer_at(
         &self,
         session_id: &str,
         dialog_id: &str,
+        opened: Option<u64>,
         answer: &Value,
     ) -> Result<(), String> {
         let dialog = {
@@ -1712,7 +1723,7 @@ impl Control for Session {
             }
             st.dialogs
                 .iter()
-                .find(|d| d.id == dialog_id)
+                .find(|d| d.id == dialog_id && opened.is_none_or(|n| d.opened == n))
                 .cloned()
                 .ok_or("no such dialog")?
         };

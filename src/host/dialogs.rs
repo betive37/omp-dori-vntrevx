@@ -271,6 +271,9 @@ pub(crate) enum DialogKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Dialog {
     pub(crate) id: String,
+    /// The opening event in this child. OMP can reuse an ID, even within one session.
+    #[serde(skip)]
+    pub(crate) opened: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -291,6 +294,7 @@ impl Dialog {
     const fn bare(id: String, kind: DialogKind) -> Self {
         Self {
             id,
+            opened: 0,
             title: None,
             message: None,
             kind,

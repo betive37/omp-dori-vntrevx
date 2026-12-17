@@ -49,7 +49,7 @@ These are the public names used in 0.2.11. The frozen specs use the earlier term
 | Question | An OMP form shown to the owner for an answer. | owner question ledger entry |
 | Form / approval / dialog | OMP's `ask` form / a tool-approval prompt / any `extension_ui_request` awaiting an answer. | owner question (OMP), permission request |
 | Grant | A recorded owner authorisation naming act and target. | grant |
-| Owed reply | An admitted request that has not yet received a linked answer. | obligation |
+| Owed reply | An admitted request that has not yet received a successfully delivered linked final answer. Progress answers leave it owed. | obligation |
 | Work request | The task, evidence and constraints handed to a work session through `request` or `request_file`. It is not an owner authorization. | brief |
 | Board / board post | The read-only status view / its copy kept current in a chat. | status view / status message |
 | Restart notice | A status line about resumed sessions and pending replies. | recap, recovery summary |
@@ -727,6 +727,14 @@ not establish a hard no-spend guarantee:
   requests; Cataly is told once (OPC-58, OPC-64). A completed turn ends the block. Cataly's block
   is kept in `meta` (`lead_quota_blocked`), so its next session after a sleep, a restart or a hub
   restart starts blocked too.
+- A headless work session's run that OMP ends for good on a model error (its last assistant message
+  stops with `error` after OMP's retries and fallbacks, such as a provider's content filter) has no
+  last words, so the owner hears it as an urgent alert in its thread with OMP's error. The owner's
+  messages in its thread still waiting for this run are settled as failed: ⚠️ replaces ⏳.
+  The session handle and delivery markers must match their stored receipts. A queued follow-up
+  that fails in a separate run gets a new alert even if it was written before the previous
+  failure. A goal or background turn failing again without new input adds nothing; a model
+  answer re-arms the alert. Cataly's own requests keep the relay's handling.
 - Guidance text for Cataly and work sessions says: never redeem a reset, buy credits, enable overage or switch
   account, provider or model yourself; OMP's configured fallback may change the model for you; when it is
   exhausted, stop, save progress and report. This replaces the stricter "no switching" wording in LANE req. 13

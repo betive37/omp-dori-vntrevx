@@ -393,8 +393,8 @@ fn ids(text: &str) -> Vec<usize> {
 
 impl<T: Runtime> Intake<T> {
     /// Submit must never see an unconfirmed selection or part of a modal submission.
-    async fn change_draft(&self, dialog: &str, press: &Press, changes: Vec<(usize, Val)>) {
-        let Some(card) = self.cards.take(dialog) else {
+    async fn change_draft(&self, card: &Card, press: &Press, changes: Vec<(usize, Val)>) {
+        let Some(card) = self.cards.take(&card.dialog, card.message) else {
             return;
         };
         self.acknowledge_answer(&card, press, Some(changes)).await;
@@ -417,7 +417,7 @@ impl<T: Runtime> Intake<T> {
                 return;
             }
             let changes = vec![(n, Val::Picks(picks.unwrap_or_default()))];
-            return self.change_draft(&card.dialog, &press, changes).await;
+            return self.change_draft(&card, &press, changes).await;
         }
         if let Some(list) = action.strip_prefix("m:") {
             let wanted = ids(list);
@@ -459,7 +459,7 @@ impl<T: Runtime> Intake<T> {
                 }
             }
             if errors.is_empty() {
-                self.change_draft(&card.dialog, &press, changes).await;
+                self.change_draft(&card, &press, changes).await;
             } else {
                 self.refuse(&press, &words.not_taken(&errors)).await;
             }
@@ -468,7 +468,7 @@ impl<T: Runtime> Intake<T> {
         if action != "go" {
             return self.refuse(&press, words.not_part).await;
         }
-        let Some(card) = self.cards.take(&card.dialog) else {
+        let Some(card) = self.cards.take(&card.dialog, card.message) else {
             return;
         };
         match answer(&card.kind, &items, &card.draft, &words) {
@@ -608,6 +608,7 @@ mod tests {
             assert_eq!(answer, json!({ "data": { "note": "hi" } }));
             let dialog = Dialog {
                 id: "d1".into(),
+                opened: 0,
                 title: None,
                 message: None,
                 kind: DialogKind::Form,

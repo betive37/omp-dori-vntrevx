@@ -172,6 +172,9 @@ pub(crate) trait Threads: Send + Sync {
     /// The Discord category of the channel a thread sits in (of the channel itself when `room` is
     /// no thread), for `[cataly.categories]`.
     fn category<'a>(&'a self, room: &'a str) -> BoxFut<'a, Category>;
+    /// Replaces the receipt mark on the owner's message `message` in `thread` with the failed
+    /// mark: the work session took it in and its turn ended on an error, without an answer.
+    fn failed<'a>(&'a self, thread: &'a str, message: &'a str) -> BoxFut<'a, Result<(), String>>;
 }
 
 pub(crate) struct NewThread {
@@ -233,10 +236,46 @@ pub(crate) enum Caller {
 
 /// Whether `caller` may give `answer` to the lane's pending `dialog`: an eval approval is the
 /// owner's own, so the lead may deny one (or cancel it) but never approve it.
-fn may_answer(caller: &Caller, dialog: Option<&crate::host::Dialog>, answer: &Value) -> bool {
+fn may_answer(caller: &Caller, dialog: &crate::host::Dialog, answer: &Value) -> bool {
     *caller == Caller::Owner
-        || !dialog.is_some_and(crate::host::Dialog::asks_eval)
+        || !dialog.asks_eval()
         || answer["value"].as_str().is_none_or(|v| v == "Deny")
+}
+
+/// The binding behind a Discord card. The child view changes at every start, the opening
+/// at every dialog request, even when the work key, session and OMP dialog ID all repeat.
+#[derive(Debug, Clone)]
+pub(crate) struct LaneDialog {
+    pub(crate) key: String,
+    pub(crate) thread: Option<Snowflake>,
+    view: u64,
+    session_id: String,
+    id: String,
+    opened: u64,
+}
+
+impl LaneDialog {
+    pub(crate) fn card_key(&self) -> String {
+        format!(
+            "lane:{}:{}:{}:{}:{}:{}",
+            self.key,
+            self.view,
+            self.opened,
+            self.thread.map_or(0, Snowflake::seq),
+            self.session_id,
+            self.id
+        )
+    }
+
+    fn pending<'a>(&self, snapshot: &'a crate::host::Snapshot) -> Option<&'a crate::host::Dialog> {
+        if snapshot.view != self.view || snapshot.session_id.as_ref() != Some(&self.session_id) {
+            return None;
+        }
+        snapshot
+            .dialogs
+            .iter()
+            .find(|d| d.id == self.id && d.opened == self.opened)
+    }
 }
 
 /// The lanes of this hub.
@@ -271,7 +310,7 @@ pub(crate) struct Lanes<R: Runtime> {
     posts: Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>,
     /// Wakes the lane pass early (a state change, a claim, a turn end, a message to a lane).
     pub(crate) nudge: Notify,
-    /// Wakes the Discord relay when a lane's dialog opens or closes, for its eval approval cards.
+    /// Wakes the Discord relay for dialog cards and submission proofs.
     pub(crate) approvals: Notify,
     /// Wakes the Discord relay after turn readback to check outstanding hand-offs.
     pub(crate) answered: Notify,
@@ -345,56 +384,62 @@ impl<R: Runtime> Lanes<R> {
         self.live_map().get(key).filter(|s| s.alive()).cloned()
     }
 
-    /// The live lanes' pending eval approvals, each with the lane's key and thread (`relay:room`),
-    /// for the owner's approval cards. Dialog IDs are each lane session's own.
-    pub(crate) async fn eval_approvals(
-        &self,
-    ) -> Vec<(String, Option<String>, crate::host::Dialog)> {
-        let pending: Vec<(String, crate::host::Dialog)> = self
+    /// Only headless work sessions mirror their own questions here. Of their permissions, only
+    /// eval has a remote approval path. A question never borrows the lead's room.
+    pub(crate) async fn card_dialogs(&self) -> Vec<(LaneDialog, crate::host::Dialog)> {
+        use crate::host::dialogs::DialogKind;
+
+        let pending: Vec<_> = self
             .live_map()
             .iter()
-            .filter(|(_, s)| s.alive())
-            .flat_map(|(key, s)| {
-                let dialogs = s.snapshot().dialogs.clone();
-                dialogs
-                    .into_iter()
-                    .filter(crate::host::Dialog::asks_eval)
-                    .map(|d| (key.clone(), d))
-                    .collect::<Vec<_>>()
+            .filter(|(_, session)| session.alive())
+            .filter_map(|(key, session)| {
+                let snap = session.snapshot();
+                (snap.runtime == "headless" && !snap.dialogs.is_empty())
+                    .then(|| (key.clone(), snap))
             })
             .collect();
-        if pending.is_empty() {
-            return Vec::new();
+        let mut cards = Vec::new();
+        for (key, snap) in pending {
+            let Ok((rec, _)) = self.load(&key).await else {
+                continue;
+            };
+            let Some(session_id) = &snap.session_id else {
+                continue;
+            };
+            if !rec.open()
+                || rec.intent.is_some()
+                || rec.session_id.as_ref() != Some(session_id)
+                || rec.handle.as_ref() != Some(&snap.handle)
+            {
+                continue;
+            }
+            let thread = rec.discord_thread().and_then(Snowflake::parse);
+            for dialog in &snap.dialogs {
+                if !dialog.asks_eval() && (dialog.kind == DialogKind::Approval || thread.is_none())
+                {
+                    continue;
+                }
+                let target = LaneDialog {
+                    key: key.clone(),
+                    thread,
+                    view: snap.view,
+                    session_id: session_id.clone(),
+                    id: dialog.id.clone(),
+                    opened: dialog.opened,
+                };
+                cards.push((target, dialog.clone()));
+            }
         }
-        let rows = self
-            .env
-            .store
-            .read(|r| r.lanes(true))
-            .await
-            .unwrap_or_default();
-        pending
-            .into_iter()
-            .map(|(key, dialog)| {
-                let thread = rows
-                    .iter()
-                    .find(|r| r.key == key)
-                    .and_then(|r| r.thread.clone());
-                (key, thread, dialog)
-            })
-            .collect()
+        cards
     }
 
-    /// A lane's pending dialog `id`, if it is still open.
-    pub(crate) fn pending_dialog(&self, key: &str, id: &str) -> Option<crate::host::Dialog> {
-        self.session(key)?
-            .snapshot()
-            .dialogs
-            .iter()
-            .find(|d| d.id == id)
-            .cloned()
+    /// The dialog the owner saw, never a replacement that happens to have the same ID.
+    pub(crate) fn pending_dialog(&self, card: &LaneDialog) -> Option<crate::host::Dialog> {
+        card.pending(&self.session(&card.key)?.snapshot()).cloned()
     }
 
-    /// A lane's dialog opened or closed: oversight and the approval cards look again.
+    /// A lane's dialog opened or closed: oversight and the cards look again.
     pub(super) fn dialogs_changed(&self) {
         self.nudge.notify_one();
         self.approvals.notify_one();
@@ -901,6 +946,7 @@ impl<R: Runtime> Lanes<R> {
                     p::DIALOG.some(input)?,
                     p::ANSWER.raw(input).unwrap_or(&Value::Null),
                     &caller,
+                    None,
                 )
                 .await
                 .map(|()| json!("answered")),
@@ -2340,6 +2386,15 @@ impl<R: Runtime> Lanes<R> {
         Ok((rec, rev, session))
     }
 
+    pub(crate) async fn answer_card(
+        &self,
+        card: &LaneDialog,
+        answer: &Value,
+    ) -> Result<(), String> {
+        self.answer(&card.key, &card.id, answer, &Caller::Owner, Some(card))
+            .await
+    }
+
     /// Answers the lane's pending dialog (LANE req. 34). An eval approval is the owner's own: the
     /// lead may deny one, never approve it.
     async fn answer(
@@ -2348,6 +2403,7 @@ impl<R: Runtime> Lanes<R> {
         dialog: &str,
         answer: &Value,
         caller: &Caller,
+        card: Option<&LaneDialog>,
     ) -> Result<(), String> {
         let session = self.session(key).ok_or("the work session is not live")?;
         let (rec, _) = self.load(key).await?;
@@ -2355,12 +2411,21 @@ impl<R: Runtime> Lanes<R> {
         if !rec.open() || rec.intent.is_some() || snapshot.session_id != rec.session_id {
             return Err("the work session is closed, closing or bound to another session".into());
         }
-        let asked = snapshot.dialogs.iter().find(|d| d.id == dialog);
+        let asked = match card {
+            Some(card) if rec.discord_thread().and_then(Snowflake::parse) == card.thread => {
+                card.pending(&snapshot)
+            }
+            Some(_) => None,
+            None => snapshot.dialogs.iter().find(|d| d.id == dialog),
+        }
+        .ok_or("no such pending dialog")?;
         if !may_answer(caller, asked, answer) {
             return Err(EVAL_OWNERS.into());
         }
-        let id = rec.session_id.unwrap_or_default();
-        session.answer(&id, dialog, answer).await
+        let id = rec.session_id.ok_or("the work session is not bound")?;
+        session
+            .answer_at(&id, dialog, Some(asked.opened), answer)
+            .await
     }
 
     pub(super) async fn empty_retry_action(&self, key: &str) -> Result<&'static str, String> {
@@ -3389,6 +3454,7 @@ mod tests {
         use crate::host::dialogs::DialogKind;
         let dialog = |title: &str| crate::host::Dialog {
             id: "d".into(),
+            opened: 0,
             title: Some(title.into()),
             message: None,
             kind: DialogKind::Approval,
@@ -3402,20 +3468,16 @@ mod tests {
         let approve = json!({ "value": "Approve" });
         let deny = json!({ "value": "Deny" });
         let cancel = json!({ "cancelled": true });
-        assert!(!may_answer(&Caller::Lead, Some(&eval), &approve));
+        assert!(!may_answer(&Caller::Lead, &eval, &approve));
         assert!(!may_answer(
             &Caller::Lead,
-            Some(&eval),
+            &eval,
             &json!({ "value": "Approve Once" })
         ));
-        assert!(may_answer(&Caller::Lead, Some(&eval), &deny));
-        assert!(may_answer(&Caller::Lead, Some(&eval), &cancel));
-        assert!(may_answer(&Caller::Owner, Some(&eval), &approve));
-        assert!(may_answer(&Caller::Lead, Some(&bash), &approve));
-        assert!(
-            may_answer(&Caller::Lead, None, &approve),
-            "no such dialog: the session says so"
-        );
+        assert!(may_answer(&Caller::Lead, &eval, &deny));
+        assert!(may_answer(&Caller::Lead, &eval, &cancel));
+        assert!(may_answer(&Caller::Owner, &eval, &approve));
+        assert!(may_answer(&Caller::Lead, &bash, &approve));
     }
 
     const SOURCE: &str = "discord:100000000000000010/100000000000000040";
@@ -3467,6 +3529,10 @@ mod tests {
 
         fn category<'a>(&'a self, _: &'a str) -> BoxFut<'a, Category> {
             panic!("thread creation reads no category")
+        }
+
+        fn failed<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFut<'a, Result<(), String>> {
+            panic!("thread creation marks no message")
         }
     }
 

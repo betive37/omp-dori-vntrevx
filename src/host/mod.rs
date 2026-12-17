@@ -402,6 +402,15 @@ pub(crate) enum SessionEvent {
     CostCapped {
         message: String,
     },
+    /// A run OMP ended for good on a model error (its last assistant message stopped with `error`,
+    /// after OMP's own retries and fallbacks): nothing answered the input it took in. `message` is
+    /// OMP's error, masked, on one line; `inputs` the delivery IDs of the run's batches.
+    /// Once per input: a goal or
+    /// background work that fails again with no input since is not told again.
+    TurnFailed {
+        message: String,
+        inputs: Vec<String>,
+    },
     /// The session is faulted or fenced; nothing more is delivered.
     Fault {
         reason: String,
@@ -787,6 +796,16 @@ pub(crate) trait Control: Send + Sync + 'static {
         &self,
         session_id: &str,
         dialog_id: &str,
+        answer: &Value,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        self.answer_at(session_id, dialog_id, None, answer)
+    }
+    /// For a previously selected dialog, check its opening again under the session lock.
+    fn answer_at(
+        &self,
+        session_id: &str,
+        dialog_id: &str,
+        opened: Option<u64>,
         answer: &Value,
     ) -> impl Future<Output = Result<(), String>> + Send;
     /// Accepts the observed model after a mismatch hold (HOST req. 27).

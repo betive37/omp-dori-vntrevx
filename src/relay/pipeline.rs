@@ -34,8 +34,9 @@ use crate::omp::transcript::{self, Reply};
 use crate::store::Store;
 use crate::store::lead::SuperkitSource;
 use crate::store::relay::{
-    Arrived, HandoffRow, OWED_WINDOW_MS, OwedReply, PartRow, QueueKey, QueueRow,
-    RESTART_RESULT_SUFFIX, Recall, RelayDone, RelayWrite, STOP_TARGET, SUPERKIT_TARGET, done_mark,
+    Arrived, FINAL_SUFFIX, HandoffRow, OWED_WINDOW_MS, OwedReply, PROGRESS_SUFFIX, PartRow,
+    QueueKey, QueueRow, RESTART_RESULT_SUFFIX, Recall, RelayDone, RelayWrite, STOP_TARGET,
+    SUPERKIT_TARGET, done_mark,
 };
 use crate::sys::latency::Latency;
 use crate::sys::{now_ms, secrets};
@@ -532,6 +533,19 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
 impl<T: Runtime> Core<T> {
     async fn answers(self: &Arc<Self>, turn_over: bool) -> Result<(), String> {
         let relay = self.name;
+        let reports = self
+            .store
+            .read(move |r| r.report_pending(relay))
+            .await
+            .map_err(|e| e.to_string())?;
+        for (h, source, final_report) in reports {
+            if matches!(h.answer.as_str(), "posting" | "posted" | "dropped") {
+                self.drop_answer(&h.room, &source).await?;
+            } else {
+                self.post_parts(&h, &source, final_report, &mut None)
+                    .await?;
+            }
+        }
         let controls = self
             .store
             .read(move |r| r.controls_posting(relay))
@@ -609,10 +623,10 @@ impl<T: Runtime> Core<T> {
         // first call posts it, any later one with the same occurrence is its repeat, whatever its
         // text (never the request's reply, which a plain answer gives).
         let occurrence = answer.occurrence.is_some();
-        if !occurrence && !answer.restart_result && h.answer == "waiting" {
+        if !occurrence && !answer.restart_result && !answer.progress && h.answer == "waiting" {
             return self.first_answer(h, parts, text, to, files).await;
         }
-        if occurrence && h.answer == "posting" {
+        if (occurrence || answer.progress) && h.answer == "posting" {
             return Err(format!(
                 "the answer to {tag} is still being posted: call again for a follow-up once it is out"
             ));
@@ -625,7 +639,7 @@ impl<T: Runtime> Core<T> {
             .into_iter()
             .filter(|p| p.turn == 0)
             .collect();
-        if occurrence {
+        if occurrence || answer.progress {
             return self.follow_up(h, &first, &parts, text, answer, files).await;
         }
         if answer.restart_result {
@@ -741,10 +755,8 @@ impl<T: Runtime> Core<T> {
         answer: &LeadAnswer,
         files: Option<String>,
     ) -> Result<String, String> {
-        // An occurrence's follow-up (a timer's) answers no request: it neither marks the message
-        // answered nor settles one let go.
-        let answers = answer.occurrence.is_none();
-        let abandoned = h.answer == "abandoned";
+        // Neither a timer occurrence nor a progress report settles the request.
+        let answers = answer.occurrence.is_none() && !answer.progress;
         let stored = self
             .store_follow_up(h, first, parts, text, answer, files)
             .await?;
@@ -757,10 +769,7 @@ impl<T: Runtime> Core<T> {
             .post_parts(&posting, &source, answers, &mut moved)
             .await
         {
-            Ok(_) => {
-                self.follow_up_outcome(&posting, &source, abandoned && answers)
-                    .await
-            }
+            Ok(_) => self.follow_up_outcome(&posting, &source).await,
             Err(why) => Err(why),
         };
         RoomMove::report(moved, &posting.room, result)
@@ -803,7 +812,11 @@ impl<T: Runtime> Core<T> {
         target: &mut Target,
         movement: &mut Option<RoomMove>,
     ) -> Result<Option<PartOutcome>, String> {
-        let may_move = !source.contains(PROMISE_OUTBOX);
+        let suffix = source.strip_prefix(&h.message).unwrap_or(source);
+        // A promise key is `~p` followed by a hex digest, never `~progress~…`.
+        let may_move = !suffix
+            .strip_prefix(PROMISE_OUTBOX)
+            .is_some_and(|hash| hash.bytes().all(|b| b.is_ascii_hexdigit()));
         if part.uncertain {
             let duplicate_safe = self.post.repeatable
                 && crate::relay::discord::replay_window(part.attempted_ms).is_some();
@@ -2286,11 +2299,12 @@ impl<T: Runtime> Core<T> {
         let language = self.config.borrow().hub.language;
         let note = match language {
             crate::config::Language::Korean => format!(
-                "이 메시지는 전달되지 않았습니다({reason}). 이 방은 보류 중입니다. `cataly {} status`로 확인하세요.",
+                "이 메시지는 전달되지 않았습니다({reason}). 이 방은 보류 중입니다. `cataly status {}`에서 메시지 전달을 포기하고 보류를 해제할 수 있는지 확인하세요.",
                 self.name
             ),
             crate::config::Language::English => format!(
-                "This message was not handed on ({reason}). This room is held; check `cataly {} status`.",
+                "This message was not handed on ({reason}). This room is held. Run `cataly status {}` \
+                 to see whether you can give up this message and release the room.",
                 self.name
             ),
         };
@@ -2480,7 +2494,11 @@ impl<T: Runtime> Core<T> {
         if answerer.target == inbox::LEAD {
             self.archived_replies(
                 &file,
-                waiting.iter().copied().chain(later.as_ref()),
+                waiting
+                    .iter()
+                    .map(|h| (*h).clone())
+                    .chain(later.iter().cloned())
+                    .collect(),
                 &mut replies,
             )
             .await?;
@@ -2517,10 +2535,10 @@ impl<T: Runtime> Core<T> {
 
     /// A rollover can bind the successor before a relay reads the previous turn's final answer.
     /// Look up that request's recorded delivery rather than searching unrelated conversations.
-    async fn archived_replies<'a>(
+    async fn archived_replies(
         &self,
         current: &std::path::Path,
-        rows: impl Iterator<Item = &'a HandoffRow>,
+        rows: Vec<HandoffRow>,
         replies: &mut [Reply],
     ) -> Result<(), String> {
         if !replies
@@ -2537,6 +2555,7 @@ impl<T: Runtime> Core<T> {
             .map_err(|e| e.to_string())?;
         let mut groups: HashMap<&str, Vec<_>> = HashMap::new();
         for (row, reply) in rows
+            .into_iter()
             .zip(replies)
             .filter(|(_, r)| matches!(r, Reply::NotFound | Reply::Pending))
         {
@@ -2544,14 +2563,14 @@ impl<T: Runtime> Core<T> {
                 .get(&row.request_id)
                 .filter(|file| std::path::Path::new(file) != current)
             {
-                groups.entry(file).or_default().push((row, reply));
+                groups
+                    .entry(file)
+                    .or_default()
+                    .push((tag(self.name, &row.room, &row.message), reply));
             }
         }
         for (file, group) in groups {
-            let tags = group
-                .iter()
-                .map(|(row, _)| tag(self.name, &row.room, &row.message))
-                .collect();
+            let tags = group.iter().map(|(key, _)| key.clone()).collect();
             let tracked_ends = self
                 .lead
                 .snapshot()
@@ -2559,18 +2578,25 @@ impl<T: Runtime> Core<T> {
             let bounds = self
                 .answer_bounds(std::path::Path::new(file), tracked_ends)
                 .await?;
+            let offsets = Arc::new(Mutex::new(transcript::ReplyOffsets::default()));
             let archived = transcript::read_replies(
                 file.into(),
                 tags,
                 self.prefix(),
                 true,
-                Arc::default(),
+                offsets.clone(),
                 bounds,
             )
             .await;
             match archived {
                 Ok(archived) => {
-                    for ((_, reply), mut found) in group.into_iter().zip(archived) {
+                    for ((key, reply), mut found) in group.into_iter().zip(archived) {
+                        if matches!(found, Reply::Joined) {
+                            let from = offsets.lock().unwrap_or_else(PoisonError::into_inner);
+                            let into = self.offsets_of(inbox::LEAD);
+                            let mut into = into.lock().unwrap_or_else(PoisonError::into_inner);
+                            into.copy_joined(&from, &key);
+                        }
                         if let Reply::Answer { open, .. } = &mut found {
                             *open = false;
                         }
@@ -2717,6 +2743,43 @@ impl<T: Runtime> Core<T> {
         }
     }
 
+    /// Occurrences are independent follow-ups, not progress on the original request.
+    /// Keep their audience and existing final keys, with a distinct digest for progress.
+    async fn follow_up_suffix(
+        &self,
+        h: &HandoffRow,
+        answer: &LeadAnswer,
+        text: &str,
+        files: Option<&str>,
+    ) -> Result<String, String> {
+        if answer.restart_result {
+            return Ok(RESTART_RESULT_SUFFIX.to_string());
+        }
+        let said = match answer.occurrence.as_deref() {
+            Some(id) if answer.progress => format!("\u{0}occurrence-progress\u{0}{id}"),
+            Some(id) => format!("\u{0}occurrence\u{0}{id}"),
+            None => format!("{text}{}", files.unwrap_or_default()),
+        };
+        let digest = ring::digest::digest(&ring::digest::SHA256, said.as_bytes());
+        let hash = crate::sys::hex(digest.as_ref().get(..6).unwrap_or_default());
+        let audience = match answer.occurrence.as_deref() {
+            Some(id) if id.starts_with("promise:") => PROMISE_OUTBOX,
+            Some(_) => "~",
+            None if answer.progress => PROGRESS_SUFFIX,
+            None if h.answer == "abandoned" => FINAL_SUFFIX,
+            None => {
+                // Once posted, a replacement is still the same answer on a retry.
+                let replacement = format!("{}{FINAL_SUFFIX}{hash}", h.message);
+                if self.parts_of(&h.room, &replacement).await?.is_empty() {
+                    "~"
+                } else {
+                    FINAL_SUFFIX
+                }
+            }
+        };
+        Ok(format!("{audience}{hash}"))
+    }
+
     /// A later answer stored as its own outbox entry (the request's message and a digest of its
     /// text) for the room the answer went to, unless it was stored already: the same text again
     /// posts only what is missing, also after a restart. With an `occurrence` (a timer's) the
@@ -2732,32 +2795,30 @@ impl<T: Runtime> Core<T> {
         files: Option<String>,
     ) -> Result<FollowUp, String> {
         let tag = tag(self.name, &h.room, &h.message);
-        let suffix = if answer.restart_result {
-            RESTART_RESULT_SUFFIX.to_string()
-        } else {
-            // Without an occurrence the digest is the text and files, as before; with one, the
-            // occurrence alone (marked so no text can take its digest).
-            let said = answer.occurrence.as_deref().map_or_else(
-                || format!("{text}{}", files.as_deref().unwrap_or_default()),
-                |occurrence| format!("\u{0}occurrence\u{0}{occurrence}"),
-            );
-            let digest = ring::digest::digest(&ring::digest::SHA256, said.as_bytes());
-            let audience = if answer
-                .occurrence
-                .as_deref()
-                .is_some_and(|o| o.starts_with("promise:"))
-            {
-                PROMISE_OUTBOX
-            } else {
-                "~"
-            };
-            format!(
-                "{audience}{}",
-                crate::sys::hex(digest.as_ref().get(..6).unwrap_or_default())
-            )
-        };
+        let suffix = self
+            .follow_up_suffix(&h, answer, text, files.as_deref())
+            .await?;
         let source = format!("{}{suffix}", h.message);
         let stored = self.parts_of(&h.room, &source).await?;
+        if answer.occurrence.is_none() && !answer.restart_result {
+            if answer.progress
+                && h.answer == "posted"
+                && (stored.is_empty() || stored.iter().any(|p| p.state != "confirmed"))
+            {
+                return Err(format!("the final answer to {tag} is already posted"));
+            }
+            if h.answer == "abandoned" && stored.is_empty() {
+                let (name, room, message) = (self.name, h.room.clone(), h.message.clone());
+                if self
+                    .store
+                    .read(move |r| r.replacement_pending(name, &room, &message))
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    return Err(format!("the final answer to {tag} is still being posted"));
+                }
+            }
+        }
         let named = self.named_answer_room(answer);
         let dest = match (last_tried(&stored), named) {
             (Some(part), named) => {
@@ -2820,13 +2881,11 @@ impl<T: Runtime> Core<T> {
         answer.to.as_deref().filter(|_| self.name != "slack")
     }
 
-    /// What came of the follow-up `source` to `posting` once its parts were tried; `settles` when
-    /// it answers a request let go after an answer of uncertain outcome.
+    /// A replacement final settles with its last confirmation, including on a later retry.
     async fn follow_up_outcome(
         &self,
         posting: &HandoffRow,
         source: &str,
-        settles: bool,
     ) -> Result<String, String> {
         let tag = tag(self.name, &posting.room, &posting.message);
         let now = self.parts_of(&posting.room, source).await?;
@@ -2837,18 +2896,6 @@ impl<T: Runtime> Core<T> {
         }
         let out = now.iter().filter(|p| p.state == "confirmed").count();
         if out == now.len() {
-            // A request let go after an answer of uncertain outcome is answered now.
-            if settles {
-                self.store
-                    .relay(RelayWrite::Answer {
-                        relay: self.name.into(),
-                        room: posting.room.clone(),
-                        message: posting.message.clone(),
-                        answer: "posted".into(),
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
             Ok(format!("follow-up to {tag} posted ({out} part(s))"))
         } else if now.iter().any(|p| p.state == "dropped") {
             Err(unsure(&tag))
@@ -2879,6 +2926,46 @@ impl<T: Runtime> Core<T> {
         }
     }
 
+    /// A joined request waits for the final post, not merely a transcript entry. A missing
+    /// or abandoned target without a pending final leaves the earlier request unanswered.
+    async fn settle_joined(self: &Arc<Self>, h: &HandoffRow) -> Result<bool, String> {
+        let key = tag(self.name, &h.room, &h.message);
+        let target = {
+            let offsets = self.offsets_of(&h.target);
+            let guard = offsets.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.joined_target(&key).map(str::to_string)
+        };
+        let prefix = self.prefix();
+        let Some((room, message)) = target
+            .as_deref()
+            .and_then(|tag| tag.strip_prefix(prefix.as_str()))
+            .and_then(|tag| tag.strip_suffix(']'))
+            .and_then(|tag| tag.split_once('/'))
+        else {
+            return Ok(false);
+        };
+        let (name, target) = (self.name, h.target.clone());
+        let (room, message) = (room.to_string(), message.to_string());
+        let status = self
+            .store
+            .read(move |r| r.joined_answer(name, &room, &message, &target))
+            .await
+            .map_err(|e| e.to_string())?;
+        if status == Some(true) {
+            self.store
+                .relay(RelayWrite::Answer {
+                    relay: self.name.into(),
+                    room: h.room.clone(),
+                    message: h.message.clone(),
+                    answer: "posted".into(),
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            self.mark_done(&h.room, &h.message);
+        }
+        Ok(status.is_some())
+    }
+
     /// Stores what one read found for `h`, a request to the lead. With no answer it stops waiting
     /// only once both its hand-off and the lead's last work (`worked`) are older than the owed
     /// window: while a turn runs, an unfinished turn (`Pending`) and a request still queued behind
@@ -2892,12 +2979,6 @@ impl<T: Runtime> Core<T> {
         reply: Reply,
         worked: Option<i64>,
     ) -> Result<(), String> {
-        let answer = |answer: &str| RelayWrite::Answer {
-            relay: self.name.into(),
-            room: h.room.clone(),
-            message: h.message.clone(),
-            answer: answer.into(),
-        };
         match reply {
             Reply::Answer { text, more, .. } => match self.relay.parts(&secrets::mask(&text)) {
                 Ok(parts) => {
@@ -2912,43 +2993,54 @@ impl<T: Runtime> Core<T> {
                         &[("message", &h.message), ("reason", &why)],
                     );
                     self.store
-                        .relay(answer("abandoned"))
+                        .relay(RelayWrite::Answer {
+                            relay: self.name.into(),
+                            room: h.room.clone(),
+                            message: h.message.clone(),
+                            answer: "abandoned".into(),
+                        })
                         .await
                         .map_err(|e| e.to_string())?;
                 }
             },
-            Reply::Joined => {
-                self.store
-                    .relay(answer("posted"))
-                    .await
-                    .map_err(|e| e.to_string())?;
-                self.mark_done(&h.room, &h.message);
-            }
-            // The process that took it in ended before answering, and it did not come again:
-            // nothing will answer it.
-            Reply::Cut => {
-                self.store
-                    .relay(answer("abandoned"))
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
+            Reply::Joined if self.settle_joined(h).await? => {}
             // With the lead idle that long, `Pending` is a turn that ended without an answer and
             // `NotFound` a request that never reached this transcript (another session file, or
             // outside the part read): neither waits on work still running. A request handed for an
             // `answer` call (21a) takes no turn text, also when the lead now runs with "final".
-            Reply::NotFound | Reply::Pending | Reply::Tool => {
-                let expired = if h.target != inbox::LEAD && matches!(reply, Reply::NotFound) {
+            // A cut ends that turn immediately, not a commitment the lead already reported.
+            Reply::Cut | Reply::Joined | Reply::NotFound | Reply::Pending | Reply::Tool => {
+                let expired = if matches!(reply, Reply::Cut) {
+                    true
+                } else if h.target != inbox::LEAD && matches!(reply, Reply::NotFound) {
                     now_ms() - h.created_ms > DESK_WAIT_MS
                 } else {
                     let since = worked.map_or(h.created_ms, |w| w.max(h.created_ms));
                     now_ms() - since > OWED_WINDOW_MS
                 };
-                if expired {
-                    self.store
-                        .relay(answer("abandoned"))
-                        .await
-                        .map_err(|e| e.to_string())?;
+                if !expired {
+                    return Ok(());
                 }
+                if h.target == inbox::LEAD {
+                    let (name, room, message) = (self.name, h.room.clone(), h.message.clone());
+                    if self
+                        .store
+                        .read(move |r| r.has_progress(name, &room, &message))
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        return Ok(());
+                    }
+                }
+                self.store
+                    .relay(RelayWrite::Answer {
+                        relay: self.name.into(),
+                        room: h.room.clone(),
+                        message: h.message.clone(),
+                        answer: "abandoned".into(),
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
         }
         Ok(())

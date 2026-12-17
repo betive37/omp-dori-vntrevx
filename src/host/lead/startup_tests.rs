@@ -263,6 +263,7 @@ async fn hosted_forwards_cancellation_for_lead_and_lane_before_spawn() {
         exe: dir.join("missing-omp"),
         state: dir.join("state"),
         store,
+        superkit_activation: superkit::Activation::default(),
         socket: dir.join("socket"),
         logs: dir.join("logs"),
         credentials: Vec::new(),

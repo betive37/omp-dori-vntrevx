@@ -1,5 +1,5 @@
-//! Telegram and Slack through the real hub, the fake Telegram Bot API and the fake Slack
-//! (`tests/support/telegram.rs`, `tests/support/slack.rs`) and the fake OMP lead in its turn mode.
+//! Relay recovery, Telegram and Slack through the real hub, the fake messengers in
+//! `tests/support` and the fake OMP lead in its turn mode.
 //! Milestone 4 acceptance checks 1-5; check 5 against stock OMP is in `tests/contract_relays.rs`.
 
 #![allow(
@@ -134,6 +134,106 @@ fn relay_db(hub: &TestHub) -> rusqlite::Connection {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap()
+}
+
+/// A closed work session left a failed hand-off and a later queued message in the same room.
+#[test]
+fn only_the_owner_can_give_up_the_named_failed_handoff_and_resume_the_room() {
+    use support::discord::FakeDiscord;
+    const ROOM: &str = "600000000000000001";
+    const OWNER: &str = "400000000000000001";
+    const FAILED: i64 = 800_000_000_000_000_062;
+    let discord = FakeDiscord::start();
+    discord.channel(ROOM, 0, None);
+    let mut hub = relay_hub(None, None, "");
+    let token = hub.private_file("token", "fake-token");
+    let mut config = std::fs::read_to_string(hub.config_path()).unwrap();
+    config.push_str(&discord.config(&token, OWNER, &[ROOM]));
+    hub.write_config(&config);
+    hub.start();
+    ready(&hub, &["discord"]);
+    assert!(hub.stop().success());
+
+    let reference = format!("discord:{ROOM}/{FAILED}");
+    {
+        let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO positions (relay, room, position, held, updated_ms) \
+             VALUES ('discord', ?1, ?2 - 1, ?3, 0)",
+            rusqlite::params![
+                ROOM,
+                FAILED,
+                format!("message {FAILED}: the hand-off failed")
+            ],
+        )
+        .unwrap();
+        for (id, text) in [(FAILED, "not delivered"), (FAILED + 1, "next request")] {
+            let raw = FakeDiscord::message(ROOM, id.try_into().unwrap(), OWNER, text).to_string();
+            db.execute(
+                "INSERT INTO arrival_queue (relay, room, message, seq, position_at, raw, bytes, created_ms) \
+                 VALUES ('discord', ?1, ?2, ?3, ?4 - 1, ?5, length(?5), 0)",
+                rusqlite::params![ROOM, id.to_string(), id, FAILED, raw],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO handoffs (relay, room, message, seq, target, request_id, digest, state, \
+             answer, created_ms, updated_ms) VALUES ('discord', ?1, ?2, ?3, 'closed', ?4, 'd', \
+             'failed', 'waiting', 0, 0)",
+            rusqlite::params![
+                ROOM,
+                FAILED.to_string(),
+                FAILED,
+                format!("discord:{ROOM}:{FAILED}")
+            ],
+        )
+        .unwrap();
+    }
+
+    hub.start();
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    let (why, error) =
+        lead.tool(&json!({"op": "relay.recover", "room": format!("discord:{ROOM}")}));
+    assert!(error && why.contains("failed hand-off"), "{why}");
+    let denied = hub.request(
+        &json!({"v": 1, "id": 1, "method": "relay.release", "launch": "unplaced",
+                "params": {"message": reference}})
+        .to_string(),
+    );
+    assert!(
+        denied["err"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("owner's alone"),
+        "{denied}"
+    );
+    let wrong = format!("discord:{ROOM}/{}", FAILED + 1);
+    assert!(!hub.cli(&["relay", "release", &wrong]).status.success());
+    let before = status(&hub, "discord");
+    assert_eq!(before["counts"]["queued"], 2, "{before}");
+    assert_eq!(before["held"][0]["failed_message"], FAILED.to_string());
+    let shown = hub.cli(&["status", "discord"]);
+    assert!(
+        String::from_utf8_lossy(&shown.stdout)
+            .contains(&format!("cataly relay release {reference}"))
+    );
+    let released = hub.cli(&["relay", "release", &reference]);
+    assert!(released.status.success(), "{released:?}");
+    assert!(!hub.cli(&["relay", "release", &reference]).status.success());
+    relay_delivered(&hub, "discord", ROOM, &(FAILED + 1).to_string());
+    ready(&hub, &["discord"]);
+    let after = status(&hub, "discord");
+    assert_eq!(after["counts"]["held"], 0);
+    assert_eq!(after["rooms"][0]["position"], (FAILED + 1).to_string());
+    assert_eq!(
+        requests(&hub, &format!("[discord {ROOM}/{FAILED}]")),
+        [] as [String; 0]
+    );
+    assert_eq!(
+        requests(&hub, &format!("[discord {ROOM}/{}]", FAILED + 1)).len(),
+        1
+    );
+    assert!(hub.stop().success());
 }
 
 fn superkit_setting(hub: &TestHub) -> String {
@@ -1394,8 +1494,7 @@ fn slack_redelivery_after_release(state: &str) {
     ready(&hub, &["slack"]);
     assert!(hub.stop().success());
 
-    // Reproduce the terminal hand-off retained after an older version released this room.
-    // New versions no longer expose a manual release command.
+    // Reproduce the terminal hand-off retained after release, without an arrival queue row.
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
     db.execute(
         "UPDATE handoffs SET state = ?1 WHERE relay = 'slack' AND room = ?2 AND message = ?3",

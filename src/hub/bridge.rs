@@ -1056,16 +1056,16 @@ async fn owed_notice(store: &Store, now: i64, tool_answers: bool) -> Option<Stri
     }
     let more = open.len().saturating_sub(STOP_LIST);
     let mut text = format!(
-        "[reminder] These owner messages have no answer yet:\n{}",
+        "[reminder] These owner messages have no final answer yet:\n{}",
         lines.join("\n")
     );
     if more > 0 {
         let _ = write!(text, "\nand {more} more");
     }
     text.push_str(if tool_answers {
-        "\nAnswer each with your registered tool, op answer (message: its tag above), or say in one line what happens next the same way."
+        "\nPost a final result or blocker for each with your registered tool, op answer (message: its tag above, omit progress). A progress report does not settle it. If an earlier final may already have posted, check the room before repeating it."
     } else {
-        "\nAnswer each, or say in one line what happens next."
+        "\nGive a final result or blocker for each. A progress report does not settle it."
     });
     Some(text)
 }
