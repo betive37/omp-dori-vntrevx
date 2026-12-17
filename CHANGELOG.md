@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A local session whose cached Superkit fails its startup check can use a replacement
+  already being verified, within the existing startup limit. An install still downloading
+  does not delay startup, and running sessions are unchanged.
+
 ## 0.2.24 (2026-12-17)
 
 - Windows Setup lets you choose your OMP connection and chat model, even when OMP

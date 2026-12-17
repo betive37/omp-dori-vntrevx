@@ -24,10 +24,31 @@ const RETRY_WHEN_OFF: Duration = Duration::from_secs(5);
 /// A missing proof may delay a local launch only briefly.
 const LOCAL_PROBE_LIMIT: Duration = Duration::from_secs(3);
 /// Local verification plus two 1 s exit waits and 2 s to drain the command's pipes.
+/// If cleanup finishes early, a failed probe may use the remainder to observe activation.
 pub(crate) const LOCAL_PREPARE_LIMIT: Duration =
     LOCAL_PROBE_LIMIT.saturating_add(Duration::from_secs(4));
 /// Workers can also need to download the pinned release.
 pub(crate) const WORKER_PREPARE_LIMIT: Duration = Duration::from_secs(20);
+
+/// Marks verification of a downloaded release, not a check or download from GitHub.
+#[derive(Clone)]
+pub(crate) struct Activation(watch::Sender<bool>);
+
+impl Default for Activation {
+    fn default() -> Self {
+        Self(watch::Sender::new(false))
+    }
+}
+
+impl Activation {
+    fn verifying(&self) {
+        self.0.send_replace(true);
+    }
+
+    fn finished(&self) {
+        self.0.send_if_modified(std::mem::take);
+    }
+}
 
 pub(crate) async fn enabled(store: &Store) -> Result<bool, String> {
     store
@@ -104,6 +125,7 @@ pub(crate) async fn selected_for_omp(
     state: &Path,
     role: Role,
     omp: &Path,
+    activation: &Activation,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<Option<Package>, crate::host::StartError> {
     use tokio::time::{Instant, timeout_at};
@@ -119,7 +141,9 @@ pub(crate) async fn selected_for_omp(
         cleanup: Cleanup::NotSpawned,
         detail: "startup cancelled before spawn".into(),
     };
-    let probe_deadline = Instant::now() + LOCAL_PROBE_LIMIT;
+    let began = Instant::now();
+    let probe_deadline = began + LOCAL_PROBE_LIMIT;
+    let mut activation = activation.0.subscribe();
     let selection = async {
         timeout_at(probe_deadline, selected(store, state, role))
             .await
@@ -138,9 +162,9 @@ pub(crate) async fn selected_for_omp(
         package = selection => package,
     };
     let package = if let Some(package) = package {
+        let root = state.join("superkit");
         let proof = {
             let (stop, probe_cancel) = watch::channel(false);
-            let root = state.join("superkit");
             let probe = package::prove_cached(
                 &root,
                 &package,
@@ -166,6 +190,18 @@ pub(crate) async fn selected_for_omp(
         match proof {
             Ok(()) => Some(package),
             Err(error) => {
+                let wait = timeout_at(
+                    began + LOCAL_PREPARE_LIMIT,
+                    replacement(store, state, role, omp, &package, &mut activation),
+                );
+                let updated = tokio::select! {
+                    biased;
+                    () = cancelled(cancel) => return Err(cancelled_start()),
+                    result = wait => result.ok().flatten(),
+                };
+                if updated.is_some() {
+                    return Ok(updated);
+                }
                 log::warn(
                     "starting OMP without managed Superkit",
                     &[("error", &error)],
@@ -179,10 +215,42 @@ pub(crate) async fn selected_for_omp(
     Ok(package)
 }
 
+/// The old probe has already cleaned up. Use only the time left in its launch budget, and
+/// only accept a replacement already proven for this executable. Do not start a second probe.
+async fn replacement(
+    store: &Store,
+    state: &Path,
+    role: Role,
+    omp: &Path,
+    old: &Package,
+    activation: &mut watch::Receiver<bool>,
+) -> Option<Package> {
+    if !*activation.borrow() && !activation.has_changed().unwrap_or(false) {
+        return None;
+    }
+    activation.wait_for(|verifying| !verifying).await.ok()?;
+    let package = selected(store, state, role).await?;
+    if package.id == old.id {
+        return None;
+    }
+    match package::has_receipt(&state.join("superkit"), &package, omp) {
+        Ok(true) => Some(package),
+        Ok(false) => None,
+        Err(error) => {
+            log::warn(
+                "managed Superkit unavailable for session",
+                &[("error", &error)],
+            );
+            None
+        }
+    }
+}
+
 /// A supervised gateway task, independent of the Cataly binary's own release check.
 pub(crate) async fn run(
     jobs: Jobs,
     state: PathBuf,
+    activation: Activation,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let root = state.join("superkit");
@@ -192,11 +260,13 @@ pub(crate) async fn run(
         }
         let settings = jobs.ctx().config.borrow().clone();
         let delay = if let Some(omp) = update_omp(&jobs.ctx().store, &settings).await? {
-            let update = release::update(&root, &omp);
+            let update = release::update(&root, &omp, &activation);
             let result = tokio::select! {
-                result = update => result,
-                _ = stop.changed() => return Ok(()),
+                result = update => Some(result),
+                _ = stop.changed() => None,
             };
+            activation.finished();
+            let Some(result) = result else { return Ok(()) };
             match result {
                 Ok(Some(tag)) => log::info("managed Superkit installed", &[("version", &tag)]),
                 Ok(None) => {}
