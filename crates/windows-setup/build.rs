@@ -10,6 +10,7 @@ fn add_icon(out: &Path) -> io::Result<()> {
     let script = "setup.rc";
     println!("cargo:rerun-if-changed={script}");
     println!("cargo:rerun-if-changed=assets/cataly.ico");
+    println!("cargo:rerun-if-changed=setup.manifest");
     let (mut compiler, resource) = if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         let target = env::var("TARGET").map_err(io::Error::other)?;
         let mut compiler = find_msvc_tools::find(&target, "rc.exe")

@@ -2,22 +2,30 @@
 
 pub(super) type Menu = Vec<(String, String)>;
 
+pub(super) const PAGE_SIZE: usize = 5;
+
+pub(super) fn page_range(len: usize, page: usize) -> std::ops::Range<usize> {
+    let last_page = len.saturating_sub(1) / PAGE_SIZE;
+    let start = page.min(last_page) * PAGE_SIZE;
+    start..start.saturating_add(PAGE_SIZE).min(len)
+}
+
 pub(super) fn chat_menu(prompt: &str, providers: &[String], korean: bool) -> Menu {
-    let mut menu = Menu::new();
+    let mut menu = Menu::with_capacity(providers.len() + 4);
     if let Some(saved) = prompt.strip_prefix("Current chat: ") {
         let label = if korean {
-            "현재 설정 유지"
+            "현재 모델 유지"
         } else {
             "Keep current model"
         };
-        menu.push((format!("{label} — {saved}"), "keep".into()));
+        menu.push((format!("{label}\n{saved}"), "keep".into()));
     } else if let Some(default) = prompt.strip_prefix("OMP chat: ").filter(|s| !s.is_empty()) {
         let label = if korean {
             "OMP 기본 모델 그대로 쓰기"
         } else {
             "Use my OMP default"
         };
-        menu.push((format!("{label} — {default}"), "default".into()));
+        menu.push((format!("{label}\n{default}"), "default".into()));
     }
     for model in providers {
         let Some((provider, _)) = model.split_once('/') else {
@@ -30,27 +38,32 @@ pub(super) fn chat_menu(prompt: &str, providers: &[String], korean: bool) -> Men
             "anthropic-api" => "Anthropic API",
             other => other,
         };
-        let label = if korean {
-            "OMP 연결 사용"
-        } else {
-            "Use my OMP connection"
+        let hint = match (korean, provider) {
+            (true, "openai" | "anthropic-api") => {
+                "OMP에 연결한 계정으로 모델 선택 · 별도 요금이 발생할 수 있어요"
+            }
+            (false, "openai" | "anthropic-api") => {
+                "Pick a model for the account linked to OMP. Extra charges may apply."
+            }
+            (true, _) => "OMP에 연결한 계정으로 사용할 모델을 고르세요",
+            (false, _) => "Choose a model for the account linked to OMP.",
         };
-        menu.push((format!("{label} — {name}"), format!("provider:{provider}")));
+        menu.push((format!("{name}\n{hint}"), format!("provider:{provider}")));
     }
     for (en, ko, reply) in [
         (
-            "Sign in to ChatGPT in my browser",
-            "브라우저에서 ChatGPT 로그인",
+            "Sign in to ChatGPT\nOpen your browser to sign in with your ChatGPT account.",
+            "ChatGPT 로그인\n브라우저에서 ChatGPT 계정으로 로그인하세요.",
             "login",
         ),
         (
-            "Enter a model name myself (advanced)",
-            "모델 이름 직접 입력 (고급)",
+            "Enter a model name\nAdvanced: type the full provider/model name.",
+            "모델 이름 직접 입력\n고급: 서비스/모델 형식으로 전체 이름을 입력하세요.",
             "manual",
         ),
         (
-            "Set up the Discord panel only (no chat)",
-            "지금은 Discord 상황판만 연결 (채팅 안 함)",
+            "Discord panel only\nSet up the panel without turning on chat.",
+            "Discord 상황판만 연결\n채팅은 켜지 않고 상황판만 설정해요.",
             "skip",
         ),
     ] {
@@ -66,31 +79,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_and_connected_accounts_remain_distinct_from_login_and_api_keys() {
-        let providers = [
-            "anthropic/one".into(),
-            "anthropic-api/two".into(),
-            "openai-codex/three".into(),
-        ];
+    fn pages_clamp_to_the_last_nonempty_page() {
+        assert_eq!(page_range(0, 1), 0..0);
+        assert_eq!(page_range(5, 1), 0..5);
+        assert_eq!(page_range(6, 0), 0..5);
+        assert_eq!(page_range(6, 1), 5..6);
+        assert_eq!(page_range(10, usize::MAX), 5..10);
+        assert_eq!(page_range(11, 2), 10..11);
+    }
+
+    #[test]
+    fn second_page_selection_tracks_the_optional_default() {
+        let providers = ["a/1", "b/2", "c/3", "d/4", "e/5", "f/6"].map(String::from);
         for korean in [true, false] {
+            let options = chat_menu("OMP chat: a/1", &providers, korean);
+            let second = &options[page_range(options.len(), 1)];
+            assert_eq!(second[0].1, "provider:e");
+            assert_eq!(second[2].1, "login");
+            let options = chat_menu("OMP chat: ", &providers, korean);
+            let second = &options[page_range(options.len(), 1)];
+            assert_eq!(second[0].1, "provider:f");
+            assert_eq!(second[1].1, "login");
+            assert_eq!(second[3].1, "skip");
+        }
+    }
+
+    #[test]
+    fn account_cards_distinguish_api_charges_from_browser_login() {
+        let providers = [
+            "anthropic/one",
+            "anthropic-api/two",
+            "openai-codex/three",
+            "openai/four",
+        ]
+        .map(String::from);
+        for (korean, warning) in [(true, "별도 요금"), (false, "Extra charges")] {
             let options = chat_menu("OMP chat: anthropic/one", &providers, korean);
-            assert_eq!(options.first().unwrap().1, "default");
-            let reply = |name: &str| {
+            let card = |reply: &str| {
                 options
                     .iter()
-                    .find(|(label, _)| label.contains(name))
+                    .find(|(_, value)| value == reply)
                     .unwrap()
-                    .1
-                    .as_str()
+                    .0
+                    .split_once('\n')
+                    .unwrap()
             };
-            assert_eq!(reply("Claude"), "provider:anthropic");
-            assert_eq!(reply("Anthropic API"), "provider:anthropic-api");
-            assert_eq!(reply("OpenAI Codex"), "provider:openai-codex");
+            assert_eq!(card("default").1, "anthropic/one");
+            assert_eq!(card("provider:anthropic").0, "Claude (Anthropic)");
+            assert_eq!(card("provider:openai-codex").0, "ChatGPT (OpenAI Codex)");
+            for reply in ["provider:anthropic-api", "provider:openai"] {
+                let (title, hint) = card(reply);
+                assert!(title.ends_with(" API"));
+                assert!(hint.contains(warning));
+            }
+            assert!(!card("login").1.contains(warning));
             assert_eq!(options.last().unwrap().1, "skip");
             let empty = chat_menu("OMP chat: ", &[], korean);
             assert_eq!(empty.first().unwrap().1, "login");
             let saved = chat_menu("Current chat: custom/id", &[], korean);
-            assert_eq!(saved.first().unwrap().1, "keep");
+            assert_eq!(saved[0].1, "keep");
+            assert!(saved[0].0.ends_with("\ncustom/id"));
             assert!(!saved.iter().any(|(_, value)| value == "skip"));
         }
     }

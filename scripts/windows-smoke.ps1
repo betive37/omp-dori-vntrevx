@@ -128,12 +128,19 @@ function Invoke-InstallerSmoke([string]$Stage, [string]$Program, [string[]]$Argu
     }
 }
 
-function Invoke-Bootstrap([string]$Stage, [string]$Script, [string]$Assets, [string]$Prefix, [string]$Key) {
+function Invoke-Bootstrap([string]$Stage, [string]$Script, [string]$Assets, [string]$Prefix, [string]$Key,
+        [switch]$RestrictedSession) {
     $argv = @(
-        '-NoProfile', '-NonInteractive', '-File', $Script, '-From', $Assets, '-Prefix', $Prefix, '-NoPath'
+        '-NoProfile', '-NonInteractive', '-File', $Script, '-From', $Assets, '-Prefix', $Prefix, '-NoPath',
+        '-SetupProgress'
     )
+    $extra = @{}
+    if ($RestrictedSession) {
+        $argv += '-PrepareOmp'
+        $extra.CATALY_LAUNCH = 'not-an-owner'
+    }
     # Cold PowerShell and a freshly compiled verifier may also trigger first-run scanning.
-    Invoke-InstallerSmoke $Stage (Join-Path $PSHOME 'pwsh.exe') $argv 120000 $Key
+    Invoke-InstallerSmoke $Stage (Join-Path $PSHOME 'pwsh.exe') $argv 120000 $Key -ExtraEnv $extra
 }
 
 function Invoke-Setup([string]$Stage, [string]$Program, [string]$Key, [switch]$Interactive) {
@@ -292,11 +299,21 @@ try {
             }
             $sig[0] = $sig[0] -bxor 1
             [IO.File]::WriteAllText($signature, [Convert]::ToHexString($sig).ToLowerInvariant(), $utf8)
+            $refused = Invoke-Bootstrap 'OMP preparation refuses a session before activation' `
+                $bootstrap $assets $program $testKey -RestrictedSession
+            if ($refused.Code -eq 0 -or $refused.Err -notmatch 'OMP preparation failed' -or
+                    $refused.Out.Contains("$([char]30)G activate") -or (Test-Path -LiteralPath $installed)) {
+                throw "Failed OMP preparation did not stop activation: $($refused.Err)"
+            }
             $good = Invoke-Bootstrap 'bootstrap installs a signed release' $bootstrap $assets $program $testKey
             if ($good.Code -ne 0 -or -not (Test-Path -LiteralPath $installed -PathType Leaf)) {
                 throw "Signed bootstrap failed: $($good.Err)`n$($good.Out)"
             }
-            $good.Out | Write-Host
+            $steps = [regex]::Matches($good.Out, '\x1eG ([a-z-]+)\r?\n') | ForEach-Object { $_.Groups[1].Value }
+            if (($steps -join ',') -cne 'manifest,signature,binary,bridge,activate,finishing') {
+                throw "Unexpected bootstrap milestones: $steps"
+            }
+            ($good.Out -replace '\x1eG [^\n]+\n', '') | Write-Host
             $oldOmp = $isolated.PI_CODING_AGENT_DIR
             try {
                 $isolated.PI_CODING_AGENT_DIR = Join-Path $scratch 'setup omp'

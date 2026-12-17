@@ -5,9 +5,18 @@ use std::thread::{self, JoinHandle};
 
 use winsafe::{self as win, co, gui, prelude::*};
 
-use super::onboarding::{Completion, Event, Guide, Session, installed_version};
+use super::onboarding::{Completion, Event, Guide, Mode, Session};
+use crate::status::{Action, Report};
+
+#[path = "monitor.rs"]
+mod monitor;
 use super::{ARGUMENTS, FIXTURE, Installation, TITLE, install};
-use crate::choices::{Menu, chat_menu};
+use crate::choices::{Menu, PAGE_SIZE, chat_menu, page_range};
+use monitor::Monitor;
+
+#[path = "surface.rs"]
+mod surface;
+use surface::{Label, brand, label, point, px};
 
 static KOREAN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
     matches!(
@@ -25,24 +34,39 @@ fn tr<'a>(en: &'a str, ko: &'a str) -> &'a str {
 }
 
 const TIMER: usize = 1;
-const WIDTH: i32 = 620;
-const HEIGHT: i32 = 514;
-const FOOTER: i32 = 459;
+const WIDTH: i32 = 680;
+const HEIGHT: i32 = 548;
+const FOOTER: i32 = 496;
+const LEFT: i32 = 32;
+const CONTENT: i32 = WIDTH - 2 * LEFT;
 const LOG_LIMIT: usize = 16 * 1024;
 const HIDDEN: co::WS = co::WS::CHILD;
 
-fn welcome() -> &'static str {
-    tr(
-        "Connect your AI to a Discord server you manage.\r\nNo administrator access or commands needed.",
-        "내 AI와 대화할 Discord 서버를 준비하세요. 서버를 관리할 수 있어야 해요.\r\nPC 관리자 권한이나 명령어는 필요 없어요.",
-    )
-}
-
-fn next_steps() -> &'static str {
-    tr(
-        "1.  Choose an AI account. You can reuse your OMP sign-in.\r\n\r\n2.  Create or connect a Discord bot. We’ll show you where to click.\r\n\r\n3.  Save your choices and check whether chat is ready.",
-        "1.  AI 계정을 골라요. OMP에 연결한 구독을 그대로 쓸 수 있어요.\r\n\r\n2.  Discord 봇을 만들거나 연결해요. 누를 곳을 알려 드릴게요.\r\n\r\n3.  설정을 저장하고 채팅할 준비가 됐는지 확인해요.",
-    )
+fn overview(window: &gui::WindowMain) -> [gui::Label; 3] {
+    let rows = [
+        tr(
+            "Choose an AI account\nUse a connection from OMP or sign in to ChatGPT.",
+            "AI 계정 선택\nOMP에 연결한 구독을 쓰거나 ChatGPT에 로그인할 수 있어요.",
+        ),
+        tr(
+            "Connect Discord\nWe’ll walk you through creating a bot and inviting it to your server.",
+            "Discord 연결\n봇을 만들고 내 서버에 초대하는 방법을 차근차근 알려 드려요.",
+        ),
+        tr(
+            "Check the connection\nSave your settings and see where to send your first message.",
+            "연결 확인\n설정을 저장한 뒤 첫 메시지를 어디에 보내면 되는지 확인해요.",
+        ),
+    ];
+    std::array::from_fn(|i| {
+        let index = u8::try_from(i).unwrap_or_default();
+        label(
+            window,
+            Label::Feature(index),
+            rows.get(i).copied().unwrap_or_default(),
+            (LEFT, 175 + i32::from(index) * 78),
+            (CONTENT, 70),
+        )
+    })
 }
 
 fn options(values: &[(&str, &str, &str)]) -> Menu {
@@ -81,6 +105,8 @@ fn offers_an_update_only_for_a_newer_release() {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
+    Checking { recover: bool },
+    Report(Report),
     Install,
     Installing,
     InstallFailed,
@@ -99,6 +125,32 @@ enum Stage {
 }
 
 impl Stage {
+    fn failure_text(self) -> (&'static str, &'static str) {
+        match self {
+            Self::InstallFailed => (
+                tr("Installation stopped", "설치를 마치지 못했어요"),
+                tr(
+                    "Check the reason below and try again. Keep your CatalyData folder.",
+                    "아래 원인을 확인하고 다시 시도하세요. 설정이 든 CatalyData 폴더는 지우지 마세요.",
+                ),
+            ),
+            Self::Unconfirmed => (
+                tr("Panel not confirmed", "상황판을 확인하지 못했어요"),
+                tr(
+                    "Cataly started, but we couldn't confirm the Discord panel. Check the details below.",
+                    "Cataly는 실행 중이에요. 아래 내용을 확인하고 다시 연결하세요.",
+                ),
+            ),
+            _ => (
+                tr("Couldn’t connect", "연결을 마치지 못했어요"),
+                tr(
+                    "Cataly is still installed. Check the details below and try again.",
+                    "Cataly는 설치된 상태예요. 아래 원인을 확인한 뒤 다시 시도하세요.",
+                ),
+            ),
+        }
+    }
+
     fn can_connect(self) -> bool {
         matches!(
             self,
@@ -108,13 +160,20 @@ impl Stage {
 }
 
 struct Wizard {
-    step: gui::Label,
+    monitor: Monitor,
+    steps: [gui::Label; 3],
+    heading: gui::Label,
     status: gui::Label,
-    next_steps: gui::Label,
-    details: gui::Label,
+    overview: [gui::Label; 3],
     activity: gui::Edit,
-    question: gui::Label,
-    choices: gui::ComboBox,
+    progress: gui::ProgressBar,
+    caption: gui::Label,
+    field_name: gui::Label,
+    token_steps: gui::Label,
+    choices: gui::RadioGroup,
+    previous: gui::Button,
+    more: gui::Button,
+    page: usize,
     models: Vec<String>,
     menu: Menu,
     plain: gui::Edit,
@@ -138,55 +197,67 @@ struct Wizard {
 impl Wizard {
     fn new(window: &gui::WindowMain) -> Self {
         brand(window);
-        let action = gui::Button::new(
+        let choices = gui::RadioGroup::new(
             window,
-            gui::ButtonOpts {
-                text: tr("&Install", "설치"),
-                position: gui::dpi(WIDTH - 188, FOOTER),
-                width: gui::dpi_x(164),
-                height: gui::dpi_y(32),
-                control_style: co::BS::DEFPUSHBUTTON,
-                // IsDialogMessage routes Enter from a single-line edit to IDOK.
-                ctrl_id: co::DLGID::OK.raw(),
+            &std::array::from_fn::<_, PAGE_SIZE, _>(|i| gui::RadioButtonOpts {
+                position: point(LEFT, 175 + i32::try_from(i).unwrap_or_default() * 54),
+                size: point(CONTENT, 50),
+                window_style: HIDDEN,
                 ..Default::default()
-            },
+            }),
         );
+        for radio in choices.iter() {
+            surface::style_card(radio);
+        }
+        let link = button(window, 32, 188, 244, 38, false);
         Self {
-            action,
-            step: label(
-                window,
-                tr("Step 1 of 3  •  Install", "1 / 3  •  설치"),
-                83,
-                24,
-                true,
-            ),
-            status: label(window, welcome(), 111, 48, true),
-            next_steps: label(window, next_steps(), 180, 152, true),
-            details: label(window, "Setup details", 206, 18, false),
+            monitor: Monitor::new(window),
+            steps: [
+                label(window, Label::Step(1), "", (200, 17), (100, 34)),
+                label(window, Label::Step(2), "", (369, 17), (116, 34)),
+                label(window, Label::Step(3), "", (555, 17), (110, 34)),
+            ],
+            heading: label(window, Label::Heading, "", (LEFT, 78), (CONTENT, 40)),
+            status: label(window, Label::Hint, "", (LEFT, 122), (CONTENT, 52)),
+            overview: overview(window),
             activity: gui::Edit::new(
                 window,
                 gui::EditOpts {
-                    position: gui::dpi(24, 226),
-                    width: gui::dpi_x(WIDTH - 48),
-                    height: gui::dpi_y(98),
+                    position: point(LEFT, 243),
+                    width: px(CONTENT),
+                    height: px(148),
                     control_style: co::ES::MULTILINE | co::ES::AUTOVSCROLL | co::ES::READONLY,
                     window_style: HIDDEN | co::WS::TABSTOP | co::WS::VSCROLL,
                     ..Default::default()
                 },
             ),
-            question: label(window, "", 332, 59, false),
-            menu: Menu::new(),
-            models: Vec::new(),
-            choices: gui::ComboBox::new(
+            progress: gui::ProgressBar::new(
                 window,
-                gui::ComboBoxOpts {
-                    position: gui::dpi(24, 395),
-                    width: gui::dpi_x(WIDTH - 48),
-                    control_style: co::CBS::DROPDOWNLIST,
-                    window_style: HIDDEN | co::WS::TABSTOP | co::WS::VSCROLL,
+                gui::ProgressBarOpts {
+                    position: point(LEFT, 177),
+                    size: point(CONTENT, 5),
+                    window_style: HIDDEN,
                     ..Default::default()
                 },
             ),
+            caption: label(window, Label::Caption, "", (LEFT, 446), (340, 32)),
+            menu: Menu::new(),
+            models: Vec::new(),
+            choices,
+            page: 0,
+            previous: button(window, 355, 446, 132, 32, false),
+            more: button(window, 495, 446, 153, 32, false),
+            token_steps: label(
+                window,
+                Label::Hint,
+                tr(
+                    "1.  Choose New Application → Create, or open your app.\n2.  Go to Bot → Reset Token → Copy. Come back here.",
+                    "1.  New Application → Create를 누르거나 기존 앱을 여세요.\n2.  Bot → Reset Token → Copy를 누른 뒤 이 창으로 돌아오세요.",
+                ),
+                (LEFT, 244),
+                (CONTENT, 58),
+            ),
+            field_name: label(window, Label::Caption, "", (LEFT, 310), (CONTENT, 28)),
             plain: edit(window, co::ES::AUTOHSCROLL),
             secret: edit(window, co::ES::AUTOHSCROLL | co::ES::PASSWORD),
             sign_in: gui::CheckBox::new(
@@ -196,15 +267,16 @@ impl Wizard {
                         "Start Cataly when I sign in to Windows",
                         "Windows에 로그인할 때 Cataly 자동 실행",
                     ),
-                    position: gui::dpi(24, 365),
-                    size: gui::dpi(480, 28),
-                    window_style: HIDDEN | co::WS::TABSTOP,
+                    position: point(LEFT, 427),
+                    size: point(480, 32),
+                    window_style: HIDDEN | co::WS::TABSTOP | co::WS::GROUP,
                     ..Default::default()
                 },
             ),
-            link: button(window, "", 24, 162, 198, false),
-            update: button(window, "&Install / Update", 24, FOOTER, 176, false),
-            close: button(window, tr("Cancel", "취소"), WIDTH - 320, FOOTER, 124, true),
+            link,
+            update: button(window, LEFT, FOOTER, 242, 38, false),
+            close: button(window, WIDTH - LEFT - 341, FOOTER, 148, 38, false),
+            action: button(window, WIDTH - LEFT - 181, FOOTER, 181, 38, true),
             stage: Stage::Install,
             installer: None,
             installed: None,
@@ -220,126 +292,118 @@ impl Wizard {
     fn initialize(&mut self) -> win::AnyResult<()> {
         self.plain.limit_text(Some(1024));
         self.secret.limit_text(Some(1024));
-        // Win32 includes the expanded list in the control's requested height.
-        self.choices.hwnd().SetWindowPos(
-            win::HwndPlace::None,
-            win::POINT::default(),
-            win::SIZE::with(gui::dpi_x(WIDTH - 48), gui::dpi_y(244)),
-            co::SWP::NOMOVE | co::SWP::NOZORDER | co::SWP::NOACTIVATE,
-        )?;
-        if !FIXTURE && let Some(version) = installed_version() {
-            self.installed = Some(Ok(String::new()));
-            if ARGUMENTS.is_some_and(|args| newer_setup(&version, args)) {
-                self.status.hwnd().SetWindowText(tr("Update Cataly, then review chat and voice. Your existing settings and sign-ins are kept.", "먼저 Cataly를 업데이트해요. 기존 설정과 로그인은 유지돼요."))?;
-                self.action
-                    .hwnd()
-                    .SetWindowText(tr("&Update", "업데이트"))?;
-            } else {
-                self.screen(Stage::Connect)?;
-            }
+        self.previous
+            .hwnd()
+            .SetWindowText(tr("Previous", "이전 목록"))?;
+        self.more
+            .hwnd()
+            .SetWindowText(tr("More options", "다른 선택지 보기"))?;
+        if FIXTURE {
+            self.screen(Stage::Install)?;
             self.action.hwnd().SetFocus();
+            Ok(())
         } else {
-            self.sign_in.set_check(true);
+            self.check(false)
         }
-        Ok(())
     }
 
     fn labels(&self, stage: Stage) -> (&'static str, &'static str, &'static str, &'static str) {
+        let close = tr("Close", "닫기");
+        let stop = tr("Stop setup", "설정 중단");
         match stage {
+            Stage::Checking { recover } => (
+                if recover {
+                    tr("Recovering Cataly", "Cataly를 복구하고 있어요")
+                } else {
+                    tr("Checking this PC", "이 PC의 상태를 확인하고 있어요")
+                },
+                tr(
+                    "Checking the installation and saved settings…",
+                    "설치 파일과 저장된 설정을 확인하고 있어요.",
+                ),
+                "",
+                if recover { "" } else { close },
+            ),
+            Stage::Report(_) => ("", "", tr("Check again", "다시 검사"), close),
             Stage::Install => (
-                "Install",
-                welcome(),
+                tr(
+                    "Chat with your AI in Discord",
+                    "Discord에서 내 AI와 대화하세요",
+                ),
+                tr(
+                    "All you need is a Discord server you manage.\nNo administrator access or terminal commands needed.",
+                    "관리할 수 있는 Discord 서버만 준비하세요.\nPC 관리자 권한이나 명령어는 필요 없어요.",
+                ),
                 tr("&Install", "설치"),
                 tr("Cancel", "취소"),
             ),
             Stage::Installing => (
-                "Install",
+                tr("Installing Cataly", "Cataly를 설치하고 있어요"),
                 tr(
-                    "Checking the signed release and installing Cataly. Please wait.",
-                    "설치 파일이 안전한지 확인하고 Cataly를 설치하고 있어요.",
+                    "Checking the release signature and installing for your Windows account. Keep this window open.",
+                    "설치 파일의 서명을 확인하고 내 Windows 계정에 설치해요. 창을 열어 두세요.",
                 ),
-                "&Install",
+                "",
                 "",
             ),
-            Stage::InstallFailed => (
-                "Install",
-                tr(
-                    "Installation stopped. Check the reason below. Keep your CatalyData folder.",
-                    "설치가 멈췄어요. 아래 이유를 확인하세요. 설정이 든 CatalyData 폴더는 지우지 마세요.",
-                ),
-                tr("&Retry", "다시 시도"),
-                tr("Close", "닫기"),
-            ),
+            Stage::InstallFailed | Stage::ConnectFailed | Stage::Unconfirmed => {
+                let (heading, hint) = stage.failure_text();
+                (heading, hint, tr("&Retry", "다시 시도"), close)
+            }
             Stage::Connect => (
-                "Connect",
+                tr("Cataly is installed", "설치가 끝났어요"),
                 tr(
-                    "Cataly is installed. Choose Connect Discord to set up chat. Voice is optional.",
-                    "설치됐어요. ‘Discord 연결’을 누르면 AI 계정부터 고를 수 있어요. 음성 통화는 선택 사항이에요.",
+                    "Choose Connect Discord to set up your AI and Discord bot.\nYou can also return later by opening Setup again.",
+                    "‘Discord 연결’을 누르면 AI 계정부터 고를 수 있어요.\n나중에 연결하려면 이 설치 프로그램을 다시 열어 주세요.",
                 ),
                 tr("&Connect Discord", "Discord 연결"),
                 tr("Skip for now", "나중에"),
             ),
-            Stage::Connecting | Stage::Choice | Stage::PlainPrompt | Stage::Acknowledge => (
-                "Connect",
+            Stage::Connecting => (
+                tr("Connecting to Discord", "연결을 준비하고 있어요"),
                 tr(
-                    "Keep this window open while we connect your account and Discord.",
-                    "계정과 Discord를 연결하는 동안 이 창을 열어 두세요.",
+                    "Keep this window open. We’ll let you know if we need your help.",
+                    "이 창을 열어 두세요. 필요한 작업이 있으면 알려 드릴게요.",
                 ),
+                "",
+                stop,
+            ),
+            Stage::Choice | Stage::PlainPrompt | Stage::SecretPrompt | Stage::Acknowledge => (
+                tr("Connect Discord", "Discord 연결"),
+                "",
                 tr("&Continue", "다음"),
-                tr("Stop Setup", "설정 중단"),
+                stop,
             ),
             Stage::CodexRequired => (
-                "Connect",
                 tr(
-                    "For voice, install Codex CLI separately or skip this step for text chat.",
-                    "음성 통화는 Codex CLI를 따로 설치해야 해요. 글로만 대화하려면 건너뛰세요.",
+                    "Voice needs Codex CLI",
+                    "음성 통화에는 Codex CLI가 필요해요",
+                ),
+                tr(
+                    "Install Codex CLI, then check again. Skip voice changes to keep your current settings.",
+                    "설치 방법을 보고 Codex CLI를 설치한 뒤 다시 확인하세요. 음성 설정만 건너뛸 수도 있어요.",
                 ),
                 tr("&Check again", "다시 확인"),
-                tr("Stop Setup", "설정 중단"),
-            ),
-            Stage::SecretPrompt => (
-                "Connect",
-                tr(
-                    "Open the portal below. Choose New Application → Create (or an existing app), then Bot → Reset Token → Copy.",
-                    "아래 버튼을 눌러 New Application → Create로 앱을 만들거나 기존 앱을 선택하세요. Bot → Reset Token → Copy 순서로 누르세요.",
-                ),
-                tr("&Continue", "다음"),
-                tr("Stop Setup", "설정 중단"),
+                stop,
             ),
             Stage::Apply => (
-                "Connect",
+                tr("Review your settings", "저장할 설정을 확인하세요"),
                 tr(
-                    "Review your choices. Saving starts Cataly in the background. Chat uses the selected account.",
-                    "아래 내용을 확인하세요. 저장하면 Cataly가 실행돼요. 채팅은 선택한 계정의 사용량을 써요.",
+                    "Saving starts Cataly in the background. Chat uses your chosen account.",
+                    "저장하면 Cataly가 실행돼요. 채팅은 선택한 계정의 사용량을 써요.",
                 ),
                 tr("&Apply", "저장하고 시작"),
-                tr("Stop Setup", "설정 중단"),
+                stop,
             ),
-            Stage::ConnectFailed => (
-                "Connect",
-                tr(
-                    "Setup stopped. Cataly is still installed. Check the reason below, then retry.",
-                    "연결이 멈췄어요. Cataly는 설치된 상태예요. 아래 이유를 확인한 뒤 다시 시도하세요.",
-                ),
-                tr("&Retry", "다시 시도"),
-                tr("Close", "닫기"),
+            Stage::Finish => (
+                tr("Discord panel connected", "Discord 상황판이 연결됐어요"),
+                self.result_text(),
+                tr("&Finish", "마침"),
+                "",
             ),
-            Stage::Unconfirmed => (
-                "Connect",
-                tr(
-                    "Cataly started but we could not confirm the Discord panel. Check the details below.",
-                    "Cataly는 실행됐지만 Discord 상황판을 확인하지 못했어요. 아래 내용을 확인하세요.",
-                ),
-                tr("&Retry", "다시 시도"),
-                tr("Close", "닫기"),
-            ),
-            Stage::Finish => ("Finish", self.result_text(), tr("&Finish", "마침"), ""),
             Stage::Stopping => (
-                "Connect",
-                tr(
-                    "Stopping setup. Saved changes are kept.",
-                    "설정을 중단하고 있어요. 저장한 내용은 유지돼요.",
-                ),
+                tr("Stopping setup", "설정을 중단하고 있어요"),
+                tr("Saved changes are kept.", "저장한 내용은 유지돼요."),
                 "",
                 "",
             ),
@@ -370,33 +434,37 @@ impl Wizard {
     }
 
     fn screen(&mut self, stage: Stage) -> win::AnyResult<()> {
-        let (step, status, action, close) = self.labels(stage);
-        let number = match step {
-            "Install" => 1,
-            "Finish" => 3,
-            _ => 2,
+        let (heading, status, action, close) = self.labels(stage);
+        let current = match stage {
+            Stage::Install | Stage::Installing | Stage::InstallFailed | Stage::Checking { .. } => 0,
+            Stage::Finish | Stage::Unconfirmed | Stage::Report(_) => 2,
+            _ => 1,
         };
         self.stage = stage;
-        let title = match number {
-            1 => "설치",
-            3 => "연결 결과",
-            _ => "계정과 Discord 연결",
-        };
-        self.step.hwnd().SetWindowText(&if *KOREAN {
-            format!("{number} / 3  •  {title}")
-        } else {
-            format!("Step {number} of 3  •  {step}")
-        })?;
-        self.status.hwnd().SetWindowText(status)?;
+        for (i, (step, title)) in self
+            .steps
+            .iter()
+            .zip([
+                tr("Install", "설치"),
+                tr("Connect", "연결"),
+                tr("Check", "확인"),
+            ])
+            .enumerate()
+        {
+            let marker = match i.cmp(&current) {
+                std::cmp::Ordering::Less => "✓ ",
+                std::cmp::Ordering::Equal => "• ",
+                std::cmp::Ordering::Greater => "",
+            };
+            surface::set(step, &format!("{marker}{title}"))?;
+            show(step.hwnd(), true);
+        }
+        surface::set(&self.heading, heading)?;
+        surface::set(&self.status, status)?;
+        show(self.heading.hwnd(), true);
+        show(self.status.hwnd(), true);
         self.action.hwnd().SetWindowText(action)?;
         self.close.hwnd().SetWindowText(close)?;
-        self.details
-            .hwnd()
-            .SetWindowText(if stage == Stage::Finish {
-                tr("Connection details", "연결 결과")
-            } else {
-                tr("Setup details", "진행 상황")
-            })?;
         self.update
             .hwnd()
             .SetWindowText(if stage == Stage::CodexRequired {
@@ -404,58 +472,59 @@ impl Wizard {
             } else {
                 tr("&Install / Update", "설치 복구 / 업데이트")
             })?;
+        self.monitor.reset();
         self.refresh_controls(!action.is_empty(), !close.is_empty());
+        self.present_monitor()?;
         self.update_link()
     }
 
     fn refresh_controls(&self, show_action: bool, show_close: bool) {
         let stage = self.stage;
         show(self.action.hwnd(), show_action);
-        self.action
-            .hwnd()
-            .EnableWindow(!matches!(stage, Stage::Installing | Stage::Connecting));
+        self.action.hwnd().EnableWindow(show_action);
         show(self.close.hwnd(), show_close);
-        let can_connect = stage.can_connect();
         show(
             self.update.hwnd(),
-            can_connect || stage == Stage::CodexRequired,
+            stage.can_connect() || stage == Stage::CodexRequired,
         );
-        show(
-            self.next_steps.hwnd(),
-            matches!(stage, Stage::Install | Stage::Connect),
-        );
-        let show_details = matches!(
+        for row in &self.overview {
+            show(row.hwnd(), matches!(stage, Stage::Install | Stage::Connect));
+        }
+        let busy = matches!(
             stage,
-            Stage::InstallFailed
-                | Stage::Connecting
-                | Stage::Choice
-                | Stage::PlainPrompt
-                | Stage::SecretPrompt
-                | Stage::Apply
-                | Stage::Acknowledge
-                | Stage::CodexRequired
-                | Stage::ConnectFailed
-                | Stage::Unconfirmed
-                | Stage::Stopping
-        ) || stage == Stage::Finish && !self.log.is_empty();
-        show(self.details.hwnd(), show_details);
-        show(self.activity.hwnd(), show_details);
+            Stage::Installing | Stage::Connecting | Stage::Stopping | Stage::Checking { .. }
+        );
+        self.progress
+            .set_marquee(busy && stage != Stage::Installing);
+        show(self.progress.hwnd(), busy);
         show(
-            self.question.hwnd(),
+            self.activity.hwnd(),
             matches!(
                 stage,
-                Stage::Choice
-                    | Stage::PlainPrompt
-                    | Stage::SecretPrompt
+                Stage::InstallFailed
+                    | Stage::Connecting
                     | Stage::Apply
-                    | Stage::Acknowledge
                     | Stage::CodexRequired
-            ),
+                    | Stage::ConnectFailed
+                    | Stage::Unconfirmed
+                    | Stage::Finish
+            ) && !self.log.is_empty(),
         );
-        show(self.plain.hwnd(), stage == Stage::PlainPrompt);
-        show(self.choices.hwnd(), stage == Stage::Choice);
-        show(self.secret.hwnd(), stage == Stage::SecretPrompt);
-        show(self.sign_in.hwnd(), can_connect);
+        for hwnd in [
+            self.plain.hwnd(),
+            self.secret.hwnd(),
+            self.token_steps.hwnd(),
+            self.field_name.hwnd(),
+        ] {
+            show(hwnd, false);
+        }
+        show(self.sign_in.hwnd(), stage == Stage::Connect);
+        for radio in self.choices.iter() {
+            show(radio.hwnd(), false);
+        }
+        for hwnd in [self.previous.hwnd(), self.more.hwnd(), self.caption.hwnd()] {
+            show(hwnd, false);
+        }
     }
 
     fn update_link(&self) -> win::AnyResult<()> {
@@ -494,22 +563,24 @@ impl Wizard {
     fn action(&mut self) -> win::AnyResult<bool> {
         match self.stage {
             Stage::Install | Stage::InstallFailed => self.begin_install()?,
+            Stage::Report(report) => match report.action() {
+                Action::Install => self.offer_install()?,
+                Action::Recover => self.check(true)?,
+                Action::Recheck => self.check(false)?,
+                Action::Configure => self.connect()?,
+            },
             Stage::Connect | Stage::ConnectFailed | Stage::Unconfirmed => self.connect()?,
             Stage::Choice => {
+                let range = page_range(self.menu.len(), self.page);
                 let Some((_, value)) = self
                     .choices
-                    .items()
                     .selected_index()
-                    .and_then(|i| self.menu.get(i as usize))
+                    .and_then(|slot| range.clone().nth(slot))
+                    .and_then(|index| self.menu.get(index))
                 else {
-                    self.question.hwnd().SetWindowText(tr(
-                        "Choose an option from the list first.",
-                        "아래 목록을 눌러 하나를 골라 주세요.",
-                    ))?;
                     return Ok(false);
                 };
                 let answer = value.clone();
-                self.choices.items().delete_all();
                 self.menu.clear();
                 self.send_answer(answer)?;
             }
@@ -518,14 +589,21 @@ impl Wizard {
             Stage::Acknowledge => self.send_answer(String::new())?,
             Stage::CodexRequired => self.send_answer("retry".into())?,
             Stage::Finish => return Ok(true),
-            Stage::Installing | Stage::Connecting | Stage::Stopping => {}
+            Stage::Installing | Stage::Connecting | Stage::Checking { .. } | Stage::Stopping => {}
         }
         Ok(false)
     }
 
     fn begin_install(&mut self) -> win::AnyResult<()> {
-        match thread::Builder::new().spawn(install) {
+        self.guide = None;
+        self.log.clear();
+        let prepare = !FIXTURE && self.monitor.prepare.is_checked();
+        self.monitor.prepared = prepare;
+        self.monitor.completed = false;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        match thread::Builder::new().spawn(move || install(Some(sender), prepare)) {
             Ok(worker) => {
+                self.monitor.updates = Some(receiver);
                 self.installer = Some(worker);
                 self.screen(Stage::Installing)?;
             }
@@ -537,8 +615,18 @@ impl Wizard {
     }
 
     fn complete_install(&mut self, result: Installation) -> win::AnyResult<bool> {
+        self.monitor.updates = None;
         let stage = match &result {
-            Ok(_) if !FIXTURE => Stage::Connect,
+            Ok(_) if !FIXTURE => {
+                self.monitor.completed = true;
+                self.progress.set_position(100);
+                if self.monitor.fresh.is_none() {
+                    self.installed = Some(result);
+                    self.check(false)?;
+                    return Ok(false);
+                }
+                Stage::Connect
+            }
             Ok(_) => {
                 self.installed = Some(result);
                 // Preserve the fixture's install-only completion message.
@@ -558,7 +646,6 @@ impl Wizard {
     }
 
     fn connect(&mut self) -> win::AnyResult<()> {
-        self.choices.items().delete_all();
         self.menu.clear();
         self.models.clear();
         self.guide = None;
@@ -567,11 +654,13 @@ impl Wizard {
         self.log.clear();
         self.notice.clear();
         self.redraw_log()?;
-        match Session::start(self.sign_in.is_checked()) {
+        match Session::start(Mode::Connect {
+            sign_in: self.sign_in.is_checked(),
+        }) {
             Ok(session) => {
                 self.session = Some(session);
                 self.screen(Stage::Connecting)?;
-                self.activity.hwnd().SetFocus();
+                self.heading.hwnd().GetParent()?.SetFocus();
             }
             Err(err) => {
                 self.complete_connect(Err(format!("Cannot start Discord setup: {err}")))?;
@@ -587,10 +676,26 @@ impl Wizard {
             &self.plain
         };
         let answer = edit.text()?;
+        if self.stage == Stage::SecretPrompt
+            && matches!(self.guide, Some(Guide::Portal))
+            && answer.trim().is_empty()
+        {
+            surface::set(
+                &self.caption,
+                tr(
+                    "Paste the token before continuing.",
+                    "봇 토큰을 붙여 넣어 주세요.",
+                ),
+            )?;
+            show(self.caption.hwnd(), true);
+            edit.hwnd().SetFocus();
+            return Ok(());
+        }
         if answer.contains(['\r', '\n']) {
-            self.question
-                .hwnd()
-                .SetWindowText("Enter your answer on one line.")?;
+            surface::set(
+                &self.status,
+                tr("Enter your answer on one line.", "한 줄로 입력해 주세요."),
+            )?;
             return Ok(());
         }
         edit.set_text("")?;
@@ -607,24 +712,74 @@ impl Wizard {
             self.redraw_log()?;
         }
         self.screen(Stage::Connecting)?;
-        self.activity.hwnd().SetFocus();
+        self.heading.hwnd().GetParent()?.SetFocus();
         Ok(())
     }
 
-    fn choice(&mut self, question: &str, hint: &str, select: Option<u32>) -> win::AnyResult<()> {
-        for (label, _) in &self.menu {
-            self.choices.items().add(&[label.as_str()])?;
-        }
-        self.choices.items().select(select);
+    fn choice(&mut self, question: &str, hint: &str, select: Option<usize>) -> win::AnyResult<()> {
         self.models.clear();
-        self.display_prompt(Stage::Choice, question, Some(hint))
+        self.guide = None;
+        self.screen(Stage::Choice)?;
+        surface::set(&self.heading, question)?;
+        surface::set(&self.status, hint)?;
+        self.page = 0;
+        self.show_page(select)
+    }
+
+    fn show_page(&self, selected: Option<usize>) -> win::AnyResult<()> {
+        let range = page_range(self.menu.len(), self.page);
+        let pages = self.menu.len().div_ceil(PAGE_SIZE);
+        for (slot, radio) in self.choices.iter().enumerate() {
+            let option = range.clone().nth(slot).and_then(|i| self.menu.get(i));
+            radio.select(selected == Some(slot) && option.is_some());
+            if let Some((title, _)) = option {
+                radio.hwnd().SetWindowText(title)?;
+            }
+            show(radio.hwnd(), option.is_some());
+        }
+        show(self.previous.hwnd(), self.page != 0);
+        show(self.more.hwnd(), range.end < self.menu.len());
+        if pages > 1 {
+            surface::set(
+                &self.caption,
+                &format!(
+                    "{} {} / {pages}",
+                    tr("Choose one   ·   Page", "하나를 골라 주세요   ·   목록"),
+                    self.page + 1
+                ),
+            )?;
+        } else {
+            surface::set(
+                &self.caption,
+                tr(
+                    "Select an option, then choose Continue.",
+                    "하나를 고른 뒤 ‘다음’을 눌러 주세요.",
+                ),
+            )?;
+        }
+        show(self.caption.hwnd(), true);
+        if let Some(radio) = self.choices.iter().nth(selected.unwrap_or_default()) {
+            radio.hwnd().SetFocus();
+            // Focus is not consent to use a provider or process waiting messages.
+            if selected.is_none() {
+                radio.select(false);
+            }
+        }
+        self.action
+            .hwnd()
+            .EnableWindow(self.choices.selected_index().is_some());
+        Ok(())
     }
 
     fn omp_prompt(&mut self, text: &str) -> win::AnyResult<()> {
         self.append_log(text);
         self.menu = options(&[
             ("Set up OMP for chat", "채팅에 쓸 OMP 준비하기", "yes"),
-            ("Skip OMP setup", "OMP 설정 건너뛰기", "skip"),
+            (
+                "Skip OMP setup\nContinue with the Discord panel only.",
+                "OMP 설정 건너뛰기\n채팅 없이 Discord 상황판만 연결해요.",
+                "skip",
+            ),
         ]);
         if text.starts_with("Use local OMP?") {
             self.choice(
@@ -640,7 +795,7 @@ impl Wizard {
             )
         } else {
             self.choice(
-                tr("Download OMP for chat? You can also set up just the panel.", "채팅에 필요한 OMP를 받을까요? 건너뛰면 상황판만 설정할 수 있어요."),
+                tr("Download OMP for chat?", "채팅에 필요한 OMP를 받을까요?"),
                 tr("Chat needs a compatible OMP. We can download a verified copy (331 MB) without replacing your programs.", "채팅하려면 호환되는 OMP가 필요해요. 기존 프로그램은 그대로 두고 안전성을 확인한 OMP(331 MB)를 받을 수 있어요."),
                 Some(0),
             )
@@ -649,15 +804,17 @@ impl Wizard {
 
     fn account_prompt(&mut self, text: &str) -> win::AnyResult<()> {
         self.menu = chat_menu(text, &self.models, *KOREAN);
-        let question = if self.models.is_empty() {
+        let hint = if self.models.is_empty()
+            && self.menu.first().is_some_and(|(_, reply)| reply == "login")
+        {
             tr(
-                "No models found in OMP. Sign in, enter a model, or decide later.",
-                "OMP에서 모델을 찾지 못했어요. 로그인하거나 직접 입력하세요. 나중에 해도 돼요.",
+                "No connected models found. Sign in to ChatGPT or set up just the panel.\nYou can connect an AI later.",
+                "OMP에 연결된 모델을 찾지 못했어요. ChatGPT에 로그인하거나\n상황판만 연결하고 나중에 채팅을 설정할 수 있어요.",
             )
         } else {
             tr(
-                "Which account should answer? API accounts can cost extra.",
-                "어떤 계정으로 답할까요? API 계정은 별도 요금이 나올 수 있어요.",
+                "Use an existing OMP connection without copying your sign-in.\nCataly saves only the model name. API usage can cost extra.",
+                "OMP에 연결된 구독을 그대로 쓸 수 있어요. 로그인 정보는 OMP에 남아요.\nCataly는 모델 이름만 저장해요. API는 별도 요금이 나올 수 있어요.",
             )
         };
         let select = self
@@ -665,8 +822,8 @@ impl Wizard {
             .first()
             .and_then(|(_, value)| (!value.starts_with("provider:")).then_some(0));
         self.choice(
-            question,
-            tr("Choose a subscription or account already connected to OMP. Cataly saves the model name, not your login.", "OMP에 연결한 구독이나 계정을 그대로 쓸 수 있어요. Cataly는 로그인 정보를 복사하지 않고 모델 이름만 저장해요."),
+            tr("Which AI should reply?", "어떤 AI로 대화할까요?"),
+            hint,
             select,
         )
     }
@@ -676,7 +833,13 @@ impl Wizard {
         self.menu = self
             .models
             .drain(..)
-            .map(|model| (model.clone(), model))
+            .map(|model| {
+                let title = model.split_once('/').map_or_else(
+                    || model.clone(),
+                    |(provider, name)| format!("{name}\n{provider}"),
+                );
+                (title, model)
+            })
             .collect();
         if text.contains("N/P:") {
             self.menu.extend(options(&[
@@ -740,14 +903,8 @@ impl Wizard {
                 ("Off", "음성 끄기", "Off"),
             ]);
             self.choice(
-                tr(
-                    "Codex requires a separate login. API calls are billed separately.",
-                    "Codex는 별도 로그인이 필요해요. API 통화는 별도 요금이 나와요.",
-                ),
-                tr(
-                    "Voice is optional. For text chat only, leave this as it is.",
-                    "음성 통화도 쓸까요? 글로만 대화하려면 처음 선택된 그대로 ‘다음’을 누르세요.",
-                ),
+                tr("Would you like voice calls?", "음성 통화도 사용할까요?"),
+                tr("Voice is optional. Keep your current setting if you’re not sure.\nCodex needs a separate sign-in. API calls are billed separately.", "음성 통화는 선택 사항이에요. 처음에 글로만 대화하려면 그대로 두세요.\nCodex는 별도 로그인이 필요해요. API 통화는 별도 요금이 나와요."),
                 Some(0),
             )
         }
@@ -761,37 +918,42 @@ impl Wizard {
         ]);
         self.choice(
             tr("Start chat now?", "지금 채팅을 시작할까요?"),
-            tr("The hub is running but chat is off. Starting it can process waiting messages and use your account.", "Cataly는 실행 중이지만 채팅은 꺼져 있어요. 켜면 기다리던 메시지를 처리하면서 계정 사용량을 쓸 수 있어요."),
+            tr("Chat is off. Starting it can process waiting messages and use your account.", "채팅이 꺼져 있어요. 지금 시작하면 기다리던 메시지에 답하면서\n선택한 계정의 사용량을 쓸 수 있어요."),
             None,
         )
     }
 
     fn prompt(&mut self, secret: bool, text: &str) -> win::AnyResult<()> {
         let text = visible(text);
-        let mut hint = None;
-        let (stage, question) = match (secret, text.as_str()) {
-            (true, "Bot token (not shown):" | "Paste your Discord bot token:") => (
-                Stage::SecretPrompt,
-                tr(
-                    "Paste the bot token below. Keep it secret. Resetting it stops any bot using the old token.",
-                    "복사한 봇 토큰을 아래에 붙여 넣으세요. 남에게 알려주지 마세요. 재발급하면 이전 토큰은 더 이상 작동하지 않아요.",
-                ),
-            ),
-            (true, text) => (Stage::SecretPrompt, text),
+        if let Some((heading, hint)) = crate::guide::field(&text, secret, *KOREAN) {
+            if !secret || text.contains("voice API key") {
+                self.guide = None;
+            }
+            let stage = if secret {
+                Stage::SecretPrompt
+            } else {
+                Stage::PlainPrompt
+            };
+            self.screen(stage)?;
+            surface::set(&self.heading, heading)?;
+            surface::set(&self.status, hint)?;
+            return self.show_field(text.starts_with("Which one is yours?"));
+        }
+        match (secret, text.as_str()) {
             (false, text)
                 if text.starts_with("Install OMP?")
                     || text.starts_with("Repair OMP?")
                     || text.starts_with("Use local OMP?") =>
             {
-                return self.omp_prompt(text);
+                self.omp_prompt(text)
             }
             (false, text) if text.starts_with("OMP chat:") || text.starts_with("Current chat:") => {
-                return self.account_prompt(text);
+                self.account_prompt(text)
             }
             (false, text) if text.starts_with("Chat model:") && !self.models.is_empty() => {
-                return self.model_prompt(text);
+                self.model_prompt(text)
             }
-            (false, text) if text.starts_with("Start chat?") => return self.start_prompt(text),
+            (false, text) if text.starts_with("Start chat?") => self.start_prompt(text),
             (false, text)
                 if text.starts_with("Chat sign-in:") || text.starts_with("Other chat models:") =>
             {
@@ -799,99 +961,127 @@ impl Wizard {
                     ("Sign in with ChatGPT", "ChatGPT 로그인", "login"),
                     ("Continue without signing in", "로그인 없이 계속", "skip"),
                 ]);
-                return self.choice(
-                    text,
-                    text,
-                    Some(u32::from(text.starts_with("Other chat models:"))),
-                );
+                self.choice(
+                    tr("Sign in to ChatGPT?", "ChatGPT에 로그인할까요?"),
+                    tr(
+                        "Your browser will open if you choose to sign in.",
+                        "로그인을 선택하면 웹 브라우저가 열려요.",
+                    ),
+                    Some(usize::from(text.starts_with("Other chat models:"))),
+                )
             }
-            (false, text) if text.starts_with("Codex sign-in:") => (Stage::Acknowledge, text),
+            (false, text) if text.starts_with("Codex sign-in:") => {
+                self.guide = None;
+                self.display_prompt(Stage::Acknowledge,
+                    tr("Sign in for voice calls", "음성 통화용 로그인"),
+                    tr("Sign in to ChatGPT in your browser. Voice uses a separate sign-in from OMP chat.", "브라우저에서 ChatGPT에 로그인하세요. 음성 통화는 OMP 채팅과 별도로 로그인해요."))?;
+                self.action
+                    .hwnd()
+                    .SetWindowText(tr("&Sign in with ChatGPT", "ChatGPT 로그인"))?;
+                Ok(())
+            }
             (false, text) if text.starts_with("Codex CLI required:") => {
-                (Stage::CodexRequired, text)
+                self.guide = None;
+                self.screen(Stage::CodexRequired)?;
+                self.action.hwnd().SetFocus();
+                Ok(())
             }
-            (false, text) if text.starts_with("Discord voice:") => return self.voice_prompt(false),
-            (false, text) if text.starts_with("Codex auto-join:") => {
-                return self.voice_prompt(true);
+            (false, text) if text.starts_with("Discord voice:") => self.voice_prompt(false),
+            (false, text) if text.starts_with("Codex auto-join:") => self.voice_prompt(true),
+            (false, "Apply these changes? [Y/n]") => {
+                self.guide = None;
+                self.screen(Stage::Apply)?;
+                self.action.hwnd().SetFocus();
+                Ok(())
             }
-            (false, "Apply these changes? [Y/n]") => (
-                Stage::Apply,
-                tr(
-                    "Save these settings and start Cataly?",
-                    "이대로 저장하고 시작할까요?",
-                ),
-            ),
             (
                 false,
                 "Press Enter once it is on:"
                 | "Select Continue after saving the change in Discord.",
             ) => {
-                hint = Some(tr(
-                    "In the Discord portal, go to Bot → Privileged Gateway Intents.",
-                    "Discord 앱에서 Bot → Privileged Gateway Intents로 이동하세요.",
-                ));
-                (
-                    Stage::Acknowledge,
-                    tr(
-                        "Turn on Message Content Intent, click Save Changes, then Continue.",
-                        "Message Content Intent를 켜고 Save Changes를 누른 뒤 ‘다음’을 누르세요.",
-                    ),
-                )
+                self.guide = Some(Guide::Portal);
+                self.display_prompt(Stage::Acknowledge,
+                    tr("Let the bot read your messages", "봇이 메시지를 읽도록 허용해 주세요"),
+                    tr("Under Bot → Privileged Gateway Intents, enable Message Content Intent.\nClick Save Changes in Discord, then Continue here.", "Bot → Privileged Gateway Intents에서 Message Content Intent를 켜세요.\nDiscord에서 Save Changes를 누른 뒤 이곳에서 ‘다음’을 누르세요."))
             }
-            (false, text) if text.starts_with("Enter a chat model") => (
-                Stage::PlainPrompt,
-                tr(
-                    "Enter the full OMP model name (provider/id). Leave blank to skip.",
-                    "OMP에 표시된 모델 이름을 제공자/모델 형식으로 입력하세요. 비워 두면 건너뛰어요.",
-                ),
-            ),
-            (false, text) if text.starts_with("Which one is yours?") => (
-                Stage::PlainPrompt,
-                tr(text, "위 목록에서 내 Discord 서버의 번호를 입력하세요."),
-            ),
-            (false, text) => (Stage::PlainPrompt, text),
-        };
-        self.display_prompt(stage, question, hint)
+            (secret, question) => {
+                let stage = if secret {
+                    Stage::SecretPrompt
+                } else {
+                    Stage::PlainPrompt
+                };
+                self.screen(stage)?;
+                surface::set(
+                    &self.heading,
+                    tr("One more detail", "한 가지 더 확인할게요"),
+                )?;
+                surface::set(&self.status, question)?;
+                self.show_field(!self.log.is_empty())
+            }
+        }
     }
 
-    fn display_prompt(
-        &mut self,
-        stage: Stage,
-        question: &str,
-        hint: Option<&str>,
-    ) -> win::AnyResult<()> {
-        let secret = stage == Stage::SecretPrompt;
-        self.question.hwnd().SetWindowText(question)?;
-        let voice_key = secret && question.contains("voice API key");
-        if voice_key || matches!(stage, Stage::Choice | Stage::CodexRequired) {
-            self.guide = None;
-        }
+    fn display_prompt(&mut self, stage: Stage, heading: &str, hint: &str) -> win::AnyResult<()> {
         self.screen(stage)?;
-        if let Some(hint) = hint {
-            self.status.hwnd().SetWindowText(hint)?;
-        }
-        if question.starts_with("Codex sign-in:") {
-            self.action
-                .hwnd()
-                .SetWindowText(tr("&Sign in with ChatGPT", "ChatGPT 로그인"))?;
-        }
-        if voice_key {
-            self.status.hwnd().SetWindowText(
-                tr("Use the voice provider's API key, not your Discord bot token. Calls are billed to this key.", "Discord 봇 토큰이 아니라 음성 서비스의 API 키를 입력하세요. 이 키로 통화 요금이 청구돼요."),
+        surface::set(&self.heading, heading)?;
+        surface::set(&self.status, hint)?;
+        self.action.hwnd().SetFocus();
+        Ok(())
+    }
+
+    fn show_field(&self, needs_log: bool) -> win::AnyResult<()> {
+        let secret = self.stage == Stage::SecretPrompt;
+        let token = secret && matches!(self.guide, Some(Guide::Portal)) && !needs_log;
+        let edit = if secret { &self.secret } else { &self.plain };
+        let (name, y) = if token {
+            (
+                tr(
+                    "Bot token  ·  Hidden as you type",
+                    "봇 토큰 붙여넣기  ·  입력한 내용은 가려져요",
+                ),
+                310,
+            )
+        } else {
+            let name = if secret {
+                tr(
+                    "Secret key  ·  Hidden as you type",
+                    "비밀 키  ·  입력한 내용은 가려져요",
+                )
+            } else {
+                tr("Your answer", "입력란")
+            };
+            (name, if needs_log { 395 } else { 190 })
+        };
+        show(self.activity.hwnd(), needs_log);
+        show(self.token_steps.hwnd(), token);
+        surface::set(&self.field_name, name)?;
+        edit.set_text("")?;
+        for (hwnd, top) in [(self.field_name.hwnd(), y), (edit.hwnd(), y + 31)] {
+            hwnd.SetWindowPos(
+                win::HwndPlace::None,
+                point(LEFT, top).into(),
+                win::SIZE::default(),
+                co::SWP::NOSIZE | co::SWP::NOZORDER | co::SWP::NOACTIVATE,
             )?;
+            show(hwnd, true);
         }
-        match stage {
-            Stage::Choice => {
-                self.choices.hwnd().SetFocus();
-            }
-            Stage::PlainPrompt | Stage::SecretPrompt => {
-                let edit = if secret { &self.secret } else { &self.plain };
-                edit.set_text("")?;
-                edit.hwnd().SetFocus();
-            }
-            _ => {
-                self.action.hwnd().SetFocus();
-            }
+        if token
+            && self
+                .log
+                .lines()
+                .next_back()
+                .is_some_and(|s| s.starts_with("Discord refused that token"))
+        {
+            surface::set(
+                &self.caption,
+                tr(
+                    "Invalid token. Copy it again.",
+                    "토큰을 다시 복사해 주세요.",
+                ),
+            )?;
+            show(self.caption.hwnd(), true);
         }
+        edit.hwnd().SetFocus();
         Ok(())
     }
 
@@ -907,6 +1097,9 @@ impl Wizard {
     }
 
     fn redraw_log(&self) -> win::AnyResult<()> {
+        if self.stage == Stage::Connecting {
+            show(self.activity.hwnd(), !self.log.is_empty());
+        }
         self.activity.set_text(&self.log)?;
         self.activity.set_selection(i32::MAX, i32::MAX);
         Ok(())
@@ -948,7 +1141,26 @@ impl Wizard {
         Ok(())
     }
 
+    fn end_session(&mut self, result: Result<(), String>) -> win::AnyResult<bool> {
+        match self.stage {
+            Stage::Stopping => {
+                self.session = None;
+                return Ok(true);
+            }
+            Stage::Checking { .. } => self.checked(result.is_ok() && self.fault.is_none())?,
+            _ => self.complete_connect(result)?,
+        }
+        Ok(false)
+    }
+
     fn tick(&mut self) -> win::AnyResult<bool> {
+        if let Some(updates) = &self.monitor.updates {
+            let latest = updates.try_iter().last();
+            if let Some(value) = latest {
+                self.milestone(value)?;
+            }
+        }
+        self.refresh_time()?;
         if self.installer.as_ref().is_some_and(JoinHandle::is_finished)
             && let Some(worker) = self.installer.take()
         {
@@ -962,28 +1174,20 @@ impl Wizard {
         for _ in 0..64 {
             let Some(session) = &self.session else { break };
             match session.receive() {
-                Ok(Event::End(result)) => {
-                    if self.stage == Stage::Stopping {
-                        self.session = None;
-                        return Ok(true);
-                    }
-                    self.complete_connect(result)?;
-                    return Ok(false);
-                }
+                Ok(Event::End(result)) => return self.end_session(result),
                 Err(TryRecvError::Disconnected) => {
-                    if self.stage == Stage::Stopping {
-                        self.session = None;
-                        return Ok(true);
-                    }
-                    self.complete_connect(Err(
-                        "Discord setup stopped unexpectedly. Please retry.".into(),
-                    ))?;
-                    return Ok(false);
+                    return self
+                        .end_session(Err("Setup stopped unexpectedly. Please retry.".into()));
                 }
                 Err(TryRecvError::Empty) => break,
                 // While stopping, drain the channel without displaying new prompts.
                 _ if self.stage == Stage::Stopping => {}
+                Ok(Event::Progress(value)) => self.milestone(value)?,
+                Ok(event) if matches!(self.stage, Stage::Checking { .. }) => {
+                    self.record_check(event);
+                }
                 Ok(Event::Log(text)) => {
+                    self.monitor.activity();
                     self.append_log(&text);
                     changed = true;
                 }
@@ -1001,7 +1205,13 @@ impl Wizard {
                 }
                 Ok(Event::Guide(guide)) => {
                     if matches!(guide, Guide::Invite(_)) {
-                        self.status.hwnd().SetWindowText(tr("Click Invite bot, choose your Discord server and select Authorize. Setup continues automatically.", "‘내 서버에 봇 초대’를 눌러 서버를 고르고 승인하세요. 연결되면 자동으로 넘어가요."))?;
+                        surface::set(
+                            &self.status,
+                            tr(
+                                "Click Invite bot, choose your Discord server and select Authorize. Setup continues automatically.",
+                                "‘내 서버에 봇 초대’를 눌러 서버를 고르고 승인하세요. 연결되면 자동으로 넘어가요.",
+                            ),
+                        )?;
                     }
                     self.guide = Some(guide);
                     self.update_link()?;
@@ -1028,6 +1238,9 @@ impl Wizard {
                 }
                 Ok(
                     Event::Model(_)
+                    | Event::Report(_)
+                    | Event::Fresh { .. }
+                    | Event::Installed(_)
                     | Event::Prompt { .. }
                     | Event::Notice(_)
                     | Event::Completion(_),
@@ -1055,8 +1268,10 @@ impl Wizard {
     }
 
     fn request_close(&mut self) -> win::AnyResult<bool> {
-        if self.stage == Stage::Installing
-            || self.stage == Stage::Stopping && self.session.is_some()
+        if matches!(
+            self.stage,
+            Stage::Installing | Stage::Checking { recover: true }
+        ) || self.stage == Stage::Stopping && self.session.is_some()
         {
             return Ok(false);
         }
@@ -1085,55 +1300,42 @@ fn show(control: &win::HWND, visible: bool) {
     });
 }
 
-fn label(window: &gui::WindowMain, text: &str, y: i32, height: i32, visible: bool) -> gui::Label {
-    gui::Label::new(
-        window,
-        gui::LabelOpts {
-            text,
-            position: gui::dpi(24, y),
-            size: gui::dpi(WIDTH - 48, height),
-            window_style: if visible {
-                HIDDEN | co::WS::VISIBLE
-            } else {
-                HIDDEN
-            },
-            ..Default::default()
-        },
-    )
-}
-
 fn button(
     window: &gui::WindowMain,
-    text: &str,
     x: i32,
     y: i32,
     width: i32,
-    visible: bool,
+    height: i32,
+    primary: bool,
 ) -> gui::Button {
-    let style = HIDDEN | co::WS::TABSTOP;
-    gui::Button::new(
+    let control = gui::Button::new(
         window,
         gui::ButtonOpts {
-            text,
-            position: gui::dpi(x, y),
-            width: gui::dpi_x(width),
-            height: gui::dpi_y(32),
-            window_style: if visible {
-                style | co::WS::VISIBLE
+            position: point(x, y),
+            width: px(width),
+            height: px(height),
+            window_style: HIDDEN | co::WS::TABSTOP | co::WS::GROUP,
+            control_style: if primary {
+                co::BS::DEFPUSHBUTTON
             } else {
-                style
+                co::BS::PUSHBUTTON
             },
+            // IsDialogMessage routes Enter from a single-line edit to IDOK.
+            ctrl_id: if primary { co::DLGID::OK.raw() } else { 0 },
             ..Default::default()
         },
-    )
+    );
+    surface::style_button(&control, primary);
+    control
 }
 
 fn edit(window: &gui::WindowMain, control_style: co::ES) -> gui::Edit {
     gui::Edit::new(
         window,
         gui::EditOpts {
-            position: gui::dpi(24, 395),
-            width: gui::dpi_x(WIDTH - 48),
+            position: point(LEFT, 341),
+            width: px(CONTENT),
+            height: px(31),
             control_style,
             window_style: HIDDEN | co::WS::TABSTOP,
             ..Default::default()
@@ -1159,58 +1361,78 @@ fn open_link(window: &gui::WindowMain, url: &str) {
     }
 }
 
-fn brand(window: &gui::WindowMain) {
-    let _icon = gui::Label::new(
-        window,
-        gui::LabelOpts {
-            text: "#101",
-            position: gui::dpi(24, 21),
-            size: gui::dpi(36, 36),
-            control_style: co::SS::ICON | co::SS::CENTERIMAGE,
-            ..Default::default()
-        },
-    );
-    let _divider = gui::Label::new(
-        window,
-        gui::LabelOpts {
-            text: "",
-            position: gui::dpi(24, 65),
-            size: gui::dpi(WIDTH - 48, 2),
-            control_style: co::SS::ETCHEDHORZ,
-            ..Default::default()
-        },
-    );
-    window.on().wm(co::WM::PAINT, {
-        let window = window.clone();
-        move |_| paint_title(window.hwnd())
+fn bind_choices(wizard: &Rc<RefCell<Wizard>>) {
+    let controls = wizard.borrow();
+    controls.secret.on().en_change({
+        let caption = controls.caption.clone();
+        move || {
+            show(caption.hwnd(), false);
+            Ok(())
+        }
     });
+    controls.choices.on().bn_clicked({
+        let action = controls.action.clone();
+        let choices = controls.choices.clone();
+        move || {
+            action
+                .hwnd()
+                .EnableWindow(choices.selected_index().is_some());
+            Ok(())
+        }
+    });
+    for (direction, button) in [&controls.previous, &controls.more].into_iter().enumerate() {
+        let wizard = wizard.clone();
+        button.on().bn_clicked(move || {
+            let mut wizard = wizard.borrow_mut();
+            if wizard.stage == Stage::Choice {
+                if direction == 0 {
+                    wizard.page = wizard.page.saturating_sub(1);
+                } else if page_range(wizard.menu.len(), wizard.page).end < wizard.menu.len() {
+                    wizard.page += 1;
+                }
+                wizard.show_page(None)?;
+            }
+            Ok(())
+        });
+    }
 }
 
-fn paint_title(window: &win::HWND) -> win::AnyResult<isize> {
-    let paint = window.BeginPaint()?;
-    let mut font = win::LOGFONT::new_face(-gui::dpi_y(26), "Segoe UI");
-    font.lfWeight = co::FW::SEMIBOLD;
-    let font = win::HFONT::CreateFontIndirect(&font)?;
-    let _selected = paint.SelectObject(&*font)?;
-    paint.SetBkMode(co::BKMODE::TRANSPARENT)?;
-    paint.SetTextColor(win::GetSysColor(co::COLOR::BTNTEXT))?;
-    let mut bounds = win::RECT {
-        left: gui::dpi_x(76),
-        top: gui::dpi_y(15),
-        right: gui::dpi_x(WIDTH - 24),
-        bottom: gui::dpi_y(56),
+fn confirm_close(window: &gui::WindowMain, wizard: &RefCell<Wizard>) -> win::AnyResult<bool> {
+    // MessageBox runs a nested event loop; drop the borrow before it pumps WM_TIMER.
+    let ask = {
+        let state = wizard.borrow();
+        state.session.is_some() && !matches!(state.stage, Stage::Stopping | Stage::Checking { .. })
     };
-    paint.DrawText(TITLE, &mut bounds, co::DT::SINGLELINE | co::DT::VCENTER)?;
-    Ok(0)
+    Ok(!ask
+        || window.hwnd().MessageBox(
+            tr(
+                "Stop setup? Changes already saved will be kept.",
+                "설정을 중단할까요? 이미 저장한 내용은 유지돼요.",
+            ),
+            TITLE,
+            co::MB::YESNO | co::MB::DEFBUTTON2 | co::MB::ICONQUESTION,
+        )? == co::DLGID::YES)
+}
+
+fn confirm_recovery(window: &gui::WindowMain) -> win::SysResult<bool> {
+    Ok(window.hwnd().MessageBox(
+        tr("Restore the missing bridge, apply saved settings and start Cataly and chat as needed? Waiting messages may use your account.", "필요한 연결 파일을 복원하고 저장된 설정으로 Cataly와 채팅을 다시 시작할까요? 대기 메시지에 답하면서 계정 사용량을 쓸 수 있어요."),
+        TITLE, co::MB::YESNO | co::MB::DEFBUTTON2 | co::MB::ICONQUESTION,
+    )? == co::DLGID::YES)
+}
+
+fn setup_window() -> gui::WindowMain {
+    gui::WindowMain::new(gui::WindowMainOpts {
+        title: TITLE,
+        size: point(WIDTH, HEIGHT),
+        class_icon: gui::Icon::Id(101),
+        class_bg_brush: gui::Brush::Color(co::COLOR::WINDOW),
+        ..Default::default()
+    })
 }
 
 pub(super) fn run() -> win::AnyResult<Option<Installation>> {
-    let window = gui::WindowMain::new(gui::WindowMainOpts {
-        title: TITLE,
-        size: gui::dpi(WIDTH, HEIGHT),
-        class_icon: gui::Icon::Id(101),
-        ..Default::default()
-    });
+    let window = setup_window();
     let wizard = Wizard::new(&window);
     let (action, close, link, update) = (
         wizard.action.clone(),
@@ -1219,10 +1441,17 @@ pub(super) fn run() -> win::AnyResult<Option<Installation>> {
         wizard.update.clone(),
     );
     let wizard = Rc::new(RefCell::new(wizard));
+    bind_choices(&wizard);
+    wizard.borrow().monitor.bind(&wizard);
     action.on().bn_clicked({
         let wizard = wizard.clone();
         let window = window.clone();
         move || {
+            let recover =
+                matches!(wizard.borrow().stage, Stage::Report(r) if r.action() == Action::Recover);
+            if recover && !confirm_recovery(&window)? {
+                return Ok(());
+            }
             if wizard.borrow_mut().action()? {
                 window.close();
             }
@@ -1253,8 +1482,8 @@ pub(super) fn run() -> win::AnyResult<Option<Installation>> {
             let mut wizard = wizard.borrow_mut();
             if wizard.stage == Stage::CodexRequired {
                 wizard.send_answer("skip".into())?;
-            } else if wizard.stage.can_connect() {
-                wizard.begin_install()?;
+            } else if wizard.stage.can_connect() || matches!(wizard.stage, Stage::Report(_)) {
+                wizard.offer_install()?;
             }
             Ok(())
         }
@@ -1282,7 +1511,7 @@ pub(super) fn run() -> win::AnyResult<Option<Installation>> {
         let wizard = wizard.clone();
         let window = window.clone();
         move |_| {
-            if wizard.borrow_mut().request_close()? {
+            if confirm_close(&window, &wizard)? && wizard.borrow_mut().request_close()? {
                 window.hwnd().DestroyWindow()?;
             }
             Ok(0)

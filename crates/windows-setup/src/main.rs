@@ -6,7 +6,11 @@ use std::process::ExitCode;
 
 #[cfg(any(windows, test))]
 mod choices;
+#[cfg(any(windows, test))]
+mod guide;
 
+#[cfg(windows)]
+mod status;
 #[cfg(windows)]
 mod windows;
 
