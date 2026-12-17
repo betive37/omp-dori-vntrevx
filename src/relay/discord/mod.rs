@@ -56,6 +56,9 @@ const EPOCH_MS: u64 = 1_420_070_400_000;
 pub(crate) const SEEN: &str = "%E2%8F%B3";
 /// The done mark once the answer is posted, a white heavy check mark (U+2705) (DISC-OUT req. 30).
 pub(crate) const DONE: &str = "%E2%9C%85";
+/// The failed mark of a request whose work-session turn ended on an error without an answer, a
+/// warning sign (U+26A0 U+FE0F).
+pub(crate) const FAILED: &str = "%E2%9A%A0%EF%B8%8F";
 
 /// A callback's share of Discord's three-second interaction window.
 const CALLBACK_BUDGET: Duration = Duration::from_millis(2_500);

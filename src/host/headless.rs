@@ -782,6 +782,12 @@ struct State {
     quota_blocked: Option<String>,
     /// OMP refused a request at the cost cap and it was told, until a model answer comes after it.
     cost_capped: bool,
+    /// Inputs written to OMP so far, counted before each write: a run's end, read on the event
+    /// task, always sees the inputs written before it, however soon after the write it comes.
+    inputs: u64,
+    /// The input count when a failed run was last told: a goal or background work failing again
+    /// with no input since is not told again. Cleared by a model answer.
+    failure_told: Option<u64>,
     spend_offers: VecDeque<i64>,
     cancelled_offers: VecDeque<String>,
     /// The fallback OMP moved to and the hub reported, until the requested model is back.
@@ -1000,6 +1006,50 @@ fn cut(text: &str) -> (String, bool) {
 
 /// How OMP and providers word a usage limit.
 const USAGE_LIMIT: [&str; 4] = ["usage limit", "quota", "limit reached", "limit exceeded"];
+
+/// How a run OMP ended for good failed: its last assistant message stopped on an error (OMP's
+/// retries and fallbacks are over once the run ends). `.0` is OMP's error, masked and on one line;
+/// `.1` the lines starting with `[` of the run's user messages (at most [`FAILED_INPUT_LINES`]),
+/// where each hand-off names its request. An interrupt or the cost cap ends a run `aborted`,
+/// which is told elsewhere or not at all.
+fn run_failure(frame: &Value) -> Option<(String, Vec<String>)> {
+    let messages = frame.get("messages")?.as_array()?;
+    let last = messages
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))?;
+    if last.get("stopReason").and_then(Value::as_str) != Some("error") {
+        return None;
+    }
+    let why = last
+        .get("errorMessage")
+        .and_then(Value::as_str)
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or("the model request failed");
+    let inputs = messages
+        .iter()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .filter_map(dialogs::message_text)
+        .flat_map(|text| {
+            text.lines()
+                .filter(|line| line.starts_with('[') && line.len() <= FAILED_INPUT_LINE_MAX)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .take(FAILED_INPUT_LINES)
+        .collect();
+    Some((
+        crate::jobs::event::one_line(
+            &crate::sys::secrets::mask(why),
+            crate::jobs::event::TEXT_MAX,
+        ),
+        inputs,
+    ))
+}
+
+/// The most input lines a failed run carries, and the longest kept.
+const FAILED_INPUT_LINES: usize = 64;
+const FAILED_INPUT_LINE_MAX: usize = 300;
 
 /// OMP's cost cap (`session.maxCost`): not a usage limit, and no fallback model lifts it.
 fn is_cost_cap(error: &Value) -> bool {
@@ -1345,6 +1395,8 @@ impl Session {
         } else {
             rpc::command("follow_up", &[("message", json!(text))])
         };
+        // Counted before the write: OMP may end the run it starts before the reply is read here.
+        inner.lock().inputs += 1;
         let (result, written) = inner.rpc.call_at(command, RESPONSE_TIMEOUT).await;
         match result {
             Ok(reply) if reply.success => {
@@ -2134,6 +2186,13 @@ impl Inner {
         st.fresh = false;
         st.awaiting = awaiting;
         st.turn_done = (!will_continue).then(|| Self::terminal_requires_file(frame));
+        if !will_continue
+            && st.failure_told != Some(st.inputs)
+            && let Some((message, inputs)) = run_failure(frame)
+        {
+            st.failure_told = Some(st.inputs);
+            self.emit(&mut st, SessionEvent::TurnFailed { message, inputs });
+        }
         self.emit(
             &mut st,
             SessionEvent::TurnEnded {
@@ -2253,7 +2312,9 @@ impl Inner {
                 Some("stop" | "toolUse" | "length")
             );
         if answered {
-            self.lock().cost_capped = false;
+            let mut st = self.lock();
+            st.cost_capped = false;
+            st.failure_told = None;
         }
         let Some(text) = dialogs::message_text(message).filter(|t| !t.trim().is_empty()) else {
             return;
@@ -3543,6 +3604,148 @@ mod tests {
         assert!(told[0].1.starts_with("Cost cap reached"), "{told:?}");
         assert_eq!(told[1].0, 2, "told again only after the answer: {told:?}");
         assert_eq!(session.snapshot().quota_blocked, None);
+    }
+
+    /// OMP's frames, read until `turns` runs ended: the failures told meanwhile.
+    async fn read(
+        fake: &Fake,
+        events: &mut broadcast::Receiver<(u64, SessionEvent)>,
+        frames: Vec<Value>,
+        turns: usize,
+    ) -> Vec<(String, Vec<String>)> {
+        for frame in frames {
+            fake.push(frame);
+        }
+        let (mut ended, mut failed) = (0, Vec::new());
+        while ended < turns {
+            let (_, event) = tokio::time::timeout(Duration::from_secs(3), events.recv())
+                .await
+                .expect("the runs never ended")
+                .unwrap();
+            match event {
+                SessionEvent::TurnEnded { .. } => ended += 1,
+                SessionEvent::TurnFailed { message, inputs } => failed.push((message, inputs)),
+                _ => {}
+            }
+        }
+        failed
+    }
+
+    /// A run OMP ends for good on a model error is told, in OMP's words on one line, once until
+    /// new input or a model answer: a goal or background turn failing again by itself is not told
+    /// again. A retry inside the run and an interrupt are no failure.
+    #[tokio::test]
+    async fn a_failed_run_is_told_once_until_new_input_or_a_model_answer() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let mut events = session.subscribe();
+        let ended = |stop: &str, why: &str, terminal: bool| {
+            json!({"type": "agent_end", "isTerminal": terminal, "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "do it"}]},
+                {"role": "assistant", "content": [], "stopReason": stop, "errorMessage": why}]})
+        };
+        let answer = json!({"type": "message_end", "message": {"role": "assistant",
+            "stopReason": "stop", "content": [{"type": "text", "text": "the answer"}]}});
+        let mut failed = read(
+            &fake,
+            &mut events,
+            vec![
+                ended("error", "overloaded, retrying", false),
+                ended("error", "Provider finish_reason:\ncontent_filter", true),
+                ended("error", "the same again by itself", true),
+                ended("aborted", "interrupted", true),
+                answer,
+                ended("error", "", true),
+            ],
+            5,
+        )
+        .await;
+        let outcome = session
+            .deliver(Delivery {
+                expected_session: fake.session_id(),
+                text: "try once more".into(),
+                timing: Timing::Any,
+                steer: false,
+                fresh: false,
+            })
+            .await;
+        assert!(
+            matches!(outcome, DeliverOutcome::Delivered { .. }),
+            "{outcome:?}"
+        );
+        // The fake answers the prompt with a run of its own; the failing run follows it.
+        failed.extend(
+            read(
+                &fake,
+                &mut events,
+                vec![ended("error", "after new input", true)],
+                2,
+            )
+            .await,
+        );
+        let told: Vec<&str> = failed.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(
+            told,
+            [
+                "Provider finish_reason: content_filter",
+                "the model request failed",
+                "after new input"
+            ]
+        );
+    }
+
+    /// A failed run that OMP ends before the hub reads the reply to the prompt that started it is
+    /// still told, though the failure before it was told and no answer came between: the input
+    /// was counted before its write. It names the requests of its user messages.
+    #[tokio::test]
+    async fn a_run_failing_before_its_prompt_reply_is_told() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let mut events = session.subscribe();
+        let failing = |text: &str| {
+            json!({"type": "agent_end", "isTerminal": true, "messages": [
+                {"role": "user", "content": [{"type": "text", "text": text}]},
+                {"role": "assistant", "content": [], "stopReason": "error",
+                 "errorMessage": "Provider finish_reason: content_filter"}]})
+        };
+        let first = read(
+            &fake,
+            &mut events,
+            vec![failing("[cataly:a] from owner\n[r 1/2] hi")],
+            1,
+        )
+        .await;
+        assert_eq!(first.len(), 1, "{first:?}");
+        fake.set(|s| {
+            s.before_reply = vec![
+                json!({"type": "agent_start"}),
+                failing("[cataly:b] from owner\n[r 1/3] request from the owner\n> words"),
+            ];
+        });
+        let outcome = session
+            .deliver(Delivery {
+                expected_session: fake.session_id(),
+                text: "the next request".into(),
+                timing: Timing::Any,
+                steer: false,
+                fresh: false,
+            })
+            .await;
+        assert!(
+            matches!(outcome, DeliverOutcome::Delivered { .. }),
+            "{outcome:?}"
+        );
+        let second = read(&fake, &mut events, Vec::new(), 1).await;
+        assert_eq!(
+            second,
+            [(
+                "Provider finish_reason: content_filter".to_string(),
+                vec![
+                    "[cataly:b] from owner".to_string(),
+                    "[r 1/3] request from the owner".to_string()
+                ]
+            )]
+        );
     }
 
     /// Acceptance check 9 (session side): one fallback event per move OMP makes, however often it

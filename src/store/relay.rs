@@ -1685,6 +1685,22 @@ impl Reads {
         )
     }
 
+    /// The owner's messages in a work session's own thread handed to it and not settled: each
+    /// stays `waiting`, as the session answers in its thread and no reply is read for it.
+    pub(crate) fn thread_requests_waiting(
+        &self,
+        relay: &str,
+        target: &str,
+        room: &str,
+    ) -> rusqlite::Result<Vec<HandoffRow>> {
+        let mut stmt = self.0.prepare(&format!(
+            "SELECT {HANDOFF_COLUMNS} FROM handoffs h WHERE relay = ?1 AND target = ?2 AND room = ?3 \
+             AND answer = 'waiting' AND state IN ('handed', 'delivered') ORDER BY created_ms, seq"
+        ))?;
+        stmt.query_map(params![relay, target, room], handoff_from_row)?
+            .collect()
+    }
+
     /// Read all category requests together. A stored reply can outlive the work session;
     /// an ordinary thread hand-off stays `waiting` but is not a category request.
     pub(crate) fn work_answers_open(&self, relay: &str) -> rusqlite::Result<Vec<HandoffRow>> {

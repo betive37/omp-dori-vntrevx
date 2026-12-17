@@ -172,6 +172,9 @@ pub(crate) trait Threads: Send + Sync {
     /// The Discord category of the channel a thread sits in (of the channel itself when `room` is
     /// no thread), for `[cataly.categories]`.
     fn category<'a>(&'a self, room: &'a str) -> BoxFut<'a, Category>;
+    /// Replaces the receipt mark on the owner's message `message` in `thread` with the failed
+    /// mark: the work session took it in and its turn ended on an error, without an answer.
+    fn failed<'a>(&'a self, thread: &'a str, message: &'a str) -> BoxFut<'a, Result<(), String>>;
 }
 
 pub(crate) struct NewThread {
@@ -3467,6 +3470,10 @@ mod tests {
 
         fn category<'a>(&'a self, _: &'a str) -> BoxFut<'a, Category> {
             panic!("thread creation reads no category")
+        }
+
+        fn failed<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFut<'a, Result<(), String>> {
+            panic!("thread creation marks no message")
         }
     }
 
