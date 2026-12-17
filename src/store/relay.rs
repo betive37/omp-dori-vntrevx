@@ -16,6 +16,12 @@ pub(crate) const QUEUE_CAP_BYTES: i64 = 256 * 1024 * 1024;
 pub(super) const KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
 /// The restart result has one outbox key per original message, independent of the answer text.
 pub(crate) const RESTART_RESULT_SUFFIX: &str = "~restart";
+/// Progress reports have their own durable keys and never settle the request.
+/// Report keys end in ASCII letters and digits. The range from a prefix to that prefix
+/// plus `~` uses the outbox primary key, even in a room with many retained replies.
+pub(crate) const PROGRESS_SUFFIX: &str = "~progress~";
+/// A final replacement for an earlier answer whose outcome was uncertain.
+pub(crate) const FINAL_SUFFIX: &str = "~final~";
 /// Recent owed-reply rows kept in addition to any older outstanding ones (DISC-OUT req. 34).
 const OWED_KEEP: i64 = 200;
 /// The relay's recent-reply window, not the lifetime of an outstanding reply.
@@ -245,11 +251,17 @@ pub(crate) enum RelayWrite {
         state: String,
         reason: Option<String>,
     },
-    /// Holds a room (fence) or releases it (`None`).
+    /// Holds a room for a fence or policy.
     Hold {
         relay: String,
         room: String,
-        reason: Option<String>,
+        reason: String,
+    },
+    /// The owner gives up just the queued failed hand-off named by the current hold.
+    ReleaseFailed {
+        relay: String,
+        room: String,
+        message: String,
     },
     /// Releases the rooms earlier versions held for a hand-off in doubt, or because the lead's
     /// transcript could not be searched; their messages stay queued. `only` limits it to one exact
@@ -322,6 +334,14 @@ pub(crate) enum RelayWrite {
     },
     /// Claims a queued promise notice of this relay before it is sent, so it is sent at most once.
     TakePromiseNotice { relay: String, id: i64 },
+    /// Claim a failed run's still-waiting owner messages in its own thread.
+    FailedTurn {
+        relay: String,
+        room: String,
+        target: String,
+        handle: String,
+        inputs: Vec<String>,
+    },
     /// The answer of a hand-off: `abandoned`, `posted` (a follow-up answered a request let go), or
     /// `dropped` with its pending parts discarded.
     Answer {
@@ -355,6 +375,8 @@ pub(crate) enum RelayDone {
     Bound(Option<(String, String)>),
     /// Rooms released, as relay and room.
     Released(Vec<(String, String)>),
+    /// Whether the room was still held for the exact failed hand-off the owner named.
+    FailedReleased(bool),
     /// [`RelayWrite::Keep`]: whether the hand-off is still there and its request not deleted.
     Kept(bool),
     /// The queued command is finished, but its selected receipt could not be rendered.
@@ -364,6 +386,8 @@ pub(crate) enum RelayDone {
     PromiseRead(bool),
     /// [`RelayWrite::TakePromiseNotice`]: whether this call claimed the notice.
     PromiseNoticeTaken(bool),
+    /// Only the messages transitioned by this failed run need a warning reaction.
+    FailedMessages(Vec<String>),
 }
 
 /// One stored earlier-conversation row.
@@ -667,6 +691,7 @@ pub(super) fn write(
         RelayWrite::Finish { .. }
         | RelayWrite::Doubt { .. }
         | RelayWrite::Hold { .. }
+        | RelayWrite::ReleaseFailed { .. }
         | RelayWrite::ReleaseDoubts { .. }
         | RelayWrite::Flag { .. } => write_queue(tx, change, now),
         RelayWrite::ReadMark {
@@ -695,6 +720,13 @@ pub(super) fn write(
         RelayWrite::TakePromiseNotice { relay, id } => {
             super::promise::take_notice(tx, relay, *id).map(RelayDone::PromiseNoticeTaken)
         }
+        RelayWrite::FailedTurn {
+            relay,
+            room,
+            target,
+            handle,
+            inputs,
+        } => failed_turn(tx, relay, room, target, handle, inputs, now),
         RelayWrite::Answer { .. } | RelayWrite::Question { .. } | RelayWrite::Continue { .. } => {
             write_marks(tx, change, now)
         }
@@ -941,6 +973,50 @@ pub(super) fn superkit_current(
     )
 }
 
+/// The same check for the owner's status and, inside the writer's savepoint, for release.
+/// Look up only the message the hold names, not every failed hand-off the room has retained.
+fn failed_hold<'a>(
+    db: &rusqlite::Connection,
+    relay: &str,
+    room: &str,
+    reason: &'a str,
+) -> rusqlite::Result<Option<&'a str>> {
+    let Some((message, _)) = reason
+        .strip_prefix("message ")
+        .and_then(|s| s.split_once(": "))
+    else {
+        return Ok(None);
+    };
+    let failed: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM arrival_queue q JOIN handoffs h USING (relay, room, message) \
+         WHERE q.relay = ?1 AND q.room = ?2 AND q.message = ?3 AND h.state = 'failed')",
+        params![relay, room, message],
+        |r| r.get(0),
+    )?;
+    Ok(failed.then_some(message))
+}
+
+/// Only the item removed here may advance the room, and never past an older queued item.
+fn finish_queue(
+    tx: &Transaction<'_>,
+    relay: &str,
+    room: &str,
+    message: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let seq: Option<i64> = tx
+        .query_row(
+            "DELETE FROM arrival_queue WHERE relay = ?1 AND room = ?2 AND message = ?3 RETURNING seq",
+            params![relay, room, message],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(seq) = seq {
+        advance(tx, relay, room, seq, now)?;
+    }
+    Ok(())
+}
+
 fn write_queue(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite::Result<RelayDone> {
     match change {
         RelayWrite::Finish {
@@ -949,22 +1025,13 @@ fn write_queue(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
             message,
             state,
         } => {
-            let seq: Option<i64> = tx
-                .query_row(
-                    "DELETE FROM arrival_queue WHERE relay = ?1 AND room = ?2 AND message = ?3 RETURNING seq",
-                    params![relay, room, message],
-                    |r| r.get(0),
-                )
-                .optional()?;
+            finish_queue(tx, relay, room, message, now)?;
             if let Some(state) = state {
                 tx.execute(
                     "UPDATE handoffs SET state = ?4, updated_ms = ?5 WHERE relay = ?1 AND room = ?2 \
                      AND message = ?3",
                     params![relay, room, message, state, now],
                 )?;
-            }
-            if let Some(seq) = seq {
-                advance(tx, relay, room, seq, now)?;
             }
             Ok(RelayDone::Done)
         }
@@ -996,31 +1063,33 @@ fn write_queue(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
                 "UPDATE positions SET held = ?3, updated_ms = ?4 WHERE relay = ?1 AND room = ?2",
                 params![relay, room, reason, now],
             )?;
-            if reason.is_none() {
-                // A released room's failed hand-offs are given up: their messages count as
-                // handled. One in doubt stays queued for the relay, which tells the lead of it.
-                let doubtful: Vec<String> = {
-                    let mut stmt = tx.prepare(
-                        "SELECT message FROM handoffs WHERE relay = ?1 AND room = ?2 \
-                         AND state = 'failed'",
-                    )?;
-                    stmt.query_map(params![relay, room], |r| r.get(0))?
-                        .collect::<rusqlite::Result<_>>()?
-                };
-                for message in doubtful {
-                    write(
-                        tx,
-                        &RelayWrite::Finish {
-                            relay: relay.clone(),
-                            room: room.clone(),
-                            message,
-                            state: None,
-                        },
-                        now,
-                    )?;
-                }
-            }
             Ok(RelayDone::Done)
+        }
+        RelayWrite::ReleaseFailed {
+            relay,
+            room,
+            message,
+        } => {
+            let reason: Option<String> = tx
+                .query_row(
+                    "SELECT held FROM positions WHERE relay = ?1 AND room = ?2 AND held IS NOT NULL",
+                    params![relay, room],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(reason) = reason else {
+                return Ok(RelayDone::FailedReleased(false));
+            };
+            if failed_hold(tx, relay, room, &reason)? != Some(message.as_str()) {
+                return Ok(RelayDone::FailedReleased(false));
+            }
+            tx.execute(
+                "UPDATE positions SET held = NULL, updated_ms = ?3 WHERE relay = ?1 AND room = ?2",
+                params![relay, room, now],
+            )?;
+            // Keep the failed hand-off: even a platform redelivery must not send it again.
+            finish_queue(tx, relay, room, message, now)?;
+            Ok(RelayDone::FailedReleased(true))
         }
         RelayWrite::ReleaseDoubts { only } => release_doubts(tx, only.as_ref(), now),
         RelayWrite::Flag { relay, flag, on } => {
@@ -1074,6 +1143,76 @@ fn release_doubts(
     Ok(RelayDone::Released(held))
 }
 
+/// A progress report that could not be delivered before the final was stored is obsolete.
+/// Keep the parts and their nonces so repeating the report cannot send them after the final.
+fn end_progress(
+    tx: &Transaction<'_>,
+    relay: &str,
+    room: &str,
+    message: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE outbox_parts SET state = 'dropped', updated_ms = ?4 WHERE relay = ?1 \
+         AND room = ?2 AND source BETWEEN ?3 || ?5 AND ?3 || ?5 || '~' AND state = 'pending'",
+        params![relay, room, message, now, PROGRESS_SUFFIX],
+    )
+    .map(drop)
+}
+
+/// A late final with no earlier answer stored is the first answer. Progress never
+/// reopens an abandoned hand-off for controls, approvals or automatic turn answers.
+fn begin_reply(
+    tx: &Transaction<'_>,
+    relay: &str,
+    room: &str,
+    source: &str,
+    existing: i64,
+    now: i64,
+) -> rusqlite::Result<()> {
+    if let Some((message, _)) = source.rsplit_once(FINAL_SUFFIX) {
+        return end_progress(tx, relay, room, message, now);
+    }
+    if !source.contains('~') {
+        let posting = tx.execute(
+            "UPDATE handoffs SET answer = 'posting', updated_ms = ?4 WHERE relay = ?1 AND room = ?2 \
+             AND message = ?3 AND (answer = 'waiting' OR (answer = 'abandoned' AND ?5 = 0))",
+            params![relay, room, source, now, existing],
+        )?;
+        if posting != 0 {
+            end_progress(tx, relay, room, source, now)?;
+        }
+    }
+    Ok(())
+}
+
+/// The replacement for an uncertain answer has its own source. Settle once, with its
+/// last confirmation, whether the tool is still waiting or the hub has restarted.
+fn settle_replacement(
+    tx: &Transaction<'_>,
+    relay: &str,
+    room: &str,
+    message: &str,
+    source: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let posted = tx.execute(
+        "UPDATE handoffs SET answer = 'posted', updated_ms = ?4 WHERE relay = ?1 AND room = ?2 \
+         AND message = ?3 AND target = ?6 AND answer = 'abandoned' \
+         AND NOT EXISTS (SELECT 1 FROM outbox_parts WHERE relay = ?1 AND room = ?2 \
+                         AND source = ?5 AND state != 'confirmed')",
+        params![relay, room, message, now, source, inbox::LEAD],
+    )?;
+    if posted != 0 {
+        tx.execute(
+            "UPDATE owed_replies SET settled_ms = ?4 WHERE relay = ?1 AND room = ?2 \
+             AND message = ?3 AND settled_ms IS NULL",
+            params![relay, room, message, now],
+        )?;
+    }
+    Ok(())
+}
+
 fn write_replies(
     tx: &Transaction<'_>,
     change: &RelayWrite,
@@ -1124,12 +1263,7 @@ fn write_replies(
                     entry.answer(tx, relay, room, now)?;
                 }
             }
-            // A late answer to a request let go with nothing stored is its answer all the same.
-            tx.execute(
-                "UPDATE handoffs SET answer = 'posting', updated_ms = ?4 WHERE relay = ?1 AND room = ?2 \
-                 AND message = ?3 AND (answer = 'waiting' OR (answer = 'abandoned' AND ?5 = 0))",
-                params![relay, room, source, now, existing],
-            )?;
+            begin_reply(tx, relay, room, source, existing, now)?;
             Ok(RelayDone::Done)
         }
         RelayWrite::PartState {
@@ -1163,6 +1297,13 @@ fn write_replies(
                  WHERE relay = ?1 AND room = ?2 AND source = ?3 AND idx = ?4",
                 params![relay, room, source, idx, remote, linked, now],
             )?;
+            if let Some((message, _)) = source.rsplit_once(FINAL_SUFFIX) {
+                settle_replacement(tx, relay, room, message, source, now)?;
+            }
+            // A follow-up has no hand-off or obligation under its own source.
+            if source.contains('~') {
+                return Ok(RelayDone::Done);
+            }
             tx.execute(
                 "UPDATE handoffs SET answer = CASE WHEN EXISTS (SELECT 1 FROM outbox_parts \
                  WHERE relay = ?1 AND room = ?2 AND source = ?3 AND uncertain = 1) \
@@ -1196,6 +1337,36 @@ fn can_continue(
     Ok(open && last_turn.is_some_and(|t| t < turn) && last_idx == start.checked_sub(1))
 }
 
+/// Check the receipt in the write itself. A concurrent answer or deletion wins over
+/// a late failure, and one delivery can contain several messages from different rooms.
+fn failed_turn(
+    tx: &Transaction<'_>,
+    relay: &str,
+    room: &str,
+    target: &str,
+    handle: &str,
+    inputs: &[String],
+    now: i64,
+) -> rusqlite::Result<RelayDone> {
+    let batches = serde_json::to_string(inputs)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    let mut stmt = tx.prepare(
+        "UPDATE handoffs AS h SET answer = 'abandoned', updated_ms = ?6 \
+         WHERE relay = ?1 AND room = ?2 AND target = ?3 AND answer = 'waiting' \
+         AND state IN ('handed', 'delivered') AND EXISTS ( \
+           SELECT 1 FROM receipts r JOIN inbox i ON i.id = r.inbox_id \
+           WHERE r.target = h.target AND r.request_id = h.request_id AND r.session = ?4 \
+           AND i.owner = 1 AND i.delivery_id IN (SELECT value FROM json_each(?5))) \
+         RETURNING message",
+    )?;
+    let messages = stmt
+        .query_map(params![relay, room, target, handle, batches, now], |r| {
+            r.get(0)
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(RelayDone::FailedMessages(messages))
+}
+
 fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite::Result<RelayDone> {
     match change {
         RelayWrite::Answer {
@@ -1222,9 +1393,9 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
                     params![relay, room, message, now],
                 )?;
             }
-            // A follow-up answered a request let go: its owed reply is settled with it, though no
-            // linked first part of the request's own answer is confirmed.
+            // A joined request settles with the confirmed combined reply.
             if answer == "posted" {
+                end_progress(tx, relay, room, message, now)?;
                 tx.execute(
                     "UPDATE owed_replies SET settled_ms = ?4 WHERE relay = ?1 AND room = ?2 \
                      AND message = ?3 AND settled_ms IS NULL",
@@ -1302,6 +1473,8 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
     let old = now - KEEP_MS;
     // Ordinary thread hand-offs stay 'waiting'. Every 'posting' hand-off, including
     // a category reply, still owns an outbox that must be resumed.
+    // An interrupted turn or uncertain final may have left an 'abandoned' request.
+    // Its progress receipt still needs the original lead route until final settlement.
     tx.execute(
         "WITH watched(ref) AS (SELECT CASE WHEN json_valid(doc) THEN \
          CASE WHEN kind = ?2 THEN json_extract(doc, '$.message') ELSE \
@@ -1313,6 +1486,13 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
          WHERE q.relay = h.relay AND q.room = h.room AND q.message = h.message) \
          AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
                         AND p.source = h.message || ?5 AND p.state = 'pending') \
+         AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
+                         AND p.source BETWEEN h.message || ?6 AND h.message || ?6 || '~' \
+                         AND (p.state = 'pending' OR (h.target = ?4 AND h.answer = 'abandoned' \
+                              AND EXISTS (SELECT 1 FROM owed_replies o WHERE o.relay = h.relay \
+                                          AND o.room = h.room AND o.message = h.message AND o.settled_ms IS NULL)))) \
+         AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
+                         AND p.source BETWEEN h.message || ?7 AND h.message || ?7 || '~' AND p.state = 'pending') \
          AND EXISTS (SELECT 1 FROM positions p WHERE p.relay = h.relay AND p.room = h.room \
          AND p.position >= h.seq) \
          AND h.relay || ':' || h.room || '/' || h.message \
@@ -1322,7 +1502,9 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
             super::coord::TIMER,
             super::coord::PROMISE,
             inbox::LEAD,
-            RESTART_RESULT_SUFFIX
+            RESTART_RESULT_SUFFIX,
+            PROGRESS_SUFFIX,
+            FINAL_SUFFIX
         ],
     )?;
     // A surviving hand-off needs the answer's route and every follow-up's deduplication key.
@@ -1333,8 +1515,11 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
                          AND o.source = p.source AND o.state = 'pending') \
          AND NOT EXISTS (SELECT 1 FROM handoffs h WHERE h.relay = p.relay AND h.room = p.room \
                          AND h.message = CASE WHEN instr(p.source, '~') > 0 \
-                         THEN substr(p.source, 1, instr(p.source, '~') - 1) ELSE p.source END)",
-        [old],
+                         THEN substr(p.source, 1, instr(p.source, '~') - 1) ELSE p.source END) \
+         AND NOT EXISTS (SELECT 1 FROM owed_replies o WHERE o.relay = p.relay AND o.room = p.room \
+                         AND o.message = substr(p.source, 1, instr(p.source, ?2) - 1) \
+                         AND instr(p.source, ?2) > 0 AND o.settled_ms IS NULL)",
+        params![old, PROGRESS_SUFFIX],
     )?;
     super::promise::maintain(tx, old)?;
     lead::prune_answer_bounds(tx)?;
@@ -1383,6 +1568,15 @@ impl Reads {
         ))?;
         stmt.query_map(params![relay, RESTART_RESULT_SUFFIX], handoff_from_row)?
             .collect()
+    }
+
+    pub(crate) fn failed_hold<'a>(
+        &self,
+        relay: &str,
+        room: &str,
+        reason: &'a str,
+    ) -> rusqlite::Result<Option<&'a str>> {
+        failed_hold(&self.0, relay, room, reason)
     }
 
     pub(crate) fn positions(&self, relay: &str) -> rusqlite::Result<Vec<PositionRow>> {
@@ -1595,6 +1789,96 @@ impl Reads {
             .collect()
     }
 
+    /// Pending progress and replacement final reports retain their own sources.
+    pub(crate) fn report_pending(
+        &self,
+        relay: &str,
+    ) -> rusqlite::Result<Vec<(HandoffRow, String, bool)>> {
+        // Group pending sources first, then look up one exact hand-off per report. Joining
+        // on a variable-length prefix would compare every part with every request in its room.
+        let mut stmt = self.0.prepare_cached(
+            "SELECT h.room, h.message, h.seq, h.target, h.request_id, h.digest, h.state, h.answer, \
+             h.created_ms, p.source FROM (\
+                 SELECT room, source, MIN(created_ms) AS created_ms FROM outbox_parts \
+                 WHERE relay = ?1 AND (instr(source, ?2) > 0 OR instr(source, ?3) > 0) \
+                 AND state = 'pending' GROUP BY room, source\
+             ) p CROSS JOIN handoffs h ON h.relay = ?1 AND h.room = p.room \
+             AND h.message = substr(p.source, 1, instr(p.source, '~') - 1) \
+             WHERE h.target = ?4 AND h.state IN ('handed', 'delivered', 'in_doubt') \
+             ORDER BY p.created_ms, h.seq",
+        )?;
+        stmt.query_map(
+            params![relay, PROGRESS_SUFFIX, FINAL_SUFFIX, inbox::LEAD],
+            |r| {
+                let source: String = r.get(9)?;
+                let final_report = source.contains(FINAL_SUFFIX);
+                Ok((handoff_from_row(r)?, source, final_report))
+            },
+        )?
+        .collect()
+    }
+
+    pub(crate) fn replacement_pending(
+        &self,
+        relay: &str,
+        room: &str,
+        message: &str,
+    ) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM outbox_parts WHERE relay = ?1 AND room = ?2 \
+             AND source BETWEEN ?3 || ?4 AND ?3 || ?4 || '~' AND state = 'pending')",
+            params![relay, room, message, FINAL_SUFFIX],
+            |r| r.get(0),
+        )
+    }
+
+    /// `Some(true)` for a confirmed final, `Some(false)` while it may still post, `None`
+    /// when the joined target is no longer answerable by this session or has been let go.
+    pub(crate) fn joined_answer(
+        &self,
+        relay: &str,
+        room: &str,
+        message: &str,
+        target: &str,
+    ) -> rusqlite::Result<Option<bool>> {
+        let state = self
+            .0
+            .query_row(
+                "SELECT answer FROM handoffs WHERE relay = ?1 AND room = ?2 AND message = ?3 \
+                 AND target = ?4 AND state IN ('handed', 'delivered', 'in_doubt')",
+                params![relay, room, message, target],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        match state.as_deref() {
+            Some("posted") => Ok(Some(true)),
+            Some("waiting") => Ok(Some(false)),
+            Some("posting") => self.0.query_row(
+                "SELECT MIN(state = 'confirmed') FROM outbox_parts WHERE relay = ?1 AND room = ?2 \
+                 AND source = ?3 AND turn = 0",
+                params![relay, room, message],
+                |r| r.get(0),
+            ),
+            Some("abandoned") if self.replacement_pending(relay, room, message)? => Ok(Some(false)),
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn has_progress(
+        &self,
+        relay: &str,
+        room: &str,
+        message: &str,
+    ) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM owed_replies WHERE relay = ?1 AND room = ?2 \
+             AND message = ?3 AND settled_ms IS NULL AND EXISTS (SELECT 1 FROM outbox_parts \
+             WHERE relay = ?1 AND room = ?2 AND source BETWEEN ?3 || ?4 AND ?3 || ?4 || '~'))",
+            params![relay, room, message, PROGRESS_SUFFIX],
+            |r| r.get(0),
+        )
+    }
+
     /// An external reply can have finished posting before the lane watch sees the turn end.
     /// Keep completed hand-offs from this turn, not every reply retained for a week.
     pub(crate) fn has_external_handoff(
@@ -1713,13 +1997,16 @@ impl Reads {
              JOIN receipts r ON (r.target, r.request_id) = (h.target, h.request_id) \
              JOIN inbox i ON i.id = r.inbox_id \
              JOIN deliveries d ON d.id = i.delivery_id AND d.target = h.target \
-             WHERE h.relay = ?1 AND h.target = ?2 AND h.created_ms >= ?3 \
+             WHERE h.relay = ?1 AND h.target = ?2 AND (h.created_ms >= ?3 OR \
+               (h.answer = 'waiting' AND EXISTS (SELECT 1 FROM outbox_parts p \
+                WHERE p.relay = h.relay AND p.room = h.room \
+                AND p.source BETWEEN h.message || ?4 AND h.message || ?4 || '~'))) \
                AND h.answer IN ('waiting', 'posting', 'posted') \
                AND h.state IN ('handed', 'delivered') \
                AND EXISTS (SELECT 1 FROM sessions s WHERE s.session_file = d.session_file \
                            AND s.role = 'lead' AND s.stop_how = 'rolled_over')",
         )?;
-        stmt.query_map(params![relay, inbox::LEAD, since], |r| {
+        stmt.query_map(params![relay, inbox::LEAD, since, PROGRESS_SUFFIX], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?
         .collect()
@@ -1879,6 +2166,57 @@ mod tests {
             parent: None,
             raw: "{}".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_only_claims_waiting_messages_from_its_own_delivery_once() {
+        let (store, _writer, dir) = open_temp("relay-failed-turn");
+        {
+            let mut db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+            let tx = db.transaction().unwrap();
+            for (id, answer, session, batch) in [
+                ("1", "waiting", "current", "a"),
+                ("2", "posted", "current", "a"),
+                ("3", "waiting", "earlier", "a"),
+                ("4", "waiting", "current", "b"),
+                ("5", "dropped", "current", "a"),
+            ] {
+                tx.execute(
+                    "INSERT INTO inbox (target,sender,text,urgent,owner,state,delivery_id,created_ms,updated_ms) \
+                     VALUES ('lane','owner','body',1,1,'delivered',?1,1,1)",
+                    [batch],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO receipts (target,request_id,digest,inbox_id,created_ms,session) \
+                     VALUES ('lane',?1,'d',last_insert_rowid(),1,?2)",
+                    params![id, session],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO handoffs (relay,room,message,seq,target,request_id,digest,state,answer,created_ms,updated_ms) \
+                     VALUES ('discord','thread',?1,?1,'lane',?1,'d','delivered',?2,1,1)",
+                    params![id, answer],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let claim = RelayWrite::FailedTurn {
+            relay: "discord".into(),
+            room: "thread".into(),
+            target: "lane".into(),
+            handle: "current".into(),
+            inputs: vec!["a".into()],
+        };
+        assert_eq!(
+            store.relay(claim.clone()).await.unwrap(),
+            RelayDone::FailedMessages(vec!["1".into()])
+        );
+        assert_eq!(
+            store.relay(claim).await.unwrap(),
+            RelayDone::FailedMessages(vec![])
+        );
     }
 
     #[tokio::test]
@@ -2361,6 +2699,168 @@ mod tests {
         assert_eq!(lead.answer, "waiting");
     }
 
+    /// An old interrupted hand-off can be abandoned even after reporting progress.
+    /// Its explicit reply route must survive, without keeping other messages or rooms.
+    #[tokio::test]
+    async fn retention_keeps_only_the_open_progress_route_until_final_confirmation() {
+        let (store, _w, dir) = open_temp("relay-keep-progress");
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        db.execute_batch(
+            "INSERT INTO positions (relay, room, position, updated_ms)
+             VALUES ('discord', 'c', 120, 1), ('discord', 'other', 120, 1);
+             INSERT INTO handoffs (relay, room, message, seq, target, request_id, digest, state,
+                                   answer, created_ms, updated_ms)
+             VALUES ('discord', 'c', '12', 12, 'lead', 'a', 'd', 'delivered', 'abandoned', 1, 1),
+                    ('discord', 'c', '120', 120, 'lead', 'b', 'd', 'delivered', 'abandoned', 1, 1),
+                    ('discord', 'other', '120', 120, 'lead', 'c', 'd', 'delivered', 'abandoned', 1, 1);
+             INSERT INTO owed_replies (relay, room, message, admitted_ms, text)
+             SELECT relay, room, message, 1, 'owner request' FROM handoffs;",
+        )
+        .unwrap();
+        let progress = format!("120{PROGRESS_SUFFIX}ab12");
+        let outbox = |source: &str| RelayWrite::Outbox {
+            recall: None,
+            relay: "discord".into(),
+            room: "c".into(),
+            source: source.into(),
+            parts: vec![
+                ("n0".into(), "a".into(), false),
+                ("n1".into(), "b".into(), false),
+            ],
+            to: None,
+            files: None,
+        };
+        let confirm = |source: &str, idx| RelayWrite::PartDone {
+            relay: "discord".into(),
+            room: "c".into(),
+            source: source.into(),
+            idx,
+            remote: format!("out{idx}"),
+            linked: idx == 0,
+        };
+        store.relay(outbox(&progress)).await.unwrap();
+        for idx in 0..2 {
+            store.relay(confirm(&progress, idx)).await.unwrap();
+        }
+        let later = crate::sys::now_ms() + KEEP_MS + 1;
+        store.maintain(later).await.unwrap();
+        let read = |r: &Reads| r.handoff("discord", "c", "120");
+        let route = store.read(read).await.unwrap().unwrap();
+        assert_eq!(route.answer, "abandoned", "no renewed automatic authority");
+        assert_eq!(route.target, inbox::LEAD);
+        store
+            .read(move |r| {
+                assert!(r.handoff("discord", "c", "12")?.is_none());
+                assert!(r.handoff("discord", "other", "120")?.is_none());
+                assert!(r.owner_word("discord", "c", "120", "w-1")?.is_none());
+                assert!(r.owner_word("discord", "c", "120", inbox::LEAD)?.is_some());
+                assert_eq!(r.parts("discord", "c", &progress)?.len(), 2);
+                let due = r.owed_to_remind(later)?;
+                assert_eq!(due.len(), 1);
+                assert_eq!(due[0].message, "120");
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let stale = format!("120{PROGRESS_SUFFIX}ab34");
+        store.relay(outbox(&stale)).await.unwrap();
+        store.relay(confirm(&stale, 0)).await.unwrap();
+        store.relay(outbox("120")).await.unwrap();
+        store
+            .read(move |r| {
+                assert_eq!(
+                    r.report_pending("discord")?,
+                    [] as [(HandoffRow, String, bool); 0]
+                );
+                let parts = r.parts("discord", "c", &stale)?;
+                assert_eq!(parts[0].state, "confirmed");
+                assert_eq!(parts[1].state, "dropped");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        store.relay(confirm("120", 0)).await.unwrap();
+        assert_eq!(store.read(read).await.unwrap().unwrap().answer, "posting");
+        assert_eq!(store.read(Reads::owed_reply_count).await.unwrap(), 3);
+        store.relay(confirm("120", 1)).await.unwrap();
+        assert_eq!(store.read(read).await.unwrap().unwrap().answer, "posted");
+        assert_eq!(store.read(Reads::owed_reply_count).await.unwrap(), 2);
+        store
+            .maintain(crate::sys::now_ms() + KEEP_MS + 1)
+            .await
+            .unwrap();
+        assert!(store.read(read).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_replacement_final_supersedes_pending_progress_and_completes_joined_answers() {
+        let (store, _w, dir) = open_temp("relay-replace-progress");
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        db.execute_batch(
+            "INSERT INTO handoffs (relay, room, message, seq, target, request_id, digest, state,
+                                   answer, created_ms, updated_ms)
+             VALUES ('discord', 'c', '12', 12, 'lead', 'a', 'd', 'delivered', 'abandoned', 1, 1);
+             INSERT INTO owed_replies (relay, room, message, admitted_ms, text)
+             VALUES ('discord', 'c', '12', 1, 'owner request');
+             INSERT INTO outbox_parts (relay, room, source, idx, text, nonce, state, created_ms, updated_ms)
+             VALUES ('discord', 'c', '12', 0, 'original', 'first', 'dropped', 1, 1),
+                    ('discord', 'c', '12~progress~abc', 0, 'checking', 'p', 'pending', 1, 1);",
+        )
+        .unwrap();
+        let joined = |r: &Reads| r.joined_answer("discord", "c", "12", inbox::LEAD);
+        assert_eq!(store.read(joined).await.unwrap(), None);
+        let source = format!("12{FINAL_SUFFIX}abc");
+        store
+            .relay(RelayWrite::Outbox {
+                recall: None,
+                relay: "discord".into(),
+                room: "c".into(),
+                source: source.clone(),
+                parts: vec![
+                    ("a".into(), "final".into(), false),
+                    ("b".into(), "result".into(), false),
+                ],
+                to: None,
+                files: None,
+            })
+            .await
+            .unwrap();
+        for idx in 0..2 {
+            let pending = store.read(|r| r.report_pending("discord")).await.unwrap();
+            assert!(
+                matches!(pending.as_slice(), [(h, key, true)] if h.message == "12" && key == &source)
+            );
+            assert_eq!(store.read(joined).await.unwrap(), Some(false));
+            assert_eq!(store.read(Reads::owed_reply_count).await.unwrap(), 1);
+            store
+                .relay(RelayWrite::PartDone {
+                    relay: "discord".into(),
+                    room: "c".into(),
+                    source: source.clone(),
+                    idx,
+                    remote: format!("out{idx}"),
+                    linked: idx == 0,
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.read(joined).await.unwrap(), Some(true));
+        assert_eq!(store.read(Reads::owed_reply_count).await.unwrap(), 0);
+        store
+            .read(|r| {
+                assert_eq!(
+                    r.report_pending("discord")?,
+                    [] as [(HandoffRow, String, bool); 0]
+                );
+                assert_eq!(r.joined_answer("discord", "c", "12", "w-1")?, None);
+                assert_eq!(r.joined_answer("discord", "c", "13", inbox::LEAD)?, None);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
     /// A live timer keeps its request and receipts: retrying an old occurrence must not post again.
     #[tokio::test]
     async fn retention_keeps_a_timers_hand_off_and_follow_up_receipts() {
@@ -2529,12 +3029,12 @@ mod tests {
         held_for(&store, "u", "in_doubt", unsearched).await;
         // Another fence replaced the hold of a room with a hand-off in doubt.
         held_for(&store, "o", "in_doubt", "message 12: unsure").await;
-        hold(&store, "o", Some("fenced")).await;
+        hold(&store, "o", "fenced").await;
         // An unsearchable transcript held a room with no hand-off record; another fence did too.
         let unsearched_20 = "message 20: the lead's transcript could not be searched (x)";
         for (room, reason) in [("t", unsearched_20), ("x", "fenced")] {
             store.relay(arrive(room, 20)).await.unwrap();
-            hold(&store, room, Some(reason)).await;
+            hold(&store, room, reason).await;
         }
         let released = |rooms: &[&str]| {
             let rooms = rooms.iter().map(|r| ("discord".into(), (*r).into()));
@@ -2587,25 +3087,88 @@ mod tests {
         );
     }
 
-    /// The owner's release gives up a failed hand-off and leaves one in doubt to the relay.
+    fn release(room: &str, message: &str) -> RelayWrite {
+        RelayWrite::ReleaseFailed {
+            relay: "discord".into(),
+            room: room.into(),
+            message: message.into(),
+        }
+    }
+
     #[tokio::test]
     async fn a_release_gives_up_a_failed_hand_off_only() {
         let (store, _w, _dir) = open_temp("relay-release-failed");
-        held_for(&store, "f", "failed", "message 12: refused").await;
-        held_for(&store, "d", "in_doubt", "message 12: unsure").await;
-        for room in ["f", "d"] {
-            hold(&store, room, None).await;
-            assert_eq!(held(&store, room).await, None);
+        let reason = "message 12: the hand-off failed";
+        held_for(&store, "f", "failed", reason).await;
+        held_for(&store, "other", "failed", reason).await;
+        // A second failure in the same room must not be swept up in the release.
+        handoff(&store, "f", 13, "failed", None).await;
+        for wrong in ["1", "13", "%"] {
+            assert_eq!(
+                store.relay(release("f", wrong)).await.unwrap(),
+                RelayDone::FailedReleased(false)
+            );
         }
+        assert_eq!(held(&store, "f").await.as_deref(), Some(reason));
+        assert_eq!(
+            store.relay(release("f", "12")).await.unwrap(),
+            RelayDone::FailedReleased(true)
+        );
+        assert_eq!(held(&store, "f").await, None);
+        assert_eq!(held(&store, "other").await.as_deref(), Some(reason));
         let queued = queued(&store).await;
         assert!(!queued.contains(&("f".into(), "12".into())), "{queued:?}");
-        assert!(queued.contains(&("d".into(), "12".into())), "{queued:?}");
+        assert!(queued.contains(&("f".into(), "13".into())), "{queued:?}");
+        assert!(
+            queued.contains(&("other".into(), "12".into())),
+            "{queued:?}"
+        );
         let h = store
-            .read(|q| q.handoff("discord", "d", "12"))
+            .read(|q| q.handoff("discord", "f", "12"))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(h.state, "in_doubt", "never marked delivered");
+        assert_eq!(h.state, "failed", "never marked delivered");
+        assert_eq!(
+            store.relay(arrive("f", 12)).await.unwrap(),
+            RelayDone::Arrived(Arrived::Handled)
+        );
+        hold(&store, "f", "message 13: refused").await;
+        assert_eq!(
+            store.relay(release("f", "12")).await.unwrap(),
+            RelayDone::FailedReleased(false)
+        );
+        assert_eq!(
+            held(&store, "f").await.as_deref(),
+            Some("message 13: refused")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_release_requires_a_current_hold_for_a_queued_failure() {
+        let (store, _w, _dir) = open_temp("relay-release-refused");
+        let reason = "message 12: refused";
+        held_for(&store, "doubt", "in_doubt", reason).await;
+        held_for(&store, "pending", "handed", reason).await;
+        held_for(&store, "fence", "failed", reason).await;
+        hold(&store, "fence", "fenced").await;
+        held_for(&store, "other", "failed", "message 120: refused").await;
+        store.relay(arrive("policy", 12)).await.unwrap();
+        hold(&store, "policy", reason).await;
+        // A retained terminal hand-off alone is not evidence of a blocked queue item.
+        store.relay(arrive("finished", 13)).await.unwrap();
+        handoff(&store, "finished", 12, "failed", Some(reason)).await;
+        let before = queued(&store).await;
+        for room in ["doubt", "pending", "fence", "other", "policy", "finished"] {
+            let why = held(&store, room).await.unwrap();
+            assert_eq!(
+                store.relay(release(room, "12")).await.unwrap(),
+                RelayDone::FailedReleased(false),
+                "{room}"
+            );
+            assert_eq!(held(&store, room).await, Some(why));
+        }
+        assert_eq!(queued(&store).await, before);
     }
 
     /// Messages 12 and 13 queued in `room`, 12 handed to the lead and left in `state` with the
@@ -2613,13 +3176,23 @@ mod tests {
     async fn held_for(store: &crate::store::Store, room: &str, state: &str, reason: &str) {
         store.relay(arrive(room, 12)).await.unwrap();
         store.relay(arrive(room, 13)).await.unwrap();
+        handoff(store, room, 12, state, Some(reason)).await;
+    }
+
+    async fn handoff(
+        store: &crate::store::Store,
+        room: &str,
+        seq: i64,
+        state: &str,
+        reason: Option<&str>,
+    ) {
         let handed = RelayWrite::Handed {
             relay: "discord".into(),
             room: room.into(),
-            message: "12".into(),
-            seq: 12,
+            message: seq.to_string(),
+            seq,
             target: "lead".into(),
-            request_id: format!("discord:{room}:12"),
+            request_id: format!("discord:{room}:{seq}"),
             digest: "d".into(),
             owed: None,
         };
@@ -2627,18 +3200,18 @@ mod tests {
         let doubt = RelayWrite::Doubt {
             relay: "discord".into(),
             room: room.into(),
-            message: "12".into(),
+            message: seq.to_string(),
             state: state.into(),
-            reason: Some(reason.into()),
+            reason: reason.map(str::to_string),
         };
         store.relay(doubt).await.unwrap();
     }
 
-    async fn hold(store: &crate::store::Store, room: &str, reason: Option<&str>) {
+    async fn hold(store: &crate::store::Store, room: &str, reason: &str) {
         let write = RelayWrite::Hold {
             relay: "discord".into(),
             room: room.into(),
-            reason: reason.map(str::to_string),
+            reason: reason.into(),
         };
         store.relay(write).await.unwrap();
     }

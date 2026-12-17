@@ -1248,7 +1248,7 @@ impl<T: Runtime> Intake<T> {
                     .write(RelayWrite::Hold {
                         relay: NAME.into(),
                         room: room.to_string(),
-                        reason: Some(reason.clone()),
+                        reason: reason.clone(),
                     })
                     .await;
                 self.alert_held(room, &reason);
@@ -1365,7 +1365,7 @@ impl<T: Runtime> Intake<T> {
                     .write(RelayWrite::Hold {
                         relay: NAME.into(),
                         room: room.to_string(),
-                        reason: Some(reason.clone()),
+                        reason: reason.clone(),
                     })
                     .await;
                 self.alert_held(room, &reason);
@@ -1554,7 +1554,7 @@ impl<T: Runtime> Intake<T> {
         listed(&row.room) || row.parent.as_deref().is_some_and(listed)
     }
 
-    fn watches_command_room(&self, channel: Snowflake, thread_only: bool) -> bool {
+    pub(super) fn watches_command_room(&self, channel: Snowflake, thread_only: bool) -> bool {
         let room = {
             let scope = self.scope();
             match scope.room(channel) {

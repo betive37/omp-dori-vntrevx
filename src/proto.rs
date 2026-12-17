@@ -43,6 +43,7 @@ pub(crate) mod method {
     pub(crate) const LEAD_ACCEPT_MODEL: &str = "lead.accept_model";
     pub(crate) const LEAD_ANSWER: &str = "lead.answer";
     pub(crate) const LEAD_EVENTS: &str = "lead.events";
+    pub(crate) const RELAY_RELEASE: &str = "relay.release";
     pub(crate) const DISCORD_RESET: &str = "discord.reset";
     pub(crate) const TELEGRAM_RESET: &str = "telegram.reset";
     pub(crate) const SLACK_RESET: &str = "slack.reset";

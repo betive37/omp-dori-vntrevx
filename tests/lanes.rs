@@ -1142,21 +1142,25 @@ fn check_owner_alerts(lead: &str, urgent_deliveries: i64) {
     hub.stop();
 }
 
-/// The `work.alert`s of OMP's cost cap for work session `key` (owner words in full, urgent), oldest
+/// The `work.alert`s named `what` for work session `key` (owner words in full, urgent), oldest
 /// first. The store is read directly, so it also counts after the hub stopped.
-fn cap_alerts(hub: &TestHub, key: &str) -> Vec<(String, bool)> {
+fn alerts_of(hub: &TestHub, key: &str, what: &str) -> Vec<(String, bool)> {
     let db = recovery::db(hub);
     let mut q = db
         .prepare(
             "SELECT json_extract(fields, '$.notice'), urgent FROM events WHERE kind = 'work.alert' \
-             AND json_extract(fields, '$.what') = 'cost cap reached' \
+             AND json_extract(fields, '$.what') = ?2 \
              AND json_extract(fields, '$.lane') = ?1 ORDER BY id",
         )
         .unwrap();
-    q.query_map([key], |row| Ok((row.get(0)?, row.get(1)?)))
+    q.query_map([key, what], |row| Ok((row.get(0)?, row.get(1)?)))
         .unwrap()
         .map(Result::unwrap)
         .collect()
+}
+
+fn cap_alerts(hub: &TestHub, key: &str) -> Vec<(String, bool)> {
+    alerts_of(hub, key, "cost cap reached")
 }
 
 /// A work session whose turns reach OMP's cost cap during their run raises one urgent alert, not
@@ -1201,6 +1205,96 @@ fn a_cost_capped_work_session_alerts_once_until_the_model_answers_again() {
         "{:?}",
         cap_alerts(&hub, "capped")
     );
+}
+
+/// A work session whose run ends for good on a model error (a provider's content filter) has no
+/// last words to post. The owner's message in its thread that the run took in gets an urgent alert
+/// in the thread with OMP's error, its receipt mark becomes the failed mark and its hand-off is
+/// let go; a new message that fails again is told again.
+#[test]
+fn a_run_ending_on_a_model_error_settles_the_owners_message_as_failed() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) = lane_hub("");
+    let token = hub.private_file("token", "fake-token");
+    fake.channel(CH, 0, None);
+    fake.thread(THREAD, CH);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!("{config}{}", fake.config(&token, OWNER, &[CH])));
+    hub.fixture("omp", "fail", Some("FILTERED"));
+    start(&mut hub);
+    open(
+        &hub,
+        "filtered",
+        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
+    );
+    hub.until(WAIT, || {
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
+    });
+    let id = 700_000_000_000_000_021_u64;
+    let mark = |emoji: &str| format!("/messages/{id}/reactions/{emoji}/@me");
+    let warning = mark("%E2%9A%A0%EF%B8%8F");
+    let receipt = fake.hold("PUT", &format!("/channels/{THREAD}{warning}"));
+    fake.say(FakeDiscord::message(
+        THREAD,
+        id,
+        OWNER,
+        "FILTERED: check this",
+    ));
+    let failed = |hub: &TestHub| alerts_of(hub, "filtered", "turn failed");
+    hub.until(WAIT, || (failed(&hub).len() == 1).then_some(()));
+    let first = failed(&hub);
+    assert!(first[0].1, "urgent: {first:?}");
+    for said in ["모델 오류", "content_filter"] {
+        assert!(first[0].0.contains(said), "{said}: {first:?}");
+    }
+    // The thread gets the alert, and the message's receipt ends as failed.
+    hub.until(WAIT, || {
+        fake.bot_messages(THREAD)
+            .iter()
+            .any(|m| {
+                m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("모델 오류"))
+            })
+            .then_some(())
+    });
+    // Discord has received the warning but has not acknowledged it. The failure must
+    // already be committed, independently of the speed of the reaction requests.
+    fake.wait(WAIT, |f| {
+        (!f.calls("PUT", &warning).is_empty()).then_some(())
+    });
+    let answer = |hub: &TestHub| -> String {
+        recovery::db(hub)
+            .query_row(
+                "SELECT answer FROM handoffs WHERE message = ?1",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    hub.until(WAIT, || (answer(&hub) == "abandoned").then_some(()));
+    assert!(
+        fake.calls("DELETE", &mark("%E2%8F%B3")).is_empty(),
+        "warning not acknowledged"
+    );
+    receipt.send(()).unwrap();
+    hub.until(WAIT, || {
+        (!fake.calls("DELETE", &mark("%E2%8F%B3")).is_empty()).then_some(())
+    });
+    assert_eq!(fake.calls("PUT", &warning).len(), 1);
+    assert!(
+        fake.calls("PUT", &mark("%E2%9C%85")).is_empty(),
+        "never marked done"
+    );
+    lane(
+        &hub,
+        "send",
+        &json!({ "key": "filtered", "text": "FILTERED again" }),
+    )
+    .unwrap();
+    hub.until(WAIT, || (failed(&hub).len() == 2).then_some(()));
+    hub.stop();
+    assert_eq!(failed(&hub).len(), 2, "{:?}", failed(&hub));
 }
 
 /// A report needs the current run, not a category or separate evidence.
@@ -1558,7 +1652,9 @@ fn submission_returns_failures_and_close_survives_a_crash() {
         let file = failed["session_file"].as_str().unwrap();
         hub.until(WAIT, || {
             let session = std::fs::read_to_string(file).unwrap();
-            (session.contains("[proof]") && session.contains(expected)).then_some(())
+            (session.contains("[proof] Continue this work before submitting again:")
+                && session.contains(expected))
+            .then_some(())
         });
     }
     // Successful proof needs no vote. The submitted evidence is masked before it leaves the hub.

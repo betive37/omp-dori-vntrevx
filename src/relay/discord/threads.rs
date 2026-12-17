@@ -422,6 +422,18 @@ impl DiscordThreads {
         }
     }
 
+    /// The failed mark first, then the receipt mark removed, so the message never shows neither.
+    async fn failed_now(&self, thread: &str, message: &str) -> Result<(), String> {
+        let (rest, _) = self.client()?;
+        let (channel, message) = (id(thread)?, id(message)?);
+        rest.react(channel, message, super::FAILED)
+            .await
+            .map_err(|e| e.to_string())?;
+        rest.unreact(channel, message, super::SEEN)
+            .await
+            .map_err(|e| format!("the seen mark was not removed: {e}"))
+    }
+
     async fn status_now(&self, thread: &str, status: ThreadStatus) -> Result<(), String> {
         let (rest, config) = self.client()?;
         let thread = id(thread)?;
@@ -661,6 +673,10 @@ impl Threads for DiscordThreads {
 
     fn category<'a>(&'a self, room: &'a str) -> BoxFut<'a, Category> {
         Box::pin(self.category_now(room))
+    }
+
+    fn failed<'a>(&'a self, thread: &'a str, message: &'a str) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(self.failed_now(thread, message))
     }
 }
 

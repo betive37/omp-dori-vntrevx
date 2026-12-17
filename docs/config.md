@@ -41,6 +41,13 @@ A work session's line also shows its todo progress and how full its context wind
 reported them (`progress` in `--json`); `cataly status chat` shows the same for Cataly's session.
 The Ops panel and its work-session list show the same TODO counts and context percentage when
 available. The panel uses its normal refresh interval.
+A headless work session can ask you a question in its own watched Discord thread. Use the
+card or reply to it. Only your answer to the current question counts. The configured
+recommended-choice timeout applies to eligible questions, never to approvals. An ordinary
+question does not require remote approvals. If the question cannot be shown, use the
+inspection and answer commands below.
+If a model error ends the run after OMP's retries, `owner_alerts` routes an urgent alert and
+a warning replaces the hourglass on the thread messages that run received.
 `cataly status work <key>` shows original pending dialog IDs and short titles. Read one complete prompt
 with `cataly status work <key> --dialog <id>` (JSON, read in bounded pages), then answer with
 `cataly work answer <key> <dialog-id> '<JSON answer>'` when a question card is unavailable.
@@ -448,7 +455,7 @@ has no chat session to answer messages.
 | `worker_memory` | boolean | `false` | requires `[sessions] memory_backend = "mnemopi"` | Opt in to private lexical worker memory for Cataly chat only. Applies after a hub restart. |
 | `work_threads` | string | `"work"` | `work`, `cataly` | Who takes your messages in a work session's Discord thread. `work`: the session that owns the thread; two sessions claiming it hold the message. `cataly`: Cataly receives it with a line naming the work session, answers you in the thread, and passes the session its part with `work.send`, even when it is busy. Replies and presses answering Cataly's questions go to Cataly either way. With `cataly` the thread is Cataly's: the hub posts none of the work session's reports or last words there; they wake Cataly instead, which decides what you read there. Cataly's answer to the message a work session's thread was started from goes into that thread after its kickoff, not into the channel as the reply. Every work session alert reaches Cataly too, besides those you are told. |
 | `idle_sleep` | duration | `"2h"` | `"0s"` (off), or `"5m"` to `"720h"` | Put Cataly to sleep after it has been fully idle this long: no turn running, no message waiting for it or in doubt, no open question or approval card, no open work session and no message of yours still unanswered with a reminder to come (reminders reach Cataly only while it is awake). Quiet notes that wait for its next turn do not keep it awake; they go with its first turn after it wakes. The hub then stops Cataly's OMP the orderly way (never during a turn) and keeps its session. A message that would start a turn (yours, an urgent event, a work session report, `cataly chat send`) resumes the same session and is delivered once it is accepted. `cataly chat stop` and `cataly chat start` work as usual when Cataly is asleep, and an update keeps it asleep. |
-| `answers` | string | `"final"` | `final`, `tool` | How Cataly answers your messages. `final`: the hub posts the final message from the turn your message started and the text of later turns after it. `tool`: Cataly posts no turn text by itself; each message handed to Cataly says to answer it with its tool (`cataly` op `answer`), which posts it the same way (split, into the thread started from your message), settles the owed reply and can add follow-ups. Unanswered messages still bring reminders. A change applies from your next message: a message already handed keeps the way it was handed with, so the turn text of one handed with `tool` is never posted, also after a change back to `final`. Either way, a turn started only by notices (a work session report or alert, a watched job's line) answers none of your messages, and its text is not posted: Cataly tells you with its tool, in the room the matter belongs to. |
+| `answers` | string | `"final"` | `final`, `tool` | How Cataly answers your messages. `final`: the hub posts the final message from the turn your message started and the text of later turns after it. `tool`: Cataly posts no turn text by itself; each message handed to Cataly says to answer it with its tool (`cataly` op `answer`), which posts it the same way (split, into the thread started from your message), settles the owed reply and can add follow-ups. An `answer` is final by default; `progress: true` posts a nonfinal progress report that leaves the owed reply open, and only a successfully delivered final answer settles it. Unanswered messages still bring reminders. A change applies from your next message: a message already handed keeps the way it was handed with, so the turn text of one handed with `tool` is never posted, also after a change back to `final`. Either way, a turn started only by notices (a work session report or alert, a watched job's line) answers none of your messages, and its text is not posted: Cataly tells you with its tool, in the room the matter belongs to. |
 | `eval` | string | `"on"` | `on`, `ask`, `deny` | Cataly's OMP `eval` tool (browser and computer use). `on`: offered, and it asks only when your OMP approval settings ask. `ask`: offered, and every cell waits for your approval. `deny`: hidden and refused. Applies after a hub restart. See [`[sessions]`](#sessions) for what each sets and the risk. |
 | `stop_words` | list of strings | `[]` (off) | at most 16, each 1–32 characters on one line; matched whole, ignoring case and surrounding blanks | A message of yours that is exactly one of these, with no file, stops the turn under way instead of reaching anyone: in a work session's thread that work session's, elsewhere Cataly's. It is not handed on, it is taken once however often the messenger delivers it, and a reply says what was stopped or that nothing was running. It stops only a turn that was already running when you sent it (one waiting on a question or approval included), and only when it reaches Cataly less than a minute after you sent it, also when it comes late over a lost connection; a turn that started after you sent it (after a restart, for one), or a stop that comes over a minute late, stops nothing, and the reply asks you to send it again. A session in a terminal (`runtime = "tern"`) is not stopped this way; stop it at its terminal. Nothing else is stripped: on Telegram `/stop@your_bot` is not `/stop`. Stopping keeps the conversation; it ends only the turn under way. |
 | `promise_jev` | boolean | `false` | | Use Jev to decide which time, delay, repeat, or work condition in an answer is a promise. See [promise classification](#promise-classification). |
@@ -577,6 +584,12 @@ Starting and resuming Cataly. These limits are fixed, not settings:
   and confirm only those found in their original transcript. The shell's administrative commands
   stay restricted. `relay.recover` can reopen one room held for a legacy uncertainty or
   transcript search failure, without replaying its message; it releases no other hold.
+- If a work session closed before delivery, run `cataly status discord`, `cataly status telegram`
+  or `cataly status slack` and check the failed message (`held[].failed_message` in JSON).
+  To **give up that message without resending it**, run the exact command shown:
+  `cataly relay release <relay:room/message>`. Only the owner can do this. Later messages
+  can proceed; a stale ID or a different kind of hold is refused. Send a new request if you
+  still want that work done.
 
 ### Promise classification
 
@@ -1047,7 +1060,9 @@ submission note instead. If a category rule could apply but Discord cannot retur
 and the hub has no cached answer, the same restrictions apply. A later lookup or switch to `work`
 does not publish details withheld at submission. Successful proof
 closes the work session without an objection period. Failed proof returns to the same session; on an owner
-check, only you can finish or send the work back. Closing still protects unsent work and messages.
+check, only you can finish or send the work back. **Continue** returns the submission without
+confirming it or specifying a change. The work session is told to wait for your instructions
+before doing more work or submitting again. Closing still protects unsent work and messages.
 
 No longer used: `[work] objection`, `post_kinds` and `post_raw`. `cataly config check` warns
 once for each; the hub ignores their values. A 0.2.10 file with `post_kinds = []` or

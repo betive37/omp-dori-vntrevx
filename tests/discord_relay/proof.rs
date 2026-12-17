@@ -508,6 +508,57 @@ fn a_close_keeps_the_recorded_proof_and_waits_for_the_owner() {
 }
 
 #[test]
+fn continue_without_a_change_request_tells_the_session_to_wait() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) = lane_hub(&fake, &[], "fake/primary");
+    let review = "inspect the release notes";
+    let thread = open(
+        &hub,
+        &fake,
+        &work,
+        "wait-for-owner",
+        &json!([
+            { "kind": "command", "argv": ["true"] },
+            { "kind": "owner", "text": review },
+        ]),
+    );
+    submit(&hub, "wait-for-owner", "");
+    let pending = card(&fake, &thread, review);
+    fake.press(
+        OWNER,
+        &thread,
+        pending["id"].as_str().unwrap(),
+        &button(&pending, 1),
+    );
+    assert_eq!(callback(&fake, 0).body["type"], 6);
+
+    let returned = hub.until(WAIT, || {
+        let s = lane_status(&hub, "wait-for-owner");
+        (s["state"] == "rejected").then_some(s)
+    });
+    let file = returned["session_file"].as_str().unwrap();
+    let session = hub.until(WAIT, || {
+        let text = std::fs::read_to_string(file).unwrap();
+        text.contains("[proof]").then_some(text)
+    });
+    assert!(
+        session.contains("without requesting a specific change")
+            && session.contains(
+                "Wait for the owner's instructions before doing more work or submitting again"
+            )
+            && session.contains("pass command true")
+            && !session.contains("[proof] Continue this work before submitting again"),
+        "{session}"
+    );
+    let refused = close(&hub, "wait-for-owner").unwrap_err();
+    assert!(
+        refused.contains(&format!("the owner confirms this work ({review})")),
+        "{refused}"
+    );
+    assert!(hub.stop().success());
+}
+
+#[test]
 fn a_review_posted_before_its_ack_is_recovered_without_a_second_create() {
     let fake = FakeDiscord::start();
     let (mut hub, work) = lane_hub(&fake, &[], "fake/primary");

@@ -272,6 +272,13 @@ fn relay_lines(relay: &str, v: &Value) -> Vec<String> {
             text(held, "room"),
             text(held, "reason")
         ));
+        if let Some(message) = held.get("failed_message").and_then(Value::as_str) {
+            lines.push(format!(
+                "         To give up this message without resending it: cataly relay release {relay}:{}/{}",
+                text(held, "room"),
+                clean_line(message)
+            ));
+        }
     }
     if let Some(lag) = v.get("receive_lag").filter(|l| !l.is_null()) {
         let ms = |k: &str| lag.get(k).and_then(Value::as_u64).unwrap_or(0) / 1000;
@@ -290,7 +297,7 @@ fn relay_lines(relay: &str, v: &Value) -> Vec<String> {
     lines
 }
 
-/// `discord`, `telegram` and `slack` verbs; `None` for anything else.
+/// `relay`, `discord`, `telegram` and `slack` verbs; `None` for anything else.
 pub(super) fn relay_verbs(
     p: &Parsed,
     hub: &mut Client,
@@ -299,6 +306,14 @@ pub(super) fn relay_verbs(
     let [relay, verb] = p.spec.path else {
         return None;
     };
+    if p.is(&["relay", "release"]) {
+        return Some(simple(
+            hub,
+            method::RELAY_RELEASE,
+            json!({ "message": p.args.first() }),
+            as_json,
+        ));
+    }
     let reset = match *relay {
         "discord" => method::DISCORD_RESET,
         "telegram" => method::TELEGRAM_RESET,

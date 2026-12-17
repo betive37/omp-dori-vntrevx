@@ -13,6 +13,8 @@ use crate::host::{Control, Runtime};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::sys::now_ms;
 
+const OWNER_REVIEW: &str = "owner review";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ProofRender {
     Review,
@@ -472,10 +474,13 @@ impl<R: Runtime> Lanes<R> {
         rev: super::Revision,
     ) -> Result<(), String> {
         let s = rec.submission()?;
-        let text = format!(
-            "[proof] Continue this work before submitting again:\n{}",
-            s.body()
-        );
+        let instruction = if s.results.iter().any(|o| o.signal == OWNER_REVIEW) {
+            "[proof] The owner chose Continue without requesting a specific change. \
+             Wait for the owner's instructions before doing more work or submitting again."
+        } else {
+            "[proof] Continue this work before submitting again:"
+        };
+        let text = format!("{instruction}\n{}", s.body());
         let id = format!("proof:{}", s.id);
         let message = crate::host::inbox::Message {
             sender: crate::host::inbox::LEAD.into(),
@@ -720,10 +725,12 @@ impl<R: Runtime> Lanes<R> {
             s.phase = Phase::Ready;
             "confirmed by owner"
         } else {
-            s.results
-                .push(failure("owner review", "The owner asked to continue."));
+            s.results.push(failure(
+                OWNER_REVIEW,
+                "The owner did not confirm this submission.",
+            ));
             s.phase = Phase::Return;
-            "owner requested more work"
+            "owner returned without confirmation"
         };
         self.save(&rec, Some(rev), Some(outcome.into())).await?;
         self.dialogs_changed();

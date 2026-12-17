@@ -1929,6 +1929,8 @@ impl<R: Runtime> Lead<R> {
                 | SessionEvent::ModelChanged { .. }
                 | SessionEvent::LinkLost
                 | SessionEvent::CostWarning { .. }
+                // The relay settles the owner's requests from the transcript.
+                | SessionEvent::TurnFailed { .. }
                 | SessionEvent::InterruptUnconfirmed => {}
                 SessionEvent::CostCapped { message } => self.cost_capped(&message),
             }

@@ -733,6 +733,7 @@ impl<R: Runtime> Lanes<R> {
     /// notice once per active stretch (LANE req. 47), inbox flushes at turn end, shortly after a user
     /// message and on a beat while a written batch is unconfirmed, oversight wakes, and the lane's
     /// last words of a turn that made no report go to its thread ([`Lanes::turn_words`]).
+    #[allow(clippy::too_many_lines)]
     pub(super) async fn watch(self: Arc<Self>, key: String, session: Arc<R::Session>) {
         let mut events = session.subscribe();
         // A batch behind a busy turn waits past its turn end (PATCH-01 rule 10) with no event to
@@ -811,10 +812,10 @@ impl<R: Runtime> Lanes<R> {
                 SessionEvent::DialogOpened { .. } | SessionEvent::DialogClosed { .. } => {
                     self.dialogs_changed();
                 }
-                // The session tells it once until a model answer comes after it or the session
-                // starts again.
-                SessionEvent::CostCapped { message } => {
-                    self.alert(&key, "cost cap reached", &message, true).await;
+                SessionEvent::CostCapped { message } => self.cost_capped(&key, &message).await,
+                SessionEvent::TurnFailed { message, inputs } => {
+                    let handle = session.states().borrow().handle.clone();
+                    self.turn_failed(&key, &message, handle, inputs).await;
                 }
                 SessionEvent::CostWarning { message } => self.cost_warning(&key, &message).await,
                 SessionEvent::LinkLost => {

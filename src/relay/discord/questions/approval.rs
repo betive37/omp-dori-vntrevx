@@ -216,6 +216,7 @@ mod tests {
         );
         let dialog = Dialog {
             id: "d".into(),
+            opened: 0,
             title: Some(prompt.into()),
             message: None,
             kind: crate::host::dialogs::DialogKind::Approval,

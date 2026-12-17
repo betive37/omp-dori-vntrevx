@@ -16,6 +16,8 @@
 mod category_answer_restart;
 #[path = "discord_relay/decisions.rs"]
 mod decisions;
+#[path = "discord_relay/lane_questions.rs"]
+mod lane_questions;
 #[path = "discord_relay/migration.rs"]
 mod migration;
 #[path = "discord_relay/phone.rs"]
@@ -302,6 +304,7 @@ fn busy_lead_answers_in_order() {
     let mut hub = relay_hub(&fake, &["slow"], "");
     hub.start();
     ready(&hub);
+    fake.script_in(CH, &[500; 64]);
     fake.say(FakeDiscord::message(
         CH,
         800_000_000_000_000_011,
@@ -315,6 +318,14 @@ fn busy_lead_answers_in_order() {
         OWNER,
         "second",
     ));
+    fake.wait(WAIT, |f| {
+        (!f.calls("POST", &format!("/channels/{CH}/messages"))
+            .is_empty())
+        .then_some(())
+    });
+    assert!(!owed_settled(&hub, "800000000000000011"));
+    assert!(!owed_settled(&hub, "800000000000000012"));
+    fake.unscript_in(CH);
     let creates = fake.wait_creates(1, WAIT);
     assert_eq!(
         reference(&creates[0]).as_deref(),
@@ -341,7 +352,7 @@ fn busy_lead_answers_in_order() {
     });
     assert_eq!(answer_state(&hub, "800000000000000011"), "posted");
     std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(fake.creates().len(), 1);
+    assert_eq!(fake.bot_messages(CH).len(), 1, "the retry posted only once");
     assert!(hub.stop().success());
 }
 
@@ -1849,7 +1860,7 @@ fn posts_with(fake: &FakeDiscord, room: &str, marker: &str) -> Vec<String> {
         .collect()
 }
 
-/// Waits until work session `w-3` runs with no turn under way.
+/// Waits until the hub's one work session runs with no turn under way.
 fn desk_idle(hub: &TestHub) {
     hub.until(WAIT, || {
         let lanes = hub.json(&["status", "work", "--all", "--json"]);
@@ -6285,6 +6296,29 @@ fn an_answer_in_another_room_keeps_its_room_across_a_restart() {
 /// A follow-up the thread refuses as such (locked or no access since the answer) goes to the
 /// request's channel as the reply to the request.
 #[test]
+fn a_progress_report_refused_by_a_closed_thread_goes_to_the_channel() {
+    let fake = FakeDiscord::start();
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    let thread = ask_with_thread(&fake, 800_000_000_000_000_340, "thread then closed");
+    hub.until(WAIT, || (requests(&hub).len() == 1).then_some(()));
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let message = format!("discord:{CH}/{thread}");
+    fake.script_in(&thread, &[403]);
+    let (said, error) = lead.tool(&json!({
+        "op": "answer", "message": message, "text": "checking", "progress": true
+    }));
+    assert!(!error, "{said}");
+    let moved = fake.bot_messages(CH);
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(moved[0]["content"], "checking");
+    assert_eq!(moved[0]["message_reference"]["message_id"], thread.as_str());
+    assert!(!owed_settled(&hub, &thread));
+    assert!(hub.stop().success());
+}
+
+#[test]
 fn a_follow_up_refused_by_a_closed_thread_goes_to_the_channel() {
     let fake = FakeDiscord::start();
     let mut hub = tool_hub(&fake, &[]);
@@ -6624,7 +6658,16 @@ fn an_answer_moved_from_its_named_room_resumes_in_the_channel_after_a_restart() 
 
 /// A hub with lanes on `model`, which work in its `work` folder; that folder.
 fn lane_hub(fake: &FakeDiscord, fixtures: &[&str], model: &str) -> (TestHub, PathBuf) {
-    let mut hub = relay_hub(fake, fixtures, "");
+    lane_hub_with_discord(fake, fixtures, model, "")
+}
+
+fn lane_hub_with_discord(
+    fake: &FakeDiscord,
+    fixtures: &[&str],
+    model: &str,
+    discord: &str,
+) -> (TestHub, PathBuf) {
+    let mut hub = relay_hub(fake, fixtures, discord);
     let cwd = hub.root.join("work");
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&format!(

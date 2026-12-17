@@ -149,6 +149,7 @@ async fn missing_tern_is_refused_with_an_install_hint() {
         omp: "omp".into(),
         state: dir.to_path_buf(),
         store,
+        superkit_activation: superkit::Activation::default(),
         socket: dir.join("hub.sock"),
         spill: dir.join("spill"),
         extra_flags: Vec::new(),
@@ -187,6 +188,7 @@ async fn cancelled_terminal_start_requires_a_confirmed_block_close() {
             omp: "omp".into(),
             state: dir.to_path_buf(),
             store,
+            superkit_activation: superkit::Activation::default(),
             socket: dir.join("hub.sock"),
             spill: dir.join("spill"),
             extra_flags: Vec::new(),
@@ -232,6 +234,7 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
         omp: "/bin/omp".into(),
         state: state.to_path_buf(),
         store,
+        superkit_activation: superkit::Activation::default(),
         socket: "/run/hub.sock".into(),
         spill: "/state/files".into(),
         extra_flags: Vec::new(),
@@ -245,9 +248,8 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
     );
     let lead = crate::omp::tools::Role::Lead;
     let agent = crate::sys::fs::tests::scratch("tern-memory");
-    let memory = agent.join("cataly-worker-memory");
-    crate::sys::fs::ensure_private_dir(&memory).unwrap();
-    let database = memory.join("mnemopi.db");
+    let database = agent.join("cataly-worker-memory/mnemopi.db");
+    crate::sys::fs::ensure_private_dir(database.parent().unwrap()).unwrap();
     crate::omp::launch::write_overlay(
         &state,
         None,
@@ -1002,6 +1004,7 @@ async fn a_failed_terminal_open_does_not_claim_no_writer_was_spawned() {
         omp: "omp".into(),
         state: dir.to_path_buf(),
         store,
+        superkit_activation: superkit::Activation::default(),
         socket: dir.join("hub.sock"),
         spill: dir.join("spill"),
         extra_flags: Vec::new(),

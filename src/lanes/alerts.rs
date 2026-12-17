@@ -20,6 +20,12 @@ const COST_WARNING_WORDS: (&str, &str) = (
     "OMP 비용 경고 기준에 도달했습니다. 작업은 계속합니다.",
     "OMP reached its cost warning threshold. Work continues.",
 );
+/// A run ended on a model error; the alert carries OMP's error.
+const TURN_FAILED: &str = "turn failed";
+const TURN_FAILED_WORDS: (&str, &str) = (
+    "모델 오류로 턴이 답 없이 끝났습니다. 그 턴에 받은 메시지에는 답하지 못했습니다. 같은 오류가 이어지면 다시 보내도 같은 결과일 수 있습니다.",
+    "Its turn ended on a model error without an answer; the messages it took in were not answered. If the error repeats, sending them again may end the same way.",
+);
 
 /// What the owner reads for one alert, in each language.
 #[derive(Debug)]
@@ -111,6 +117,7 @@ fn said(key: &str, what: &str) -> Said {
             "It started a turn while on hold; it stays on hold until you continue it.",
         ),
         COST_WARNING => COST_WARNING_WORDS,
+        TURN_FAILED => TURN_FAILED_WORDS,
         // Short first line; the ways to go on follow on lines of their own, so a post that cuts
         // each line at 400 characters keeps them whatever the key.
         "cost cap reached" => (
@@ -184,6 +191,57 @@ impl<R: Runtime> Lanes<R> {
         self.alert(key, COST_WARNING, detail, false).await;
     }
 
+    /// The session tells it once until a model answer comes after it or the session starts again.
+    pub(super) async fn cost_capped(&self, key: &str, detail: &str) {
+        self.alert(key, "cost cap reached", detail, true).await;
+    }
+
+    /// Claim only the current run's still-waiting thread messages before touching reactions.
+    pub(super) async fn turn_failed(
+        &self,
+        key: &str,
+        detail: &str,
+        handle: String,
+        inputs: Vec<String>,
+    ) {
+        use crate::store::relay::{RelayDone, RelayWrite};
+
+        self.alert(key, TURN_FAILED, detail, true).await;
+        if inputs.is_empty() {
+            return;
+        }
+        let Ok((rec, _)) = self.load(key).await else {
+            return;
+        };
+        let Some(room) = rec.discord_thread().map(str::to_string) else {
+            return;
+        };
+        let claim = RelayWrite::FailedTurn {
+            relay: crate::relay::discord::intake::NAME.into(),
+            room: room.clone(),
+            target: key.into(),
+            handle,
+            inputs,
+        };
+        match self.env.store.relay(claim).await {
+            Ok(RelayDone::FailedMessages(messages)) if !messages.is_empty() => {
+                let threads = std::sync::Arc::clone(&self.env.threads);
+                crate::sys::spawn_detached(async move {
+                    for message in messages {
+                        if let Err(e) = threads.failed(&room, &message).await {
+                            log::warn("failed mark not set", &[("room", &room), ("error", &e)]);
+                        }
+                    }
+                });
+            }
+            Err(e) => log::warn(
+                "failed requests not settled",
+                &[("lane", &key), ("error", &e)],
+            ),
+            Ok(_) => {}
+        }
+    }
+
     pub(super) async fn alert_reopen_held(&self, key: &str, detail: &str, reply: &mut Reply) {
         let alert = Alert {
             reopen: Some(reply),
@@ -215,7 +273,7 @@ impl<R: Runtime> Lanes<R> {
                 alert.detail
             );
         }
-        if alert.what == COST_WARNING {
+        if alert.what == COST_WARNING || alert.what == TURN_FAILED {
             words.push('\n');
             words.push_str(alert.detail);
         }
@@ -322,6 +380,10 @@ mod tests {
 
         fn category<'a>(&'a self, _: &'a str) -> BoxFut<'a, crate::lanes::Category> {
             Box::pin(std::future::ready(crate::lanes::Category::Known(None)))
+        }
+
+        fn failed<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFut<'a, Result<(), String>> {
+            Box::pin(std::future::ready(Ok(())))
         }
     }
 

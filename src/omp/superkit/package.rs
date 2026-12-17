@@ -638,6 +638,19 @@ pub(super) async fn install(
     installed(root, id)?.ok_or_else(|| "verified Superkit package was not installed".into())
 }
 
+fn receipt_ok(marker: Option<&Path>) -> Result<bool, String> {
+    let Some(marker) = marker else {
+        return Ok(false);
+    };
+    read_private(marker, 8)
+        .map(|bytes| bytes.as_deref() == Some(b"ok"))
+        .map_err(|e| e.to_string())
+}
+
+pub(super) fn has_receipt(root: &Path, package: &Package, omp: &Path) -> Result<bool, String> {
+    receipt_ok(receipt(root, &package.id, omp)?.as_deref())
+}
+
 pub(super) async fn prove_cached(
     root: &Path,
     package: &Package,
@@ -646,12 +659,7 @@ pub(super) async fn prove_cached(
     session: Option<SessionProbe>,
 ) -> Result<(), String> {
     let marker = receipt(root, &package.id, omp)?;
-    if let Some(marker) = &marker
-        && read_private(marker, 8)
-            .map_err(|e| e.to_string())?
-            .as_deref()
-            == Some(b"ok")
-    {
+    if receipt_ok(marker.as_deref())? {
         return Ok(());
     }
     let stage = Stage::new(root)?;
@@ -741,6 +749,27 @@ SOFTWARE.
         )));
     }
 
+    fn stage_cached(root: &Path, revision: &Revision) -> PathBuf {
+        let dir = root.join(&revision.digest);
+        let package = dir.join("omp-superkit");
+        ensure_private_dir(&dir).unwrap();
+        member_dir(&package).unwrap();
+        create_atomic(&package.join("index.ts"), b"").unwrap();
+        create_atomic(
+            &package.join("package.json"),
+            &serde_json::to_vec(&serde_json::json!({
+                "name": "omp-superkit",
+                "version": revision.tag.trim_start_matches('v'),
+                "omp": {"extensions": ["./index.ts"]},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        create_atomic(&dir.join("package.zip"), b"").unwrap();
+        create_atomic(&dir.join("LICENSE"), b"").unwrap();
+        package
+    }
+
     #[tokio::test]
     async fn a_non_seed_cache_cannot_activate_without_its_matching_provenance() {
         let root = crate::sys::fs::tests::scratch("superkit-cache-provenance");
@@ -749,18 +778,8 @@ SOFTWARE.
             commit: "a".repeat(40),
             digest: "6".repeat(64),
         };
-        let dir = root.join(&revision.digest);
-        let package = dir.join("omp-superkit");
-        ensure_private_dir(&dir).unwrap();
-        member_dir(&package).unwrap();
-        create_atomic(&package.join("index.ts"), b"").unwrap();
-        create_atomic(
-            &package.join("package.json"),
-            br#"{"name":"omp-superkit","version":"0.5.5","omp":{"extensions":["./index.ts"]}}"#,
-        )
-        .unwrap();
-        create_atomic(&dir.join("package.zip"), b"").unwrap();
-        create_atomic(&dir.join("LICENSE"), b"").unwrap();
+        let package = stage_cached(&root, &revision);
+        let dir = package.parent().unwrap();
         let record = serde_json::to_vec(&revision).unwrap();
         create_atomic(&root.join("active.json"), &record).unwrap();
         assert!(
@@ -780,6 +799,92 @@ SOFTWARE.
             .unwrap_err();
         assert!(error.contains("does not match the hub tag"));
         assert_eq!(active(&root).unwrap().unwrap().1.path, package);
+    }
+
+    #[tokio::test]
+    async fn a_failed_probe_can_use_a_replacement_when_in_flight_verification_finishes() {
+        use super::super::{Activation, replacement, set};
+        use crate::config::Language;
+        use crate::omp::tools::Role;
+        use crate::store::lead::SuperkitSource;
+        use futures_util::FutureExt as _;
+
+        let (store, writer, state) = crate::store::tests::open_temp("superkit-activation");
+        set(
+            &store,
+            true,
+            SuperkitSource {
+                relay: "discord".into(),
+                room: "room".into(),
+                message: "request".into(),
+            },
+            crate::sys::now_ms(),
+            false,
+            Language::English,
+        )
+        .await
+        .unwrap();
+
+        let root = state.join("superkit");
+        let previous = Revision {
+            tag: "v0.5.5".into(),
+            commit: "a".repeat(40),
+            digest: "6".repeat(64),
+        };
+        let next = Revision {
+            tag: "v0.5.6".into(),
+            commit: "b".repeat(40),
+            digest: "7".repeat(64),
+        };
+        let stage_revision = |revision: &Revision| {
+            let path = stage_cached(&root, revision);
+            let record = serde_json::to_vec(revision).unwrap();
+            create_atomic(&path.parent().unwrap().join("provenance.json"), &record).unwrap();
+            record
+        };
+        let active_path = root.join("active.json");
+        create_atomic(&active_path, &stage_revision(&previous)).unwrap();
+        let next_record = stage_revision(&next);
+        let omp = std::env::current_exe().unwrap();
+        let marker = receipt(&root, &next.digest, &omp).unwrap().unwrap();
+        let old = active(&root).unwrap().unwrap().1;
+        let activation = Activation::default();
+        let mut updates = activation.0.subscribe();
+        assert!(
+            replacement(&store, &state, Role::Lane, &omp, &old, &mut updates)
+                .now_or_never()
+                .unwrap()
+                .is_none(),
+            "an ordinary release check must not hold up a failed probe"
+        );
+
+        activation.verifying();
+        {
+            let chosen = replacement(&store, &state, Role::Lane, &omp, &old, &mut updates);
+            tokio::pin!(chosen);
+            assert!(
+                chosen.as_mut().now_or_never().is_none(),
+                "stock fallback ran before the in-flight verification finished"
+            );
+            create_atomic(&marker, b"ok").unwrap();
+            crate::sys::fs::write_atomic(&active_path, &next_record).unwrap();
+            activation.finished();
+            let package = chosen.await.unwrap();
+            assert_eq!(package.tag, next.tag);
+            assert_eq!(package.id, next.digest);
+        }
+
+        activation.verifying();
+        activation.finished();
+        fs::remove_file(marker).unwrap();
+        assert!(
+            replacement(&store, &state, Role::Lane, &omp, &old, &mut updates)
+                .await
+                .is_none(),
+            "an active replacement needs proof for this OMP"
+        );
+        drop(store);
+        writer.join().unwrap().unwrap();
     }
 
     #[test]
