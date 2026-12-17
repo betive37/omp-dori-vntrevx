@@ -17,7 +17,7 @@ mod support;
 
 use std::collections::BTreeSet;
 #[cfg(unix)]
-use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -145,19 +145,36 @@ fn stage_superkit(cache: &Path, hub: &TestHub) {
         support::create_private_dir(&target);
         support::create_private_dir(&target.join(digest));
     }
-    for file in ["package.zip", "LICENSE"] {
-        std::fs::copy(source.join(file), target.join(digest).join(file)).unwrap();
+    // Stage the installed revision and its receipts. The hub only reuses a probe receipt
+    // for the same stock OMP executable; this contract exercises workflows, not a cold probe.
+    for entry in std::fs::read_dir(&source).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|name| {
+            matches!(name, "package.zip" | "LICENSE" | "provenance.json")
+                || name.starts_with("probe-")
+        }) {
+            std::fs::copy(entry.path(), target.join(digest).join(name)).unwrap();
+        }
     }
     #[cfg(unix)]
-    assert!(
-        std::process::Command::new("unzip")
-            .args(["-q", "-d"])
-            .arg(target.join(digest))
-            .arg(source.join("package.zip"))
-            .status()
-            .unwrap()
-            .success()
-    );
+    {
+        assert!(
+            std::process::Command::new("unzip")
+                .args(["-q", "-d"])
+                .arg(target.join(digest))
+                .arg(source.join("package.zip"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        // The ZIP has public file modes; a managed cache has a private manifest.
+        std::fs::set_permissions(
+            target.join(digest).join("omp-superkit/package.json"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
     #[cfg(windows)]
     zip::ZipArchive::new(std::fs::File::open(source.join("package.zip")).unwrap())
         .unwrap()
@@ -352,7 +369,10 @@ fn check_busy_lane(l: &Lanes, gate: &ModelHold) {
             tokio::time::timeout(Duration::from_secs(10), gate.requested.notified()).await
         })
         .expect("the lane did not reach the held fake provider");
-    assert_eq!(work_status(l, key)["agent"], "working");
+    // The provider request can arrive before the hub reads back the new turn's state.
+    l.hub.until(Duration::from_secs(10), || {
+        (work_status(l, key)["agent"] == "working").then_some(())
+    });
     let steer = lead_call(
         l,
         &json!({ "op": "work.send", "key": key, "steer": true, "text": "SuPeRsTaCk" }),
