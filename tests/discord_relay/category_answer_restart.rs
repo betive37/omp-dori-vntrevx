@@ -413,6 +413,9 @@ fn a_running_lead_steer_takes_the_reply_without_a_restart() {
     in_file(&hub, file.to_str().unwrap(), "LEAD_JOIN_SECOND");
     hub.fixture("omp", "release", Some(""));
     fake.wait(WAIT, |f| posts_with(f, CH, "LEAD_JOIN_RESULT").pop());
+    hub.until(WAIT, || {
+        (answer_state(&hub, &first.to_string()) == "posted").then_some(())
+    });
     assert!(hub.stop().success());
     assert_eq!(
         replies_to(&fake, CH, "LEAD_JOIN_RESULT"),

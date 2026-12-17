@@ -1402,6 +1402,7 @@ pub(crate) struct ReplyOffsets {
     length: u64,
     tags: HashMap<String, ReplyPosition>,
     spoken: Option<Spoken>,
+    joined: HashMap<String, String>,
 }
 
 /// Most entries a [`Spoken`] keeps the place of; a stretch with more is read whole each time.
@@ -1459,6 +1460,16 @@ impl ReplyPosition {
 }
 
 impl ReplyOffsets {
+    pub(crate) fn joined_target(&self, tag: &str) -> Option<&str> {
+        self.joined.get(tag).map(String::as_str)
+    }
+
+    pub(crate) fn copy_joined(&mut self, other: &Self, tag: &str) {
+        if let Some(target) = other.joined.get(tag) {
+            self.joined.insert(tag.to_string(), target.clone());
+        }
+    }
+
     fn remember(&mut self, tag: &str, position: ReplyPosition) {
         if let Some(old) = self.tags.get_mut(tag) {
             *old = position;
@@ -1507,11 +1518,13 @@ fn message_entries(
     let identity = file_identity(&file)?;
     if offsets.identity != Some(identity) || info.len() < offsets.length {
         offsets.tags.clear();
+        offsets.joined.clear();
         offsets.spoken = None;
         offsets.identity = Some(identity);
     }
     offsets.length = info.len();
     offsets.tags.retain(|tag, _| tags.contains(tag));
+    offsets.joined.retain(|tag, _| tags.contains(tag));
     let tail = info.len().saturating_sub(SEARCH_TAIL);
     let mut start = tags
         .iter()
@@ -1768,6 +1781,7 @@ pub(crate) fn replies(
 ) -> Result<Vec<Reply>> {
     if tags.is_empty() {
         offsets.tags.clear();
+        offsets.joined.clear();
         return Ok(Vec::new());
     }
     let Some(entries) = message_entries(path, tags, offsets)? else {
@@ -1865,8 +1879,11 @@ fn replies_from_entries(
                 return Reply::Pending;
             }
             let inputs = entries.get(at..at + answer + 1).unwrap_or_default();
-            if latest_reply_request(inputs, prefix, bounds).is_some_and(|latest| latest != tag) {
-                offsets.tags.remove(tag);
+            if let Some(latest) = latest_reply_request(inputs, prefix, bounds)
+                .filter(|latest| *latest != tag.as_str())
+            {
+                offsets.joined.insert(tag.clone(), latest.to_string());
+                offsets.remember(tag, ReplyPosition::Request(request.offset));
                 return Reply::Joined;
             }
             // A new process cannot answer an interrupted request. If it was already answered,

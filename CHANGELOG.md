@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `answer` accepts optional `progress: true` for a nonfinal progress report: the owed reply stays open with its authority, reminders, one-time owner actions and conversation binding intact, while only a successfully delivered final answer settles it. Progress reports survive retries and restarts, and joined answers wait for the final reply. The lead is told to report progress before investigating and to send the outcome, including failure or blockage.
+
 ## 0.2.24 (2026-12-17)
 
 - Windows Setup lets you choose your OMP connection and chat model, even when OMP

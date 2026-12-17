@@ -302,6 +302,7 @@ fn busy_lead_answers_in_order() {
     let mut hub = relay_hub(&fake, &["slow"], "");
     hub.start();
     ready(&hub);
+    fake.script_in(CH, &[500; 64]);
     fake.say(FakeDiscord::message(
         CH,
         800_000_000_000_000_011,
@@ -315,6 +316,14 @@ fn busy_lead_answers_in_order() {
         OWNER,
         "second",
     ));
+    fake.wait(WAIT, |f| {
+        (!f.calls("POST", &format!("/channels/{CH}/messages"))
+            .is_empty())
+        .then_some(())
+    });
+    assert!(!owed_settled(&hub, "800000000000000011"));
+    assert!(!owed_settled(&hub, "800000000000000012"));
+    fake.unscript_in(CH);
     let creates = fake.wait_creates(1, WAIT);
     assert_eq!(
         reference(&creates[0]).as_deref(),
@@ -341,7 +350,7 @@ fn busy_lead_answers_in_order() {
     });
     assert_eq!(answer_state(&hub, "800000000000000011"), "posted");
     std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(fake.creates().len(), 1);
+    assert_eq!(fake.bot_messages(CH).len(), 1, "the retry posted only once");
     assert!(hub.stop().success());
 }
 
@@ -6284,6 +6293,29 @@ fn an_answer_in_another_room_keeps_its_room_across_a_restart() {
 
 /// A follow-up the thread refuses as such (locked or no access since the answer) goes to the
 /// request's channel as the reply to the request.
+#[test]
+fn a_progress_report_refused_by_a_closed_thread_goes_to_the_channel() {
+    let fake = FakeDiscord::start();
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    let thread = ask_with_thread(&fake, 800_000_000_000_000_340, "thread then closed");
+    hub.until(WAIT, || (requests(&hub).len() == 1).then_some(()));
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let message = format!("discord:{CH}/{thread}");
+    fake.script_in(&thread, &[403]);
+    let (said, error) = lead.tool(&json!({
+        "op": "answer", "message": message, "text": "checking", "progress": true
+    }));
+    assert!(!error, "{said}");
+    let moved = fake.bot_messages(CH);
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(moved[0]["content"], "checking");
+    assert_eq!(moved[0]["message_reference"]["message_id"], thread.as_str());
+    assert!(!owed_settled(&hub, &thread));
+    assert!(hub.stop().success());
+}
+
 #[test]
 fn a_follow_up_refused_by_a_closed_thread_goes_to_the_channel() {
     let fake = FakeDiscord::start();
