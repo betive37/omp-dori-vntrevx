@@ -1264,16 +1264,17 @@ fn a_run_ending_on_a_model_error_settles_the_owners_message_as_failed() {
         fake.calls("PUT", &mark("%E2%9C%85")).is_empty(),
         "never marked done"
     );
-    hub.until(WAIT, || {
-        recovery::db(&hub)
+    // The hand-off is let go after the marks change: wait for it rather than read it once.
+    let answer = |hub: &TestHub| -> String {
+        recovery::db(hub)
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM handoffs WHERE message = ?1 AND answer = 'abandoned')",
+                "SELECT answer FROM handoffs WHERE message = ?1",
                 [id.to_string()],
-                |r| r.get::<_, bool>(0),
+                |r| r.get(0),
             )
             .unwrap()
-            .then_some(())
-    });
+    };
+    hub.until(WAIT, || (answer(&hub) == "abandoned").then_some(()));
     lane(
         &hub,
         "send",
