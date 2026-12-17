@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Windows Setup guides you through choosing an AI account and connecting Discord.
+  It checks for OMP before installation, shows download and installation progress,
+  and tells you when progress has stopped updating. Reopen Setup to diagnose
+  unresponsive chat and review available repairs before applying them.
+
 ## 0.2.25 (2026-12-17)
 
 - Answer a headless work session's questions in its Discord thread. Answers are bound to the
