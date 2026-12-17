@@ -41,6 +41,30 @@ pub(crate) enum LockOutcome {
     },
 }
 
+/// Take the single-instance guard when starting a hub, including after a crash.
+pub(crate) fn acquire_hub(path: &Path) -> Result<LockOutcome, FsError> {
+    let outcome = acquire(path)?;
+    #[cfg(windows)]
+    let outcome = resolve_hub_contention(path, outcome)?;
+    Ok(outcome)
+}
+
+#[cfg(windows)]
+fn resolve_hub_contention(path: &Path, mut outcome: LockOutcome) -> Result<LockOutcome, FsError> {
+    // Setup and the sign-in supervisor briefly take a shared lock to check liveness.
+    // Mistaking that probe for a second hub ends supervision (ALREADY_RUNNING).
+    // Retry only if a shared probe rules out an exclusive owner. Never start
+    // without acquiring the exclusive lock, even if the pipe is absent.
+    for _ in 0..3 {
+        if !matches!(outcome, LockOutcome::Held { .. }) || !matches!(is_held(path), Ok(false)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        outcome = acquire(path)?;
+    }
+    Ok(outcome)
+}
+
 /// Tries to take the lock without waiting. On success the file holds this process's PID.
 pub(crate) fn acquire(path: &Path) -> Result<LockOutcome, FsError> {
     let io = |source| FsError::Io {
@@ -143,6 +167,36 @@ mod tests {
         }
         drop(first);
         assert!(matches!(acquire(&path).unwrap(), LockOutcome::Acquired(_)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hub_start_survives_a_probe_but_not_a_live_owner() {
+        let dir = scratch("win-hub-probe");
+        let path = dir.join("hub.lock");
+        let (probe, _parents) = super::super::fs::lock_file(&path, true).unwrap();
+        probe.try_lock_shared().unwrap();
+
+        // Split the two operations to reproduce the supervisor releasing its
+        // probe just after the replacement's first attempt, without a timing race.
+        let first = acquire(&path).unwrap();
+        assert!(matches!(first, LockOutcome::Held { .. }));
+        assert!(matches!(
+            acquire_hub(&path).unwrap(),
+            LockOutcome::Held { .. }
+        ));
+        probe.unlock().unwrap();
+        let owner = resolve_hub_contention(&path, first).unwrap();
+        assert!(matches!(owner, LockOutcome::Acquired(_)));
+        assert!(matches!(
+            acquire_hub(&path).unwrap(),
+            LockOutcome::Held { .. }
+        ));
+        drop(owner);
+        assert!(matches!(
+            acquire_hub(&path).unwrap(),
+            LockOutcome::Acquired(_)
+        ));
     }
 
     #[cfg(windows)]
