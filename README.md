@@ -184,9 +184,12 @@ For scripted installs, use `npm install --global cataly` or the release's `insta
 
 The Windows installers verify the signed release and install under `%LOCALAPPDATA%\Cataly`.
 Setup checks the OMP version and offers a verified copy if needed, without replacing your OMP.
-Choose **Use my OMP default** or **Use my OMP connection** to pick a provider and model.
-OMP keeps your login and manages multiple accounts for the same provider. API accounts can incur
-separate charges. You can also sign in to ChatGPT in your browser or set up the panel without chat.
+For chat, click **Use my OMP default** to keep the model shown, or click a service card
+such as **Claude (Anthropic)** to choose a model for an account linked to OMP. If you don't
+see the option you want, check the next page for more cards. OMP keeps your login and
+manages multiple accounts for the same provider. API accounts can incur separate charges.
+Click **Sign in to ChatGPT** to sign in through your browser, or **Discord panel only**
+to set up the panel without chat.
 After **Apply**, check chat separately from the panel. Send messages in the home channel
 (usually `#cataly`). Starting stopped chat can process waiting messages.
 

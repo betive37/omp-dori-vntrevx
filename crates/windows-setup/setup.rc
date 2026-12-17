@@ -1,1 +1,5 @@
 101 ICON "assets/cataly.ico"
+#ifdef __GNUC__
+// MSVC gets this dependency from the linker; windres must embed it here.
+1 24 "setup.manifest"
+#endif
