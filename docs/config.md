@@ -1047,7 +1047,9 @@ submission note instead. If a category rule could apply but Discord cannot retur
 and the hub has no cached answer, the same restrictions apply. A later lookup or switch to `work`
 does not publish details withheld at submission. Successful proof
 closes the work session without an objection period. Failed proof returns to the same session; on an owner
-check, only you can finish or send the work back. Closing still protects unsent work and messages.
+check, only you can finish or send the work back. **Continue** returns the submission without
+confirming it or specifying a change. The work session is told to wait for your instructions
+before doing more work or submitting again. Closing still protects unsent work and messages.
 
 No longer used: `[work] objection`, `post_kinds` and `post_raw`. `cataly config check` warns
 once for each; the hub ignores their values. A 0.2.10 file with `post_kinds = []` or

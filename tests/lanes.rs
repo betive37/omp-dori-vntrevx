@@ -1558,7 +1558,9 @@ fn submission_returns_failures_and_close_survives_a_crash() {
         let file = failed["session_file"].as_str().unwrap();
         hub.until(WAIT, || {
             let session = std::fs::read_to_string(file).unwrap();
-            (session.contains("[proof]") && session.contains(expected)).then_some(())
+            (session.contains("[proof] Continue this work before submitting again:")
+                && session.contains(expected))
+            .then_some(())
         });
     }
     // Successful proof needs no vote. The submitted evidence is masked before it leaves the hub.
