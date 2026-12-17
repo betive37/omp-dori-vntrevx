@@ -705,10 +705,17 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     if crate::sys::fault::named("people_late") {
         jobs.ctx().ops.asked().await;
     }
+    let superkit_activation = crate::omp::superkit::Activation::default();
     {
         let (jobs, state, stop) = (jobs.clone(), paths.state_dir.clone(), shutdown_rx.clone());
+        let activation = superkit_activation.clone();
         supervisor.spawn("superkit", move || {
-            crate::omp::superkit::run(jobs.clone(), state.clone(), stop.clone())
+            crate::omp::superkit::run(
+                jobs.clone(),
+                state.clone(),
+                activation.clone(),
+                stop.clone(),
+            )
         });
     }
     let (lead, lanes, agent_start, relays) = sessions(
@@ -721,6 +728,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         &shutdown_rx,
         &links,
         &workers,
+        &superkit_activation,
         restart_notice,
     );
     let hub = Arc::new(Hub {
@@ -872,6 +880,7 @@ fn sessions(
     shutdown: &watch::Receiver<bool>,
     links: &Arc<crate::host::bridge::Links>,
     workers: &Arc<crate::worker::link::Workers>,
+    superkit_activation: &crate::omp::superkit::Activation,
     restart_notice: RestartNotice,
 ) -> Sessions {
     let agent_start = Latency::default();
@@ -884,7 +893,7 @@ fn sessions(
         events: Arc::clone(&events),
         store: store.clone(),
         state_dir: paths.state_dir.clone(),
-        make: runtime(paths, &agent_start, links, store),
+        make: runtime(paths, &agent_start, links, store, superkit_activation),
     });
     {
         let (lead, stop) = (Arc::clone(&lead), shutdown.clone());
@@ -899,6 +908,7 @@ fn sessions(
         &agent_start,
         &events,
         links,
+        superkit_activation,
         &lead,
     );
     {
@@ -1015,6 +1025,7 @@ fn runtime(
     agent_start: &Latency,
     links: &Arc<crate::host::bridge::Links>,
     store: &Store,
+    superkit_activation: &crate::omp::superkit::Activation,
 ) -> crate::host::lead::Factory<Hosted> {
     let (state, socket, logs, spill) = (
         paths.state_dir.clone(),
@@ -1025,6 +1036,7 @@ fn runtime(
     let agent_start = agent_start.clone();
     let links = Arc::clone(links);
     let store = store.clone();
+    let superkit_activation = superkit_activation.clone();
     Box::new(move |config: &Config, exe: &Path, kind: RuntimeKind| {
         if kind == RuntimeKind::Tern {
             return Hosted::Tern(crate::host::tern::Tern {
@@ -1038,6 +1050,7 @@ fn runtime(
                 agent_start: agent_start.clone(),
                 links: Arc::clone(&links),
                 store: store.clone(),
+                superkit_activation: superkit_activation.clone(),
             });
         }
         Hosted::Headless(Headless {
@@ -1051,6 +1064,7 @@ fn runtime(
             agent_start: agent_start.clone(),
             links: Arc::clone(&links),
             store: store.clone(),
+            superkit_activation: superkit_activation.clone(),
         })
     })
 }
@@ -1066,6 +1080,7 @@ fn lanes(
     agent_start: &Latency,
     events: &Events,
     links: &Arc<crate::host::bridge::Links>,
+    superkit_activation: &crate::omp::superkit::Activation,
     lead: &Arc<Lead<Hosted>>,
 ) -> Arc<crate::lanes::Lanes<Hosted>> {
     let (rest, lead, nudged) = (jobs.clone(), Arc::clone(lead), Arc::clone(lead));
@@ -1076,7 +1091,7 @@ fn lanes(
         state_dir: paths.state_dir.clone(),
         events: Arc::clone(events),
         event_stream: jobs.stream().clone(),
-        make: runtime(paths, agent_start, links, store),
+        make: runtime(paths, agent_start, links, store, superkit_activation),
         bridge_link: Arc::new(crate::omp::extension::check_for_start),
         lead_live: Arc::new(move || lead.snapshot().is_some()),
         lead_nudge: Arc::new(move || nudged.nudge()),

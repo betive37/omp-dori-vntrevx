@@ -84,6 +84,7 @@ pub(crate) struct Tern {
     pub(crate) omp: PathBuf,
     pub(crate) state: PathBuf,
     pub(crate) store: Store,
+    pub(crate) superkit_activation: superkit::Activation,
     pub(crate) socket: PathBuf,
     /// Where deliveries over 64 KiB are written for the agent to read.
     pub(crate) spill: PathBuf,
@@ -252,7 +253,14 @@ impl Runtime for Tern {
             deadline,
             spec.recovery_deadline,
             superkit::LOCAL_PREPARE_LIMIT,
-            superkit::selected_for_omp(&self.store, &self.state, role, &self.omp, &mut cancel),
+            superkit::selected_for_omp(
+                &self.store,
+                &self.state,
+                role,
+                &self.omp,
+                &self.superkit_activation,
+                &mut cancel,
+            ),
         )
         .await?;
         super::startup::check_spawn_cancel(&cancel)?;

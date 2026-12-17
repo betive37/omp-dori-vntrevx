@@ -171,6 +171,7 @@ pub(crate) struct Headless {
     /// The state directory, which holds the overlay of each session kind.
     pub(crate) state: PathBuf,
     pub(crate) store: Store,
+    pub(crate) superkit_activation: superkit::Activation,
     pub(crate) socket: PathBuf,
     /// Directory of the per-session stderr logs.
     pub(crate) logs: PathBuf,
@@ -260,13 +261,9 @@ impl Headless {
         let role = spec.tool_role();
         let overlay = crate::omp::launch::overlay_path(&self.state, role);
         let mut pins = crate::omp::launch::policy_env(&overlay).map_err(StartError::Refused)?;
-        let (package, deadline) = super::startup::outside_stock_budget(
-            deadline,
-            spec.recovery_deadline,
-            superkit::LOCAL_PREPARE_LIMIT,
-            superkit::selected_for_omp(&self.store, &self.state, role, &self.exe, &mut cancel),
-        )
-        .await?;
+        let (package, deadline) = self
+            .prepare_local_superkit(&spec, deadline, &mut cancel)
+            .await?;
         super::startup::check_spawn_cancel(&cancel)?;
         pins.push(crate::omp::launch::superkit_pin(package.is_some()));
         let argv = Launch {
@@ -622,6 +619,29 @@ impl Headless {
             instructions: instructions_there,
             pins,
         })
+    }
+
+    /// Verify the local package without spending the stock launch or recovery cleanup budget.
+    async fn prepare_local_superkit(
+        &self,
+        spec: &StartSpec,
+        deadline: tokio::time::Instant,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<(Option<superkit::Package>, tokio::time::Instant), StartError> {
+        super::startup::outside_stock_budget(
+            deadline,
+            spec.recovery_deadline,
+            superkit::LOCAL_PREPARE_LIMIT,
+            superkit::selected_for_omp(
+                &self.store,
+                &self.state,
+                spec.tool_role(),
+                &self.exe,
+                &self.superkit_activation,
+                cancel,
+            ),
+        )
+        .await
     }
 
     /// Selection and worker preparation are optional and independently bounded.
