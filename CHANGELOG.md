@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Continue on a submission card returns work without confirming it and tells the work session
+  to wait for instructions instead of resubmitting unchanged work.
+
 ## 0.2.24 (2026-12-17)
 
 - Windows Setup lets you choose your OMP connection and chat model, even when OMP
