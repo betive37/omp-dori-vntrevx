@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Cataly is guided to select a managed workflow when opening work and to write
+  done checks for the exact artifacts, asking the owner only when a person must judge.
+
 ## 0.2.24 (2026-12-17)
 
 - Windows Setup lets you choose your OMP connection and chat model, even when OMP

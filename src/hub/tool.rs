@@ -108,6 +108,9 @@ const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (m
     evidence: the owner named it or a platform only it has, or the repository is listed for it), \
     workspace? (empty: for work on a worker without a Git checkout; give worker and omit cwd and worktree), \
     expires_hours? (worker-offline wait), message?: owner's word to bypass the session or worker cap), \
+    For checks, prefer reproducible commands that test the task's exact artifacts (PR number, branch, or commit), \
+    not broad date or author searches. Check any time bound against current UTC before opening. \
+    Use an owner check only when a person must judge the result. \
     work.status (key? for one work session, all? to include closed sessions; includes live state, last report and delivery doubt; \
     with key, its row lists workflows when that lane can activate them), \
     work.stop (key, message: the owner's request, reason?), work.submit (key, evidence?), \
@@ -116,9 +119,10 @@ const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (m
     work.clean (key, message: the owner's word; removes a closed session's kept worktree when only ignored files \
     such as build caches remain, deleting them with it), \
     work.send (key, text, id?, steer?, workflow?), work.read (key, count?), work.answer (key, dialog, answer). \
-    For authorized substantive work, choose a suitable managed workflow yourself when available. Use workflow on work.open \
-    to select the initial brief's mode or on work.send to select the mode for a new brief in an existing lane \
-    (choose from that lane's work.status workflows, and do not use steer). Use super for general work, super-plan for planning, \
+    For authorized substantive work, choose a suitable managed workflow yourself when available. Set workflow on the first \
+    work.open so the initial brief uses it. For a new brief in an existing lane, work.send with workflow waits for the \
+    current turn to end; choose from that lane's work.status workflows and do not use steer. \
+    Use super for general work, super-plan for planning, \
     super-run for an approved plan, super-research for deep investigation, super-graph for a task graph; \
     superstack for one-turn skill routing, orchestrate for subagent coordination, workflowz for eval workflows, \
     or jevify for bulk judging against a rubric. Omit workflow for ordinary conversation, look-only work or when unavailable. \
