@@ -73,6 +73,9 @@ pub(crate) struct FakeState {
     pub(crate) follow_ups: Vec<String>,
     /// Answer steering and follow-ups at all (false: the line is read and nothing comes back).
     pub(crate) answer_queued: bool,
+    /// Frames a prompt is answered with ahead of its reply, instead of its usual run: OMP can end
+    /// a run before the hub reads the reply to the prompt that started it.
+    pub(crate) before_reply: Vec<Value>,
 }
 
 pub(crate) struct Fake {
@@ -133,6 +136,7 @@ impl Fake {
             change_proof: true,
             refuse_model: false,
             goal_refusals: VecDeque::new(),
+            before_reply: Vec::new(),
         });
         fake.dir = Some(dir);
         fake
@@ -295,6 +299,7 @@ async fn run(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn answer(command: &Value, state: &Arc<Mutex<FakeState>>) -> Vec<Value> {
     let id = &command["id"];
     let kind = command["type"].as_str().unwrap_or_default();
@@ -325,6 +330,13 @@ fn answer(command: &Value, state: &Arc<Mutex<FakeState>>) -> Vec<Value> {
             vec![response(id, kind, data)]
         }
         "prompt" if !st.answer_prompts => Vec::new(),
+        "prompt" if !st.before_reply.is_empty() => {
+            let reply = response(id, kind, json!({}));
+            std::mem::take(&mut st.before_reply)
+                .into_iter()
+                .chain([reply])
+                .collect()
+        }
         "prompt" => {
             let text = command["message"].as_str().unwrap_or_default().to_string();
             if st.write_entries {
@@ -528,6 +540,7 @@ pub(crate) fn bridged(handle: &str) -> Arc<Links> {
         change_proof: true,
         refuse_model: false,
         goal_refusals: VecDeque::new(),
+        before_reply: Vec::new(),
         hold_states: false,
         held: Vec::new(),
         awaiting: false,

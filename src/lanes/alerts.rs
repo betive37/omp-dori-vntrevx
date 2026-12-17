@@ -197,9 +197,53 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// A run OMP ended for good on a model error. It has no last words to post, so without this
-    /// the owner's messages in its thread keep their receipt mark and no answer ever comes.
-    pub(super) async fn turn_failed(&self, key: &str, detail: &str) {
+    /// the owner's messages in its thread keep their receipt mark and no answer ever comes. The
+    /// owner's messages in its thread that the run took in (their hand-off names them in
+    /// `inputs`) are settled as failed: the receipt mark becomes the failed mark and the hand-off
+    /// is let go (`abandoned`), so a later look shows they went unanswered.
+    pub(super) async fn turn_failed(&self, key: &str, detail: &str, inputs: &[String]) {
         self.alert(key, TURN_FAILED, detail, true).await;
+        let Ok((rec, _)) = self.load(key).await else {
+            return;
+        };
+        let Some(thread) = rec.discord_thread().map(str::to_string) else {
+            return;
+        };
+        let relay = crate::relay::discord::intake::NAME;
+        let (target, room) = (key.to_string(), thread.clone());
+        let waiting = match self
+            .env
+            .store
+            .read(move |r| r.thread_requests_waiting(relay, &target, &room))
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                log::warn("failed requests not read", &[("lane", &key), ("error", &e)]);
+                return;
+            }
+        };
+        for h in waiting {
+            let tag = crate::relay::pipeline::tag(relay, &h.room, &h.message);
+            if !inputs.iter().any(|line| line.starts_with(&tag)) {
+                continue;
+            }
+            if let Err(e) = self.env.threads.failed(&h.room, &h.message).await {
+                log::warn("failed mark not set", &[("lane", &key), ("error", &e)]);
+            }
+            let settle = crate::store::relay::RelayWrite::Answer {
+                relay: relay.into(),
+                room: h.room,
+                message: h.message,
+                answer: "abandoned".into(),
+            };
+            if let Err(e) = self.env.store.relay(settle).await {
+                log::warn(
+                    "failed request not settled",
+                    &[("lane", &key), ("error", &e)],
+                );
+            }
+        }
     }
 
     pub(super) async fn alert_reopen_held(&self, key: &str, detail: &str, reply: &mut Reply) {
@@ -340,6 +384,10 @@ mod tests {
 
         fn category<'a>(&'a self, _: &'a str) -> BoxFut<'a, crate::lanes::Category> {
             Box::pin(std::future::ready(crate::lanes::Category::Known(None)))
+        }
+
+        fn failed<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFut<'a, Result<(), String>> {
+            Box::pin(std::future::ready(Ok(())))
         }
     }
 

@@ -762,9 +762,12 @@ struct State {
     quota_blocked: Option<String>,
     /// OMP refused a request at the cost cap and it was told, until a model answer comes after it.
     cost_capped: bool,
-    /// A run ended for good on a model error and it was told, until the next input or model
-    /// answer: a goal or background work that fails again on its own is told once.
-    turn_failed: bool,
+    /// Inputs written to OMP so far, counted before each write: a run's end, read on the event
+    /// task, always sees the inputs written before it, however soon after the write it comes.
+    inputs: u64,
+    /// The input count when a failed run was last told: a goal or background work failing again
+    /// with no input since is not told again. Cleared by a model answer.
+    failure_told: Option<u64>,
     spend_offers: VecDeque<i64>,
     cancelled_offers: VecDeque<String>,
     /// The fallback OMP moved to and the hub reported, until the requested model is back.
@@ -984,13 +987,14 @@ fn cut(text: &str) -> (String, bool) {
 /// How OMP and providers word a usage limit.
 const USAGE_LIMIT: [&str; 4] = ["usage limit", "quota", "limit reached", "limit exceeded"];
 
-/// Why a run OMP ended for good failed: its last assistant message stopped on an error (OMP's
-/// retries and fallbacks are over once the run ends), in OMP's words, masked and on one line. An
-/// interrupt or the cost cap ends it `aborted`, which is told elsewhere or not at all.
-fn run_failure(frame: &Value) -> Option<String> {
-    let last = frame
-        .get("messages")?
-        .as_array()?
+/// How a run OMP ended for good failed: its last assistant message stopped on an error (OMP's
+/// retries and fallbacks are over once the run ends). `.0` is OMP's error, masked and on one line;
+/// `.1` the lines starting with `[` of the run's user messages (at most [`FAILED_INPUT_LINES`]),
+/// where each hand-off names its request. An interrupt or the cost cap ends a run `aborted`,
+/// which is told elsewhere or not at all.
+fn run_failure(frame: &Value) -> Option<(String, Vec<String>)> {
+    let messages = frame.get("messages")?.as_array()?;
+    let last = messages
         .iter()
         .rev()
         .find(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))?;
@@ -1002,11 +1006,30 @@ fn run_failure(frame: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|m| !m.trim().is_empty())
         .unwrap_or("the model request failed");
-    Some(crate::jobs::event::one_line(
-        &crate::sys::secrets::mask(why),
-        crate::jobs::event::TEXT_MAX,
+    let inputs = messages
+        .iter()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .filter_map(dialogs::message_text)
+        .flat_map(|text| {
+            text.lines()
+                .filter(|line| line.starts_with('[') && line.len() <= FAILED_INPUT_LINE_MAX)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .take(FAILED_INPUT_LINES)
+        .collect();
+    Some((
+        crate::jobs::event::one_line(
+            &crate::sys::secrets::mask(why),
+            crate::jobs::event::TEXT_MAX,
+        ),
+        inputs,
     ))
 }
+
+/// The most input lines a failed run carries, and the longest kept.
+const FAILED_INPUT_LINES: usize = 64;
+const FAILED_INPUT_LINE_MAX: usize = 300;
 
 /// OMP's cost cap (`session.maxCost`): not a usage limit, and no fallback model lifts it.
 fn is_cost_cap(error: &Value) -> bool {
@@ -1352,16 +1375,14 @@ impl Session {
         } else {
             rpc::command("follow_up", &[("message", json!(text))])
         };
+        // Counted before the write: OMP may end the run it starts before the reply is read here.
+        inner.lock().inputs += 1;
         let (result, written) = inner.rpc.call_at(command, RESPONSE_TIMEOUT).await;
         match result {
             Ok(reply) if reply.success => {
-                let mut st = inner.lock();
                 if idle && !d.steer {
-                    st.wake_written = written;
+                    inner.lock().wake_written = written;
                 }
-                // New input can fail on its own: its failure is told again.
-                st.turn_failed = false;
-                drop(st);
                 DeliverOutcome::Delivered {
                     turn_started: idle && !d.steer,
                     written,
@@ -2146,11 +2167,11 @@ impl Inner {
         st.awaiting = awaiting;
         st.turn_done = (!will_continue).then(|| Self::terminal_requires_file(frame));
         if !will_continue
-            && !st.turn_failed
-            && let Some(message) = run_failure(frame)
+            && st.failure_told != Some(st.inputs)
+            && let Some((message, inputs)) = run_failure(frame)
         {
-            st.turn_failed = true;
-            self.emit(&mut st, SessionEvent::TurnFailed { message });
+            st.failure_told = Some(st.inputs);
+            self.emit(&mut st, SessionEvent::TurnFailed { message, inputs });
         }
         self.emit(
             &mut st,
@@ -2273,7 +2294,7 @@ impl Inner {
         if answered {
             let mut st = self.lock();
             st.cost_capped = false;
-            st.turn_failed = false;
+            st.failure_told = None;
         }
         let Some(text) = dialogs::message_text(message).filter(|t| !t.trim().is_empty()) else {
             return;
@@ -3571,7 +3592,7 @@ mod tests {
         events: &mut broadcast::Receiver<(u64, SessionEvent)>,
         frames: Vec<Value>,
         turns: usize,
-    ) -> Vec<String> {
+    ) -> Vec<(String, Vec<String>)> {
         for frame in frames {
             fake.push(frame);
         }
@@ -3583,7 +3604,7 @@ mod tests {
                 .unwrap();
             match event {
                 SessionEvent::TurnEnded { .. } => ended += 1,
-                SessionEvent::TurnFailed { message } => failed.push(message),
+                SessionEvent::TurnFailed { message, inputs } => failed.push((message, inputs)),
                 _ => {}
             }
         }
@@ -3642,13 +3663,68 @@ mod tests {
             )
             .await,
         );
+        let told: Vec<&str> = failed.iter().map(|(m, _)| m.as_str()).collect();
         assert_eq!(
-            failed,
+            told,
             [
                 "Provider finish_reason: content_filter",
                 "the model request failed",
                 "after new input"
             ]
+        );
+    }
+
+    /// A failed run that OMP ends before the hub reads the reply to the prompt that started it is
+    /// still told, though the failure before it was told and no answer came between: the input
+    /// was counted before its write. It names the requests of its user messages.
+    #[tokio::test]
+    async fn a_run_failing_before_its_prompt_reply_is_told() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let mut events = session.subscribe();
+        let failing = |text: &str| {
+            json!({"type": "agent_end", "isTerminal": true, "messages": [
+                {"role": "user", "content": [{"type": "text", "text": text}]},
+                {"role": "assistant", "content": [], "stopReason": "error",
+                 "errorMessage": "Provider finish_reason: content_filter"}]})
+        };
+        let first = read(
+            &fake,
+            &mut events,
+            vec![failing("[cataly:a] from owner\n[r 1/2] hi")],
+            1,
+        )
+        .await;
+        assert_eq!(first.len(), 1, "{first:?}");
+        fake.set(|s| {
+            s.before_reply = vec![
+                json!({"type": "agent_start"}),
+                failing("[cataly:b] from owner\n[r 1/3] request from the owner\n> words"),
+            ];
+        });
+        let outcome = session
+            .deliver(Delivery {
+                expected_session: fake.session_id(),
+                text: "the next request".into(),
+                timing: Timing::Any,
+                steer: false,
+                fresh: false,
+            })
+            .await;
+        assert!(
+            matches!(outcome, DeliverOutcome::Delivered { .. }),
+            "{outcome:?}"
+        );
+        let second = read(&fake, &mut events, Vec::new(), 1).await;
+        assert_eq!(
+            second,
+            [(
+                "Provider finish_reason: content_filter".to_string(),
+                vec![
+                    "[cataly:b] from owner".to_string(),
+                    "[r 1/3] request from the owner".to_string()
+                ]
+            )]
         );
     }
 

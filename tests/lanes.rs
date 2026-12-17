@@ -1208,18 +1208,35 @@ fn a_cost_capped_work_session_alerts_once_until_the_model_answers_again() {
 }
 
 /// A work session whose run ends for good on a model error (a provider's content filter) has no
-/// last words to post, so the owner hears it as an urgent alert with OMP's error instead of an
-/// unanswered message; a new message that fails again is told again.
+/// last words to post. The owner's message in its thread that the run took in gets an urgent alert
+/// in the thread with OMP's error, its receipt mark becomes the failed mark and its hand-off is
+/// let go; a new message that fails again is told again.
 #[test]
-fn a_run_ending_on_a_model_error_alerts_for_each_failed_message() {
-    let (mut hub, _) = lane_hub("");
+fn a_run_ending_on_a_model_error_settles_the_owners_message_as_failed() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) = lane_hub("");
+    let token = hub.private_file("token", "fake-token");
+    fake.channel(CH, 0, None);
+    fake.thread(THREAD, CH);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!("{config}{}", fake.config(&token, OWNER, &[CH])));
     hub.fixture("omp", "fail", Some("FILTERED"));
     start(&mut hub);
     open(
         &hub,
         "filtered",
-        &json!({ "brief": "FILTERED: do the work." }),
+        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
     );
+    hub.until(WAIT, || {
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
+    });
+    let id = 700_000_000_000_000_021_u64;
+    fake.say(FakeDiscord::message(
+        THREAD,
+        id,
+        OWNER,
+        "FILTERED: check this",
+    ));
     let failed = |hub: &TestHub| alerts_of(hub, "filtered", "turn failed");
     hub.until(WAIT, || (failed(&hub).len() == 1).then_some(()));
     let first = failed(&hub);
@@ -1227,6 +1244,34 @@ fn a_run_ending_on_a_model_error_alerts_for_each_failed_message() {
     for said in ["모델 오류", "content_filter"] {
         assert!(first[0].0.contains(said), "{said}: {first:?}");
     }
+    // The thread gets the alert, and the message's receipt ends as failed.
+    hub.until(WAIT, || {
+        fake.bot_messages(THREAD)
+            .iter()
+            .any(|m| {
+                m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("모델 오류"))
+            })
+            .then_some(())
+    });
+    let mark = |emoji: &str| format!("/messages/{id}/reactions/{emoji}/@me");
+    hub.until(WAIT, || {
+        (!fake.calls("DELETE", &mark("%E2%8F%B3")).is_empty()).then_some(())
+    });
+    assert_eq!(fake.calls("PUT", &mark("%E2%9A%A0%EF%B8%8F")).len(), 1);
+    assert!(
+        fake.calls("PUT", &mark("%E2%9C%85")).is_empty(),
+        "never marked done"
+    );
+    let answer: String = recovery::db(&hub)
+        .query_row(
+            "SELECT answer FROM handoffs WHERE message = ?1",
+            [id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(answer, "abandoned");
     lane(
         &hub,
         "send",

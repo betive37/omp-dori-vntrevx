@@ -61,7 +61,8 @@
 #                               with omp-data/fail (a text) a message containing that text ends its
 #                               run for good on a model error, as a provider's content filter does:
 #                               an answerless assistant message with stopReason error and its
-#                               errorMessage, agent_end, an error prompt_result and session_settled;
+#                               errorMessage, agent_end with the run's user message and the error,
+#                               an error prompt_result and session_settled;
 #                               with omp-data/cost-cap (a text) a message containing that text
 #                               reaches the cost cap during its run, as stock OMP 19.4 does: its
 #                               user entry, agent_start, the cost-gate error notice, an answerless
@@ -292,7 +293,7 @@ turn() {
         err=$(printf '{"role":"assistant","content":[],"stopReason":"error","errorMessage":"Provider finish_reason: content_filter","timestamp":%s,"responseId":"%s-fail-%s"}' "$$" "$$" "$2")
         printf '{"type":"message","id":"%s-fail-%s","message":%s}\n' "$$" "$2" "$err" >> "$file"
         printf '{"type":"message_end","message":%s}\n' "$err"
-        printf '{"type":"agent_end","messages":[%s],"isTerminal":true}\n' "$err"
+        printf '{"type":"agent_end","messages":[{"role":"user","content":[{"type":"text","text":%s}]},%s],"isTerminal":true}\n' "$msg" "$err"
         printf '{"type":"prompt_result","id":"%s","agentInvoked":true,"status":"error","error":{"message":"Provider finish_reason: content_filter","retryable":false},"sessionSettled":true}\n' "$2"
         echo '{"type":"session_settled"}'
         return

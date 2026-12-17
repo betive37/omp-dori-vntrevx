@@ -4,7 +4,8 @@
 
 - A work session whose turn ends on a model error, such as a provider's content filter,
   now says so in its thread with the error, instead of leaving your message unanswered.
-  Each new message that fails is reported again.
+  The messages that turn took in show ⚠️ instead of ⏳. Each new message that fails is
+  reported again.
 
 ## 0.2.24 (2026-12-17)
 

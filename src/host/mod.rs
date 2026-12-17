@@ -404,10 +404,12 @@ pub(crate) enum SessionEvent {
     },
     /// A run OMP ended for good on a model error (its last assistant message stopped with `error`,
     /// after OMP's own retries and fallbacks): nothing answered the input it took in. `message` is
-    /// OMP's error, masked, on one line. Once until the next input or model answer, so a goal or
-    /// background work that fails again by itself is told once.
+    /// OMP's error, masked, on one line; `inputs` the lines of the run's user messages that start
+    /// with `[`, where each hand-off names its request. Once per input written: a goal or
+    /// background work that fails again with no input since is not told again.
     TurnFailed {
         message: String,
+        inputs: Vec<String>,
     },
     /// The session is faulted or fenced; nothing more is delivered.
     Fault {
