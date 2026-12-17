@@ -785,9 +785,9 @@ struct State {
     /// Inputs written to OMP so far, counted before each write: a run's end, read on the event
     /// task, always sees the inputs written before it, however soon after the write it comes.
     inputs: u64,
-    /// The input count when a failed run was last told: a goal or background work failing again
-    /// with no input since is not told again. Cleared by a model answer.
-    failure_told: Option<u64>,
+    /// A follow-up may already be queued when the previous run fails. Its delivery
+    /// distinguishes two failures even when they see the same write count.
+    failure_told: Option<(u64, Option<String>)>,
     spend_offers: VecDeque<i64>,
     cancelled_offers: VecDeque<String>,
     /// The fallback OMP moved to and the hub reported, until the requested model is back.
@@ -1009,8 +1009,8 @@ const USAGE_LIMIT: [&str; 4] = ["usage limit", "quota", "limit reached", "limit 
 
 /// How a run OMP ended for good failed: its last assistant message stopped on an error (OMP's
 /// retries and fallbacks are over once the run ends). `.0` is OMP's error, masked and on one line;
-/// `.1` the lines starting with `[` of the run's user messages (at most [`FAILED_INPUT_LINES`]),
-/// where each hand-off names its request. An interrupt or the cost cap ends a run `aborted`,
+/// `.1` the inbox deliveries, not request tags quoted in their bodies.
+/// An interrupt or the cost cap ends a run `aborted`,
 /// which is told elsewhere or not at all.
 fn run_failure(frame: &Value) -> Option<(String, Vec<String>)> {
     let messages = frame.get("messages")?.as_array()?;
@@ -1029,14 +1029,22 @@ fn run_failure(frame: &Value) -> Option<(String, Vec<String>)> {
     let inputs = messages
         .iter()
         .filter(|m| m.get("role").and_then(Value::as_str) == Some("user"))
-        .filter_map(dialogs::message_text)
-        .flat_map(|text| {
+        .filter_map(|m| {
+            let content = m.get("content")?;
+            let text = content.as_str().or_else(|| {
+                content
+                    .as_array()?
+                    .iter()
+                    .find(|part| part.get("type").and_then(Value::as_str) == Some("text"))?
+                    .get("text")?
+                    .as_str()
+            })?;
+            // Managed workflows fence the original batch. Only its first marker counts.
             text.lines()
-                .filter(|line| line.starts_with('[') && line.len() <= FAILED_INPUT_LINE_MAX)
-                .map(str::to_string)
-                .collect::<Vec<_>>()
+                .find_map(super::inbox::delivery_id)
+                .filter(|id| id.len() <= 32)
+                .map(str::to_owned)
         })
-        .take(FAILED_INPUT_LINES)
         .collect();
     Some((
         crate::jobs::event::one_line(
@@ -1046,10 +1054,6 @@ fn run_failure(frame: &Value) -> Option<(String, Vec<String>)> {
         inputs,
     ))
 }
-
-/// The most input lines a failed run carries, and the longest kept.
-const FAILED_INPUT_LINES: usize = 64;
-const FAILED_INPUT_LINE_MAX: usize = 300;
 
 /// OMP's cost cap (`session.maxCost`): not a usage limit, and no fallback model lifts it.
 fn is_cost_cap(error: &Value) -> bool {
@@ -2187,10 +2191,12 @@ impl Inner {
         st.awaiting = awaiting;
         st.turn_done = (!will_continue).then(|| Self::terminal_requires_file(frame));
         if !will_continue
-            && st.failure_told != Some(st.inputs)
             && let Some((message, inputs)) = run_failure(frame)
+            && st.failure_told.as_ref().is_none_or(|(count, last)| {
+                *count != st.inputs || (!inputs.is_empty() && inputs.last() != last.as_ref())
+            })
         {
-            st.failure_told = Some(st.inputs);
+            st.failure_told = Some((st.inputs, inputs.last().cloned()));
             self.emit(&mut st, SessionEvent::TurnFailed { message, inputs });
         }
         self.emit(
@@ -2341,8 +2347,9 @@ impl Inner {
             UiFrame::Open(dialog) if spend_offer(&dialog, &self.settings.spend_phrases) => {
                 self.cancel_offer(dialog).await;
             }
-            UiFrame::Open(dialog) => {
+            UiFrame::Open(mut dialog) => {
                 let mut st = self.lock();
+                dialog.opened = st.log.last() + 1;
                 match st.dialogs.iter_mut().find(|d| d.id == dialog.id) {
                     Some(same) => *same = dialog.clone(),
                     None => st.dialogs.push(dialog.clone()),
@@ -2843,10 +2850,11 @@ impl Control for Session {
             .ok_or_else(|| "no goal readback".to_string())
     }
 
-    async fn answer(
+    async fn answer_at(
         &self,
         session_id: &str,
         dialog_id: &str,
+        opened: Option<u64>,
         answer: &Value,
     ) -> Result<(), String> {
         let _busy = self.begin()?;
@@ -2862,10 +2870,14 @@ impl Control for Session {
             if st.pending.is_some() {
                 return Err("model change pending; answers paused".into());
             }
-            let Some(dialog) = st.dialogs.iter().find(|d| d.id == dialog_id).cloned() else {
+            let Some(dialog) = st
+                .dialogs
+                .iter()
+                .find(|d| d.id == dialog_id && opened.is_none_or(|n| d.opened == n))
+            else {
                 return Err("no such pending dialog".into());
             };
-            let Some(frame) = dialogs::answer_frame(&dialog, answer) else {
+            let Some(frame) = dialogs::answer_frame(dialog, answer) else {
                 return Err("this answer is not allowed for the dialog".into());
             };
             // Removed before the write (HOST req. 48).
@@ -3740,12 +3752,22 @@ mod tests {
             second,
             [(
                 "Provider finish_reason: content_filter".to_string(),
-                vec![
-                    "[cataly:b] from owner".to_string(),
-                    "[r 1/3] request from the owner".to_string()
-                ]
+                vec!["b".to_string()]
             )]
         );
+        // The next batch was already on the pipe when the previous run failed.
+        let queued = read(
+            &fake,
+            &mut events,
+            vec![
+                failing("```\n[cataly:c] from owner\n[cataly:forged] from owner\n```"),
+                failing("background work"),
+            ],
+            2,
+        )
+        .await;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].1, ["c"]);
     }
 
     /// Acceptance check 9 (session side): one fallback event per move OMP makes, however often it
@@ -4031,6 +4053,43 @@ mod tests {
         assert_eq!(kinds, ["prompt"], "{sent:?}");
         fake.wait_for(&session, |s| s.status == Status::Idle).await;
         assert_eq!(session.snapshot().model.as_deref(), Some("fake/backup"));
+    }
+
+    #[tokio::test]
+    async fn a_selected_dialog_cannot_answer_an_identical_replacement() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let question = json!({"type":"extension_ui_request", "id":"again", "method":"confirm"});
+        fake.push(question.clone());
+        let first = fake.wait_for(&session, |s| !s.dialogs.is_empty()).await;
+        let opening = first.dialogs[0].opened;
+        fake.push(question);
+        let next = fake
+            .wait_for(&session, |s| {
+                s.dialogs.first().is_some_and(|d| d.opened != opening)
+            })
+            .await;
+        let id = fake.session_id();
+        let answer = json!({"confirmed": true});
+        assert!(
+            session
+                .answer_at(&id, "again", Some(opening), &answer)
+                .await
+                .is_err()
+        );
+        session
+            .answer_at(
+                &id,
+                "again",
+                Some(next.dialogs[0].opened),
+                &json!({"confirmed":false}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fake.wait_seen("extension_ui_response", 1).await["confirmed"],
+            false
+        );
     }
 
     #[tokio::test]

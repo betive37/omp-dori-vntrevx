@@ -127,7 +127,9 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     room. `progress: true` posts a nonfinal progress answer and leaves the obligation owed.
     Omitting `progress` or setting it to false makes the answer final; the obligation is settled
     only once the final answer is posted in full. Progress and final answers remain distinct
-    across retries and restarts. The first answer is stored in the outbox and posted like an
+    across retries and restarts. Starting the final reply supersedes any unsent progress
+    for that request. Progress cannot renew an expired owner authorization.
+    The first answer is stored in the outbox and posted like an
     automatic answer (rules 24-28, the thread rule of 25), at once; the call reports
     whether it was posted. The same text and kind again (a retry) posts nothing already delivered
     and says so; a retry naming
@@ -260,6 +262,9 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     happens once: a failed step is logged once per run and never retried (a failed check mark
     leaves the hourglass), and after a restart a replacement not recorded for an answer posted within
     the last 30 minutes is made then, both steps (adding the check mark again changes nothing).
+    A terminal model error in a headless lane is not a successful answer: for each still-waiting
+    owner message in its own thread consumed by that run, record the failure before adding
+    a warning and removing the hourglass. Never overwrite a newer settlement.
 31. Sessions may add or remove the bot's own reaction with any emoji on a message in an allowed
     channel; emoji are URL-encoded in the reaction route. Adding a reaction to an owner request
     counts as its read mark.
@@ -450,6 +455,8 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
 
 77. A lane's question goes only to that lane's own bound Discord thread or channel, never to the
     lead's. A lane without a Discord binding asks locally only.
+    A card answer is bound to the work session and the exact opening of its question.
+    Reusing a dialog ID does not make an old card valid.
 78. The lead's question goes to the lead's configured home channel if exactly one is configured;
     discovered or followed channels are never defaults; with several candidates it stays local.
 79. The owner may switch Discord questions off per session, or pin a session to a specific channel.

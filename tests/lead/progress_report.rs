@@ -10,11 +10,8 @@ const OWNER: &str = "400000000000000001";
 const CH: &str = "600000000000000001";
 const WAIT: Duration = Duration::from_secs(30);
 
-#[test]
-#[allow(clippy::too_many_lines)]
-fn progress_report_keeps_request_authority_until_final_post() {
-    let fake = FakeDiscord::start();
-    let mut hub = TestHub::new("");
+fn configured_hub(fake: &FakeDiscord, answers: &str) -> TestHub {
+    let hub = TestHub::new("");
     let omp = hub.install_fake("omp");
     for fixture in ["rpc", "turns"] {
         hub.fixture("omp", fixture, Some(""));
@@ -24,36 +21,55 @@ fn progress_report_keeps_request_authority_until_final_post() {
     let token = hub.private_file("token", "fake-token");
     fake.channel(CH, 0, None);
     hub.write_config(&format!(
-        "[omp]\npath = \"{}\"\n[lead]\nanswers = \"tool\"\nmodel = \"fake/primary\"\ncwd = \"{}\"\n{}",
+        "[omp]\npath = \"{}\"\n[lead]\nanswers = \"{answers}\"\nmodel = \"fake/primary\"\ncwd = \"{}\"\n{}",
         omp.display(), work.display(), fake.config(&token, OWNER, &[CH])
     ));
+    hub
+}
+
+fn start(hub: &mut TestHub) {
     hub.start();
     hub.until(WAIT, || {
         let status = hub.json(&["status", "discord", "--json"]);
         let lead = hub.json(&["chat", "status", "--json"]);
         (status["healthy"] == true && lead["phase"] == "live").then_some(())
     });
+}
+
+fn message_id() -> u64 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis();
-    let id = (u64::try_from(now).unwrap() - 1_420_070_400_000 - 100) << 22;
-    let message = id.to_string();
-    let reference = format!("discord:{CH}/{message}");
-    fake.say(FakeDiscord::message(CH, id, OWNER, "수퍼킷 꺼 줘."));
-    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    (u64::try_from(now).unwrap() - 1_420_070_400_000 - 100) << 22
+}
+
+fn delivered(hub: &TestHub, db: &rusqlite::Connection, message: &str) {
     hub.until(WAIT, || {
         db.query_row(
             "SELECT EXISTS (SELECT 1 FROM handoffs h JOIN receipts r \
              ON (r.target, r.request_id) = (h.target, h.request_id) \
              JOIN inbox i ON i.id = r.inbox_id WHERE h.relay = 'discord' \
              AND h.message = ?1 AND i.state = 'delivered')",
-            [&message],
+            [message],
             |r| r.get::<_, bool>(0),
         )
         .unwrap()
         .then_some(())
     });
+}
+
+#[test]
+fn progress_report_keeps_request_authority_until_final_post() {
+    let fake = FakeDiscord::start();
+    let mut hub = configured_hub(&fake, "tool");
+    start(&mut hub);
+    let id = message_id();
+    let message = id.to_string();
+    let reference = format!("discord:{CH}/{message}");
+    fake.say(FakeDiscord::message(CH, id, OWNER, "수퍼킷 꺼 줘."));
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    delivered(&hub, &db, &message);
     let settled = || -> bool {
         db.query_row(
             "SELECT settled_ms IS NOT NULL FROM owed_replies WHERE relay = 'discord' AND room = ?1 AND message = ?2",
@@ -76,10 +92,6 @@ fn progress_report_keeps_request_authority_until_final_post() {
         "I will check the setting."
     );
     assert!(!settled(), "a progress post is not a final answer");
-    db.execute(
-        "UPDATE owed_replies SET admitted_ms = admitted_ms - 1860000 WHERE relay = 'discord' AND room = ?1 AND message = ?2",
-        [CH, &message],
-    ).unwrap();
     let notice = lead.call("bridge.stop", &json!({"answered": false}));
     assert!(
         notice["context"]
@@ -96,12 +108,7 @@ fn progress_report_keeps_request_authority_until_final_post() {
 
     drop(lead);
     assert!(hub.stop().success());
-    hub.start();
-    hub.until(WAIT, || {
-        let status = hub.json(&["status", "discord", "--json"]);
-        let lead = hub.json(&["chat", "status", "--json"]);
-        (status["healthy"] == true && lead["phase"] == "live").then_some(())
-    });
+    start(&mut hub);
     assert!(!settled(), "the unfinished request survives a restart");
     let (mut lead, _) = LeadBridge::connect(&hub);
     let (result, error) = lead.tool(&progress);
@@ -135,11 +142,16 @@ fn progress_report_keeps_request_authority_until_final_post() {
         (status["session"]["status"] == "idle" && status["session"]["input_blocked"] == false)
             .then_some(())
     });
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis();
-    let blocked_id = (u64::try_from(now).unwrap() - 1_420_070_400_000) << 22;
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn progress_then_identical_blocker_posts_a_distinct_final() {
+    let fake = FakeDiscord::start();
+    let mut hub = configured_hub(&fake, "tool");
+    start(&mut hub);
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    let blocked_id = message_id();
     let blocked_message = blocked_id.to_string();
     fake.say(FakeDiscord::message(
         CH,
@@ -147,19 +159,9 @@ fn progress_report_keeps_request_authority_until_final_post() {
         OWNER,
         "Please check another task.",
     ));
-    hub.until(WAIT, || {
-        db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM handoffs h JOIN receipts r \
-             ON (r.target, r.request_id) = (h.target, h.request_id) \
-             JOIN inbox i ON i.id = r.inbox_id WHERE h.relay = 'discord' \
-             AND h.message = ?1 AND i.state = 'delivered')",
-            [&blocked_message],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap()
-        .then_some(())
-    });
+    delivered(&hub, &db, &blocked_message);
     let blocked_ref = format!("discord:{CH}/{blocked_message}");
+    let (mut lead, _) = LeadBridge::connect(&hub);
     let (result, error) = lead.tool(&json!({
         "op":"answer", "message":blocked_ref,
         "text":"Blocked: the service is unavailable.", "progress":true
@@ -175,9 +177,88 @@ fn progress_report_keeps_request_authority_until_final_post() {
         [CH, &blocked_message], |r| r.get(0),
     ).unwrap();
     assert!(blocked_settled);
-    assert_eq!(
-        fake.bot_messages(CH).last().unwrap()["content"],
-        "Blocked: the service is unavailable."
+    let posts = fake.bot_messages(CH);
+    assert_eq!(posts.len(), 2, "{posts:?}");
+    for post in posts {
+        assert_eq!(post["content"], "Blocked: the service is unavailable.");
+    }
+    assert!(hub.stop().success());
+}
+
+/// The default answer mode reads an interrupted journal as Cut. A second request in
+/// the same turn proves that the restarted hub read that boundary, not just the outbox.
+#[test]
+fn interrupted_progress_retries_after_restart_and_only_final_settles() {
+    let fake = FakeDiscord::start();
+    let mut hub = configured_hub(&fake, "final");
+    hub.fixture("omp", "hold", Some("unfinished"));
+    hub.fixture("omp", "hold-busy", Some(""));
+    start(&mut hub);
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    let id = message_id();
+    let message = id.to_string();
+    let other = (id + 1).to_string();
+    fake.say(FakeDiscord::message(CH, id, OWNER, "unfinished"));
+    delivered(&hub, &db, &message);
+    fake.say(FakeDiscord::message(CH, id + 1, OWNER, "another request"));
+    delivered(&hub, &db, &other);
+    let reference = format!("discord:{CH}/{message}");
+    let progress = json!({
+        "op":"answer", "message":reference, "text":"Checking the log.", "progress":true
+    });
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    fake.script_in(CH, &[400; 64]);
+    let (result, error) = lead.tool(&progress);
+    assert!(error && result.contains("0 of 1"), "{result}");
+    drop(lead);
+    assert!(hub.stop().success());
+    fake.unscript_in(CH);
+    for fixture in ["hold", "hold-busy", "busy"] {
+        hub.fixture("omp", fixture, None);
+    }
+    // Do not contend with the live hub's single writer. Store maintenance is exercised
+    // separately with the real retention clock advanced in the store test.
+    db.execute_batch(
+        "UPDATE owed_replies SET admitted_ms = 1;
+         UPDATE handoffs SET created_ms = 1, updated_ms = 1;",
+    )
+    .unwrap();
+    start(&mut hub);
+    let answer = |m: &str| -> String {
+        db.query_row(
+            "SELECT answer FROM handoffs WHERE relay = 'discord' AND room = ?1 AND message = ?2",
+            [CH, m],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    hub.until(WAIT, || (answer(&other) == "abandoned").then_some(()));
+    assert_eq!(answer(&message), "waiting");
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let notice = lead.call("bridge.stop", &json!({"answered": false}));
+    let context = notice["context"].as_str().unwrap();
+    assert!(
+        context.contains(&message) && !context.contains(&other),
+        "{notice}"
     );
+    let (result, error) = lead.tool(&progress);
+    assert!(!error && result.contains("already posted"), "{result}");
+    let done = json!({"op":"answer", "message":reference, "text":"The log is clean."});
+    for _ in 0..2 {
+        let (result, error) = lead.tool(&done);
+        assert!(!error, "{result}");
+    }
+    assert_eq!(answer(&message), "posted");
+    let (result, error) = lead.tool(&json!({
+        "op":"answer", "message":reference, "text":"Still checking.", "progress":true
+    }));
+    assert!(error && result.contains("already posted"), "{result}");
+    let notice = lead.call("bridge.stop", &json!({"answered": false}));
+    assert!(notice["context"].is_null(), "{notice}");
+    let posts = fake.bot_messages(CH);
+    assert_eq!(posts.len(), 2, "{posts:?}");
+    assert_eq!(posts[0]["content"], "Checking the log.");
+    assert_eq!(posts[1]["content"], "The log is clean.");
+    assert_eq!(posts[1]["message_reference"]["message_id"], message);
     assert!(hub.stop().success());
 }

@@ -15,7 +15,7 @@ pub(crate) struct Spec {
     pub(crate) summary: &'static str,
 }
 
-pub(crate) const COMMANDS: [Spec; 44] = [
+pub(crate) const COMMANDS: [Spec; 45] = [
     Spec {
         path: &["work", "interrupt"],
         args: &["key"],
@@ -290,6 +290,14 @@ pub(crate) const COMMANDS: [Spec; 44] = [
         flags: &["--json"],
         values: &["--after"],
         summary: "show Cataly's recent chat events after a sequence number",
+    },
+    Spec {
+        path: &["relay", "release"],
+        args: &["relay:room/message"],
+        flags: &["--json"],
+        values: &[],
+        summary: "give up one failed hand-off without resending it and release its room; \
+                  use the exact reference from cataly status discord, telegram or slack",
     },
     Spec {
         path: &["discord", "reset"],

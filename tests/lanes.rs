@@ -1264,14 +1264,16 @@ fn a_run_ending_on_a_model_error_settles_the_owners_message_as_failed() {
         fake.calls("PUT", &mark("%E2%9C%85")).is_empty(),
         "never marked done"
     );
-    let answer: String = recovery::db(&hub)
-        .query_row(
-            "SELECT answer FROM handoffs WHERE message = ?1",
-            [id.to_string()],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(answer, "abandoned");
+    hub.until(WAIT, || {
+        recovery::db(&hub)
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM handoffs WHERE message = ?1 AND answer = 'abandoned')",
+                [id.to_string()],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+            .then_some(())
+    });
     lane(
         &hub,
         "send",

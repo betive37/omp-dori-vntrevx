@@ -1378,7 +1378,7 @@ impl<T: Runtime> Socket<T> {
                     .relay(RelayWrite::Hold {
                         relay: NAME.into(),
                         room: p.room.clone(),
-                        reason: Some(reason.clone()),
+                        reason: reason.clone(),
                     })
                     .await
                     .map_err(|e| e.to_string())?;

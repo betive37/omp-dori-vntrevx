@@ -30,7 +30,7 @@ pub(crate) const LOCAL_PREPARE_LIMIT: Duration =
 /// Workers can also need to download the pinned release.
 pub(crate) const WORKER_PREPARE_LIMIT: Duration = Duration::from_secs(20);
 
-/// Marks verification of a downloaded release, not a check or download from GitHub.
+/// From completed asset download through verification, final tag recheck and activation.
 #[derive(Clone)]
 pub(crate) struct Activation(watch::Sender<bool>);
 
@@ -253,6 +253,8 @@ pub(crate) async fn run(
     activation: Activation,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), String> {
+    // A supervised restart must not inherit an interrupted verification.
+    activation.finished();
     let root = state.join("superkit");
     loop {
         if *stop.borrow() {

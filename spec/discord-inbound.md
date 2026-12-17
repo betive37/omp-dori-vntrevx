@@ -283,6 +283,9 @@ operator who configures the daemon (in practice the same person).
     message counts as handled and is never sent again. The conversation is not held: nothing is
     posted in it and its later messages go on. The lead is told once which message is in doubt,
     before its queue item is removed.
+    A failed hand-off is different: the owner may explicitly give up the queued failed
+    message by relay, room and message ID. Check the current hold and message together,
+    retain the failed receipt, and resume the room without replaying the failed message.
 51. An entry with the same channel and message ID but a different envelope hash is a conflict:
     the conversation is held and reported, never silently resent.
 52. Delivered records are kept for 7 days or until the read position has passed the message and

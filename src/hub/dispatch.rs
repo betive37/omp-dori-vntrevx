@@ -167,6 +167,11 @@ const METHODS: &[Method] = &[
         mutating: false,
     },
     Method {
+        name: method::RELAY_RELEASE,
+        needs: Needs::Owner,
+        mutating: true,
+    },
+    Method {
         name: method::DISCORD_RESET,
         needs: Needs::Owner,
         mutating: true,
@@ -422,6 +427,7 @@ async fn handle(hub: &Hub, name: &str, raw: Value, caller: &Authority) -> Result
             prs: hub.jobs.pr_list().await?,
         }),
         chat if chat.starts_with("lead.") => lead_method(hub, chat, raw, caller).await,
+        method::RELAY_RELEASE => release_failed(hub, &raw).await,
         relay
             if relay.starts_with("discord.")
                 || relay.starts_with("telegram.")
@@ -809,6 +815,46 @@ async fn lead_method(
     }
 }
 
+/// Unlike the lead's `relay.recover`, only an owner can give up a failed message.
+async fn release_failed(hub: &Hub, raw: &Value) -> Result<Value, Failure> {
+    use crate::store::relay::{RelayDone, RelayWrite};
+    let (relay, room, message) = raw
+        .get("message")
+        .and_then(Value::as_str)
+        .and_then(super::owner::cited)
+        .ok_or_else(|| Failure {
+            code: code::BAD_REQUEST,
+            message: "name the failed message as <relay>:<room>/<message>".into(),
+        })?;
+    let shared = match relay {
+        "discord" => &hub.discord,
+        "telegram" => &hub.telegram,
+        "slack" => &hub.slack,
+        _ => return Err(refused("unknown relay".into())),
+    };
+    let done = hub
+        .store
+        .relay(RelayWrite::ReleaseFailed {
+            relay: relay.into(),
+            room: room.into(),
+            message: message.into(),
+        })
+        .await?;
+    if done != RelayDone::FailedReleased(true) {
+        return Err(refused(format!(
+            "No matching hold for a queued failed hand-off. Nothing changed; check `cataly status {relay}`."
+        )));
+    }
+    crate::log::info(
+        "failed hand-off given up by the owner",
+        &[("relay", &relay), ("room", &room), ("message", &message)],
+    );
+    shared.kick.notify_one();
+    Ok(Value::String(format!(
+        "Released {relay}:{room}; message {message} will not be sent again."
+    )))
+}
+
 /// The relay reset of intake state bound to another account or owner, and `slack.upload`.
 async fn relay_method(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure> {
     use crate::store::relay::RelayWrite;
@@ -845,13 +891,25 @@ async fn relay_status(
     shared: &crate::relay::intake::Shared,
 ) -> Result<Value, Failure> {
     let since = crate::sys::now_ms() - crate::store::relay::OWED_WINDOW_MS;
-    let (counts, positions, owed) = hub
+    let (counts, positions, owed, held) = hub
         .store
         .read(move |s| {
+            let positions = s.positions(relay)?;
+            let mut held = Vec::new();
+            for p in &positions {
+                if let Some(why) = &p.held {
+                    held.push(if let Some(message) = s.failed_hold(relay, &p.room, why)? {
+                        serde_json::json!({"room": p.room, "reason": why, "failed_message": message})
+                    } else {
+                        serde_json::json!({"room": p.room, "reason": why})
+                    });
+                }
+            }
             Ok((
                 s.relay_counts(relay, since)?,
-                s.positions(relay)?,
+                positions,
                 s.owed(relay, since)?,
+                held,
             ))
         })
         .await
@@ -859,14 +917,6 @@ async fn relay_status(
             code: code::INTERNAL,
             message: e.to_string(),
         })?;
-    let held: Vec<Value> = positions
-        .iter()
-        .filter_map(|p| {
-            p.held
-                .as_ref()
-                .map(|why| serde_json::json!({"room": p.room, "reason": why}))
-        })
-        .collect();
     let rooms: Vec<Value> = positions
         .iter()
         .map(|p| serde_json::json!({"room": p.room, "position": p.position.to_string(), "parent": p.parent}))

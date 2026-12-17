@@ -666,15 +666,13 @@ impl Reads {
     ) -> rusqlite::Result<Vec<OwedOpen>> {
         let mut stmt = self.0.prepare(&format!(
             "SELECT o.relay, o.room, o.message, o.admitted_ms, o.text FROM owed_replies o \
-             WHERE o.settled_ms IS NULL AND (o.admitted_ms >= ?1 OR EXISTS \
-             (SELECT 1 FROM outbox_parts p WHERE p.relay = o.relay AND p.room = o.room \
-              AND substr(p.source, 1, length(o.message || ?4)) = o.message || ?4)) \
-             AND (?2 IS NULL OR o.reminders < ?2) AND EXISTS (SELECT 1 FROM handoffs h \
-             WHERE h.relay = o.relay AND h.room = o.room AND h.message = o.message \
-             AND h.state IN ('handed', 'delivered') AND (h.answer = 'waiting' OR \
-             (h.answer = 'abandoned' AND EXISTS (SELECT 1 FROM outbox_parts p \
-             WHERE p.relay = h.relay AND p.room = h.room \
-             AND substr(p.source, 1, length(h.message || ?4)) = h.message || ?4)))) \
+             JOIN handoffs h USING (relay, room, message) \
+             WHERE o.settled_ms IS NULL AND (?2 IS NULL OR o.reminders < ?2) \
+             AND h.target = ?5 AND h.state IN ('handed', 'delivered') \
+             AND h.answer IN ('waiting', 'abandoned') \
+             AND ((h.answer = 'waiting' AND o.admitted_ms >= ?1) OR EXISTS (\
+                 SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
+                 AND p.source BETWEEN h.message || ?4 AND h.message || ?4 || '~')) \
              ORDER BY {order_by} LIMIT ?3"
         ))?;
         stmt.query_map(
@@ -682,7 +680,8 @@ impl Reads {
                 since_ms,
                 reminders_max,
                 limit,
-                super::relay::PROGRESS_SUFFIX
+                super::relay::PROGRESS_SUFFIX,
+                inbox::LEAD
             ],
             |r| {
                 Ok(OwedOpen {

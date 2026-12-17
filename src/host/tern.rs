@@ -942,6 +942,7 @@ impl Port {
                 let id = text_of(params, "call").unwrap_or(kind).to_string();
                 let dialog = Dialog {
                     id,
+                    opened: st.log.last() + 1,
                     title: text_of(params, "tool").map(str::to_string),
                     message: None,
                     kind: DialogKind::Unsupported,
@@ -1059,6 +1060,7 @@ impl Port {
         }
         let dialog = Dialog {
             id: call.to_string(),
+            opened: st.log.last() + 1,
             title: None,
             message: None,
             kind: DialogKind::Ask,
@@ -1702,10 +1704,11 @@ impl Control for Session {
         Ok(goal)
     }
 
-    async fn answer(
+    async fn answer_at(
         &self,
         session_id: &str,
         dialog_id: &str,
+        opened: Option<u64>,
         answer: &Value,
     ) -> Result<(), String> {
         let dialog = {
@@ -1720,7 +1723,7 @@ impl Control for Session {
             }
             st.dialogs
                 .iter()
-                .find(|d| d.id == dialog_id)
+                .find(|d| d.id == dialog_id && opened.is_none_or(|n| d.opened == n))
                 .cloned()
                 .ok_or("no such dialog")?
         };

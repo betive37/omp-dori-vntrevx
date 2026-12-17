@@ -814,7 +814,8 @@ impl<R: Runtime> Lanes<R> {
                 }
                 SessionEvent::CostCapped { message } => self.cost_capped(&key, &message).await,
                 SessionEvent::TurnFailed { message, inputs } => {
-                    self.turn_failed(&key, &message, &inputs).await;
+                    let handle = session.states().borrow().handle.clone();
+                    self.turn_failed(&key, &message, handle, inputs).await;
                 }
                 SessionEvent::CostWarning { message } => self.cost_warning(&key, &message).await,
                 SessionEvent::LinkLost => {

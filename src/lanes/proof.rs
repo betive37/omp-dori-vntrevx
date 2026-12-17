@@ -730,7 +730,7 @@ impl<R: Runtime> Lanes<R> {
                 "The owner did not confirm this submission.",
             ));
             s.phase = Phase::Return;
-            "owner requested more work"
+            "owner returned without confirmation"
         };
         self.save(&rec, Some(rev), Some(outcome.into())).await?;
         self.dialogs_changed();

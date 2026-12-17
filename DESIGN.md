@@ -730,12 +730,11 @@ not establish a hard no-spend guarantee:
 - A headless work session's run that OMP ends for good on a model error (its last assistant message
   stops with `error` after OMP's retries and fallbacks, such as a provider's content filter) has no
   last words, so the owner hears it as an urgent alert in its thread with OMP's error. The owner's
-  messages in its thread that the run took in (named by their hand-off lines in the run's user
-  messages) are settled as failed: ⚠️ replaces ⏳ and the hand-off is let go (`abandoned`). It is
-  told once per input written: the hub counts each input before writing it, so a run that ends
-  before the write's reply is read is judged after that input, and a goal or background turn failing
-  again with no input since adds nothing; a model answer re-arms it. Cataly's own requests keep the
-  relay's handling.
+  messages in its thread still waiting for this run are settled as failed: ⚠️ replaces ⏳.
+  The session handle and delivery markers must match their stored receipts. A queued follow-up
+  that fails in a separate run gets a new alert even if it was written before the previous
+  failure. A goal or background turn failing again without new input adds nothing; a model
+  answer re-arms the alert. Cataly's own requests keep the relay's handling.
 - Guidance text for Cataly and work sessions says: never redeem a reset, buy credits, enable overage or switch
   account, provider or model yourself; OMP's configured fallback may change the model for you; when it is
   exhausted, stop, save progress and report. This replaces the stricter "no switching" wording in LANE req. 13

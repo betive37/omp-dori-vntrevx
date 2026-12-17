@@ -16,6 +16,8 @@
 mod category_answer_restart;
 #[path = "discord_relay/decisions.rs"]
 mod decisions;
+#[path = "discord_relay/lane_questions.rs"]
+mod lane_questions;
 #[path = "discord_relay/migration.rs"]
 mod migration;
 #[path = "discord_relay/phone.rs"]
@@ -1858,7 +1860,7 @@ fn posts_with(fake: &FakeDiscord, room: &str, marker: &str) -> Vec<String> {
         .collect()
 }
 
-/// Waits until work session `w-3` runs with no turn under way.
+/// Waits until the hub's one work session runs with no turn under way.
 fn desk_idle(hub: &TestHub) {
     hub.until(WAIT, || {
         let lanes = hub.json(&["status", "work", "--all", "--json"]);
@@ -6656,7 +6658,16 @@ fn an_answer_moved_from_its_named_room_resumes_in_the_channel_after_a_restart() 
 
 /// A hub with lanes on `model`, which work in its `work` folder; that folder.
 fn lane_hub(fake: &FakeDiscord, fixtures: &[&str], model: &str) -> (TestHub, PathBuf) {
-    let mut hub = relay_hub(fake, fixtures, "");
+    lane_hub_with_discord(fake, fixtures, model, "")
+}
+
+fn lane_hub_with_discord(
+    fake: &FakeDiscord,
+    fixtures: &[&str],
+    model: &str,
+    discord: &str,
+) -> (TestHub, PathBuf) {
+    let mut hub = relay_hub(fake, fixtures, discord);
     let cwd = hub.root.join("work");
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&format!(

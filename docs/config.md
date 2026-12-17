@@ -41,6 +41,13 @@ A work session's line also shows its todo progress and how full its context wind
 reported them (`progress` in `--json`); `cataly status chat` shows the same for Cataly's session.
 The Ops panel and its work-session list show the same TODO counts and context percentage when
 available. The panel uses its normal refresh interval.
+A headless work session can ask you a question in its own watched Discord thread. Use the
+card or reply to it. Only your answer to the current question counts. The configured
+recommended-choice timeout applies to eligible questions, never to approvals. An ordinary
+question does not require remote approvals. If the question cannot be shown, use the
+inspection and answer commands below.
+If a model error ends the run after OMP's retries, `owner_alerts` routes an urgent alert and
+a warning replaces the hourglass on the thread messages that run received.
 `cataly status work <key>` shows original pending dialog IDs and short titles. Read one complete prompt
 with `cataly status work <key> --dialog <id>` (JSON, read in bounded pages), then answer with
 `cataly work answer <key> <dialog-id> '<JSON answer>'` when a question card is unavailable.
@@ -577,6 +584,12 @@ Starting and resuming Cataly. These limits are fixed, not settings:
   and confirm only those found in their original transcript. The shell's administrative commands
   stay restricted. `relay.recover` can reopen one room held for a legacy uncertainty or
   transcript search failure, without replaying its message; it releases no other hold.
+- If a work session closed before delivery, run `cataly status discord`, `cataly status telegram`
+  or `cataly status slack` and check the failed message (`held[].failed_message` in JSON).
+  To **give up that message without resending it**, run the exact command shown:
+  `cataly relay release <relay:room/message>`. Only the owner can do this. Later messages
+  can proceed; a stale ID or a different kind of hold is refused. Send a new request if you
+  still want that work done.
 
 ### Promise classification
 

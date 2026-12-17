@@ -1,7 +1,7 @@
 //! Questions and approvals on Discord (DISC-OUT-15 to 18, 20; DESIGN 12.2 A17, A18, C11). An open
-//! dialog of the lead is posted to the lead's home channel: a placeholder first, then edited into the
-//! question, with one button per choice when buttons can arrive over the Gateway. The owner answers
-//! by pressing a button or by replying; anyone else gets an ephemeral refusal. Whichever answer comes
+//! question goes to the lead's room or the asking work session's own thread: a placeholder first,
+//! then edited into the question, with one button per choice when the Gateway takes buttons.
+//! The owner answers by pressing a button or by replying; anyone else gets an ephemeral refusal. Whichever answer comes
 //! first wins: a local answer closes the Discord question, and a press after that is refused. A
 //! single recommended choice is submitted explicitly if the owner configured a quiet time;
 //! its timer ends when the card is removed or intake stops. Tool approvals are posted only
@@ -23,6 +23,7 @@ use crate::config::Language;
 use crate::host::dialogs::DialogKind;
 use crate::host::dialogs::Question;
 use crate::host::{Dialog, Runtime};
+use crate::lanes::LaneDialog;
 use crate::log;
 use crate::relay::Inbound;
 use crate::relay::text::DISCORD_LIMIT;
@@ -92,6 +93,7 @@ enum Kind {
     },
     Select,
     Confirm,
+    Text,
     Approval,
     Proof {
         key: String,
@@ -127,9 +129,8 @@ struct Card {
     draft: Vec<panel::Val>,
     /// Further messages of a card that one message cannot hold.
     extra: Vec<Snowflake>,
-    /// A lane's eval approval: the lane's key and its session's dialog ID. Its card key is
-    /// [`lane_card`], so it never meets a lead dialog's ID.
-    lane: Option<(String, String)>,
+    /// The exact work session and opening this card may answer.
+    lane: Option<LaneDialog>,
 }
 
 impl Card {
@@ -146,9 +147,18 @@ impl Card {
     }
 }
 
-/// The card key of a lane's dialog.
-fn lane_card(key: &str, dialog: &str) -> String {
-    format!("lane:{key}:{dialog}")
+/// Registry keys are separate from the IDs OMP accepts. Different children can ask the same
+/// question under the same ID, even before an earlier press has been acknowledged.
+struct Pending {
+    key: String,
+    dialog: Dialog,
+    lane: Option<LaneDialog>,
+}
+
+impl Pending {
+    fn lane_key(&self) -> Option<&str> {
+        self.lane.as_ref().map(|lane| lane.key.as_str())
+    }
 }
 
 /// The open cards of this run.
@@ -246,8 +256,12 @@ impl Cards {
     }
 
     /// Moves a card from open to taking; `None` when it is gone or already being answered.
-    fn take(&self, dialog: &str) -> Option<Card> {
-        self.lock().open.get_mut(dialog)?.take(None)
+    fn take(&self, dialog: &str, message: Snowflake) -> Option<Card> {
+        self.lock()
+            .open
+            .get_mut(dialog)
+            .filter(|card| card.message == message)?
+            .take(None)
     }
 
     fn reopen(&self, dialog: &str) {
@@ -294,6 +308,13 @@ pub(crate) fn neutral(text: &str) -> String {
     out
 }
 
+fn work_head(language: Language, key: &str) -> String {
+    match language {
+        Language::Korean => format!("작업 세션 `{key}`의 질문"),
+        Language::English => format!("Question from work session `{key}`"),
+    }
+}
+
 /// The card for a dialog, or `None` when it stays local (DISC-OUT req. 59-64). `approvals` is the
 /// owner's language when remote approvals are on; an approval card is written in it. `language`
 /// is the owner's language for the recommended option's mark.
@@ -301,9 +322,12 @@ fn card_of(
     dialog: &Dialog,
     language: Language,
     approvals: Option<Language>,
+    lane: Option<&str>,
 ) -> Option<(Kind, String, Vec<String>, Option<usize>)> {
-    let lines = |head: &str| {
-        let mut text = format!("**{head}**");
+    let work = lane.map(|key| work_head(language, key));
+    let head = |lead: &str| format!("**{}**", work.as_deref().unwrap_or(lead));
+    let lines = |lead: &str| {
+        let mut text = head(lead);
         for part in [&dialog.title, &dialog.message].into_iter().flatten() {
             text.push('\n');
             text.push_str(&neutral(part));
@@ -314,12 +338,16 @@ fn card_of(
     match dialog.kind {
         DialogKind::Ask => {
             let [q] = dialog.questions.as_deref()? else {
-                return asks_card(dialog.questions.as_deref()?, language);
+                return asks_card(
+                    dialog.questions.as_deref()?,
+                    language,
+                    head(words.asks_head),
+                );
             };
-            if q.options.is_empty() || q.options.len() > BUTTONS_MAX {
+            if (lane.is_none() && q.options.is_empty()) || q.options.len() > BUTTONS_MAX {
                 return None;
             }
-            let text = format!("**{}**\n{}", words.ask_head, neutral(&q.text));
+            let text = format!("{}\n{}", head(words.ask_head), neutral(&q.text));
             Some((
                 Kind::Ask {
                     question: q.id.clone(),
@@ -332,7 +360,7 @@ fn card_of(
         }
         DialogKind::Form => {
             let form = super::form::read(dialog.html.as_deref()?).ok()?;
-            fields_card(&form, language)
+            fields_card(&form, head(words.ask_head))
         }
         DialogKind::Select => {
             let options = dialog.options.clone()?;
@@ -345,8 +373,16 @@ fn card_of(
             vec!["Yes".into(), "No".into()],
             None,
         )),
+        DialogKind::Input | DialogKind::Editor if lane.is_some() && !dialog.secret => {
+            Some((Kind::Text, lines(words.ask_head), Vec::new(), None))
+        }
         DialogKind::Approval if !dialog.secret => {
-            let (text, buttons) = approval::card(dialog, approvals?);
+            let language = approvals?;
+            let (text, buttons) = match lane {
+                Some(key) if dialog.asks_eval() => approval::lane_card(dialog, language, key),
+                Some(_) => return None,
+                None => approval::card(dialog, language),
+            };
             Some((Kind::Approval, text, buttons, None))
         }
         _ => None,
@@ -355,7 +391,7 @@ fn card_of(
 
 /// The notice for a dialog that waits on the machine: what it is, why it is not here, and the
 /// command that answers it there.
-fn local_notice(dialog: &Dialog, remote_approvals: bool) -> String {
+fn local_notice(dialog: &Dialog, remote_approvals: bool, lane: Option<&str>) -> String {
     let approval = dialog.kind == DialogKind::Approval;
     let what = if approval {
         "a permission request from Cataly"
@@ -369,28 +405,60 @@ fn local_notice(dialog: &Dialog, remote_approvals: bool) -> String {
     } else {
         "it cannot be answered here"
     };
-    let raw: Vec<&str> = [&dialog.title, &dialog.message]
-        .into_iter()
-        .flatten()
-        .map(String::as_str)
-        .collect();
+    let mut raw = String::new();
+    if !dialog.secret {
+        let mut parts: Vec<&str> = [&dialog.title, &dialog.message]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        if let Some(questions) = &dialog.questions {
+            parts.extend(questions.iter().map(|q| q.text.as_str()));
+        }
+        raw = parts.join(" ");
+        // Never expose unparsed HTML or hidden values from a refused form.
+        if raw.is_empty()
+            && let Some(html) = &dialog.html
+            && let Ok(form) = super::form::read(html)
+        {
+            raw = form.text;
+        }
+    }
     // Mask the full detail before a cut can hide a credential's shape.
-    let raw = neutral(&raw.join(" "));
+    let raw = neutral(&raw);
     let mut detail: String = raw.chars().take(NOTICE_DETAIL).collect();
     if detail.len() < raw.len() {
         detail.push('…');
     }
-    let mut text = format!("**Waiting on the machine:** {what}");
+    let mut text = match lane {
+        Some(key) => format!("**Waiting on the machine:** work session `{key}`"),
+        None => format!("**Waiting on the machine:** {what}"),
+    };
     if !detail.is_empty() {
         let _ = write!(text, ": {detail}");
     }
     let _ = write!(text, " ({why}). Answer it there: ");
     let id = &dialog.id;
     let plain_id = !id.is_empty()
+        && id.len() <= 200
+        && !id.starts_with('-')
+        && secrets::mask(id) == id.as_str()
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'));
-    if !plain_id {
+    if let Some(key) = lane {
+        if plain_id {
+            let _ = write!(text, "`cataly status work {key} --dialog {id}`");
+            if dialog.kind != DialogKind::Unsupported {
+                let _ = write!(text, "; `cataly work answer {key} {id} '<JSON answer>'`.");
+            }
+        } else {
+            let _ = write!(
+                text,
+                "`cataly status work {key}` shows its ID; `cataly work answer {key} <dialog-id> '<JSON answer>'`."
+            );
+        }
+    } else if !plain_id {
         text.push_str("`cataly chat status` shows its ID, `cataly chat answer` answers it.");
     } else if approval {
         let has = |o: &str| dialog.options.iter().flatten().any(|x| x == o);
@@ -416,7 +484,7 @@ fn local_notice(dialog: &Dialog, remote_approvals: bool) -> String {
 /// the form's text and each field's name, label, kind, requiredness, choices and default.
 fn fields_card(
     form: &Form,
-    language: Language,
+    mut text: String,
 ) -> Option<(Kind, String, Vec<String>, Option<usize>)> {
     let hidden = form
         .fields
@@ -428,8 +496,7 @@ fn fields_card(
     if editable.is_empty() {
         return None;
     }
-    let head = typed::words(language).ask_head;
-    let mut text = format!("**{head}**\n{}", neutral(&form.text));
+    let _ = write!(text, "\n{}", neutral(&form.text));
     if let [field] = editable[..] {
         if !field.label.is_empty() && !form.text.contains(&field.label) {
             text.push('\n');
@@ -542,7 +609,7 @@ fn answer_of(card: &Card, dialog: &Dialog, index: usize) -> Option<Value> {
         Kind::Ask { question, .. } => {
             json!({"answers": [{"id": question, "selectedOptions": [label]}]})
         }
-        Kind::Fields { .. } | Kind::Asks { .. } | Kind::Proof { .. } => return None,
+        Kind::Fields { .. } | Kind::Asks { .. } | Kind::Proof { .. } | Kind::Text => return None,
         Kind::Form {
             field,
             values,
@@ -575,11 +642,11 @@ fn answer_of(card: &Card, dialog: &Dialog, index: usize) -> Option<Value> {
 fn asks_card(
     questions: &[Question],
     language: Language,
+    mut text: String,
 ) -> Option<(Kind, String, Vec<String>, Option<usize>)> {
     if questions.is_empty() {
         return None;
     }
-    let mut text = format!("**{}**", typed::words(language).asks_head);
     for q in questions {
         let _ = write!(text, "\n- {}: {}", neutral(&q.id), neutral(&q.text));
         if !q.options.is_empty() {
@@ -689,6 +756,7 @@ fn typed_answer(card: &Card, text: &str, words: &typed::Words) -> Result<Value, 
             Some(i) => Ok(json!({ "confirmed": i == 0 })),
             None => Err(words.number(card.choices.len())),
         },
+        Kind::Text => Ok(json!({ "value": text })),
         Kind::Approval => Err("approvals are answered with the buttons".into()),
         Kind::Proof { .. } => Err("proof cards are answered with the buttons".into()),
     }
@@ -794,25 +862,34 @@ impl<T: Runtime> Intake<T> {
         self.restore_proofs().await;
     }
 
-    /// Keeps the cards in step with the lead's dialogs, lane eval approvals and submitted proofs.
+    /// Keeps the cards in step with the lead's dialogs, work-session dialogs and submitted proofs.
     pub(super) async fn sync_cards(self: &Arc<Self>) {
         let snapshot = self.lead.snapshot();
-        let dialogs: Vec<Dialog> = snapshot
-            .as_ref()
-            .map_or_else(Vec::new, |s| s.dialogs.clone());
-        let lanes = self.lanes.eval_approvals().await;
-        let lane_keys: Vec<String> = lanes
+        let mut pending: Vec<_> = snapshot
             .iter()
-            .map(|(key, _, d)| lane_card(key, &d.id))
+            .flat_map(|s| &s.dialogs)
+            .map(|dialog| Pending {
+                key: format!("lead:{}", dialog.id),
+                dialog: dialog.clone(),
+                lane: None,
+            })
             .collect();
-        let live: HashSet<&str> = dialogs
-            .iter()
-            .map(|d| d.id.as_str())
-            .chain(lane_keys.iter().map(String::as_str))
-            .collect();
-        if snapshot.is_some() {
-            self.cards.keep_skipped(&live);
+        for (lane, dialog) in self.lanes.card_dialogs().await {
+            if !dialog.asks_eval()
+                && !lane
+                    .thread
+                    .is_some_and(|c| self.watches_command_room(c, true))
+            {
+                continue;
+            }
+            pending.push(Pending {
+                key: lane.card_key(),
+                dialog,
+                lane: Some(lane),
+            });
         }
+        let live: HashSet<_> = pending.iter().map(|p| p.key.as_str()).collect();
+        self.cards.keep_skipped(&live);
         let gone: Vec<Card> = {
             let inner = self.cards.lock();
             inner
@@ -827,7 +904,7 @@ impl<T: Runtime> Intake<T> {
                 .collect()
         };
         for card in gone {
-            if self.cards.take(&card.dialog).is_none() {
+            if self.cards.take(&card.dialog, card.message).is_none() {
                 continue;
             }
             self.cards.remove(&card.dialog);
@@ -843,94 +920,42 @@ impl<T: Runtime> Intake<T> {
             let inner = self.cards.lock();
             inner.open.contains_key(key) || inner.skipped.contains(key)
         };
-        for dialog in dialogs {
-            if !known(&dialog.id) {
-                self.post_card(&dialog).await;
-            }
-        }
-        for ((key, thread, dialog), card_key) in lanes.into_iter().zip(lane_keys) {
-            if !known(&card_key) {
-                self.post_lane_card(&key, thread.as_deref(), &dialog, card_key)
-                    .await;
+        for question in pending {
+            if !known(&question.key) {
+                self.post_card(&question).await;
             }
         }
         self.sync_proofs().await;
     }
 
-    /// Posts a lane's eval approval as an owner-only card in the lane's thread (else the home
-    /// channel); the lead never answers it (`lane.answer` refuses its approval). Without remote
-    /// approvals, buttons or a room it stays for `cataly work answer` at the machine, which the
-    /// lane's dialog alert names; nothing here denies it.
-    async fn post_lane_card(&self, key: &str, thread: Option<&str>, dialog: &Dialog, card: String) {
-        let skip = |me: &Self| {
-            me.cards.lock().skipped.insert(card.clone());
-        };
-        if !self.settings().remote_approvals || !self.buttons {
-            return skip(self);
-        }
-        let prefix = format!("{NAME}:");
-        let channel = thread
-            .and_then(|t| t.strip_prefix(prefix.as_str()))
-            .and_then(Snowflake::parse)
-            .or_else(|| self.settings().home());
-        let Some(channel) = channel else {
-            return skip(self);
-        };
-        let (head, choices) = approval::lane_card(dialog, self.language, key);
-        let body = self.body(&head, &choices, None, &Kind::Approval);
-        if body.chars().count() > SUMMARY_MAX {
-            return skip(self);
-        }
-        let stamp = self.stamp(true, None, &card);
-        let components = buttons(&stamp, &choices, None, true, "");
-        let keyed = Dialog {
-            id: card.clone(),
-            ..dialog.clone()
-        };
-        let Some(message) = self
-            .first_message(&keyed, channel, None, &body, &stamp)
-            .await
-        else {
-            return skip(self);
-        };
-        let posted = Card {
-            dialog: card,
-            channel,
-            message,
-            kind: Kind::Approval,
-            choices,
-            body,
-            stamp,
-            state: State::Open,
-            items: None,
-            draft: Vec::new(),
-            extra: Vec::new(),
-            lane: Some((key.to_string(), dialog.id.clone())),
-        };
-        self.publish_card(posted, Some(components)).await;
-    }
-
     /// The open dialog a card answers: the lead's, or a lane's.
     fn live_dialog(&self, card: &Card) -> Option<Dialog> {
         match &card.lane {
-            None => self
-                .lead
-                .snapshot()
-                .and_then(|s| s.dialogs.iter().find(|d| d.id == card.dialog).cloned()),
-            Some((key, id)) => self.lanes.pending_dialog(key, id),
+            None => {
+                let id = card.dialog.strip_prefix("lead:")?;
+                self.lead
+                    .snapshot()?
+                    .dialogs
+                    .iter()
+                    .find(|d| d.id == id)
+                    .cloned()
+            }
+            Some(lane) => self.lanes.pending_dialog(lane),
         }
     }
 
     /// Answers a card's dialog as the owner.
     async fn answer_live(&self, card: &Card, answer: &Value) -> Result<(), String> {
         match &card.lane {
-            None => self.lead.answer(&card.dialog, answer).await,
-            Some((key, id)) => {
-                let op = json!({ "op": "answer", "key": key, "dialog": id, "answer": answer });
-                self.lanes
-                    .call(crate::lanes::Caller::Owner, &op)
-                    .await
-                    .map(|_| ())
+            None => {
+                let id = card.dialog.strip_prefix("lead:").ok_or("not a question")?;
+                self.lead.answer(id, answer).await
+            }
+            Some(lane) => {
+                if card.kind != Kind::Approval && !self.watches_command_room(card.channel, true) {
+                    return Err("the work thread is no longer watched".into());
+                }
+                self.lanes.answer_card(lane, answer).await
             }
         }
     }
@@ -998,17 +1023,17 @@ impl<T: Runtime> Intake<T> {
     /// Returns its ID so the card can be registered before its controls are shown.
     async fn first_message(
         &self,
-        dialog: &Dialog,
+        pending: &Pending,
         channel: Snowflake,
         reply_to: Option<Snowflake>,
         body: &str,
         stamp: &str,
     ) -> Option<Snowflake> {
-        let approval = dialog.kind == DialogKind::Approval;
+        let approval = pending.dialog.kind == DialogKind::Approval;
         let posted = if approval {
             let mut create = json!({
                 "content": body,
-                "nonce": nonce(&format!("approval:{}:{}:{stamp}", self.bot, dialog.id), 0),
+                "nonce": nonce(&format!("approval:{}:{}:{stamp}", self.bot, pending.key), 0),
             });
             if let Some(source) = reply_to {
                 super::put(
@@ -1022,9 +1047,12 @@ impl<T: Runtime> Intake<T> {
         } else {
             // A placeholder first, so the question's ID is known before any answer (DISC-OUT req. 66).
             let placeholder = json!({
-                "content": typed::words(self.language).follows,
+                "content": pending.lane_key().map_or_else(
+                    || typed::words(self.language).follows.to_string(),
+                    |key| work_head(self.language, key),
+                ),
                 // Dialog IDs may repeat across sessions; the random stamp keeps each question its own.
-                "nonce": nonce(&format!("question:{}:{}:{stamp}", self.bot, dialog.id), 0),
+                "nonce": nonce(&format!("question:{}:{}:{stamp}", self.bot, pending.key), 0),
             });
             self.rest.create(channel, placeholder).await
         };
@@ -1072,7 +1100,6 @@ impl<T: Runtime> Intake<T> {
         };
         log::warn("question not shown", &[("error", &e)]);
         self.cards.remove(&dialog);
-        self.cards.lock().skipped.insert(dialog);
         self.edit_closing(
             channel,
             message,
@@ -1082,24 +1109,25 @@ impl<T: Runtime> Intake<T> {
         false
     }
 
-    /// Marks a dialog local only and says so once, in the room an approval would go to
-    /// ([`Intake::route`]), else the home channel: what waits and how to answer it on the machine
-    /// (review 6). A dialog
-    /// left local without a notice would block the run with nothing said in the chat.
-    async fn stay_local(&self, dialog: &Dialog) {
-        if !self.cards.lock().skipped.insert(dialog.id.clone()) {
+    /// A question left local without a notice would block the run with nothing said in chat.
+    /// Never put a work-session prompt or its recovery command in the lead's room.
+    async fn stay_local(&self, pending: &Pending) {
+        if !self.cards.lock().skipped.insert(pending.key.clone()) {
             return;
         }
-        let room = match self.route(true).await {
-            Some(r) => Some(r),
-            None => self.settings().home().map(|c| (c, None)),
+        let room = match &pending.lane {
+            Some(lane) => lane.thread.map(|thread| (thread, None)),
+            None => self
+                .route(true)
+                .await
+                .or_else(|| self.settings().home().map(|c| (c, None))),
         };
         let Some((channel, reply_to)) = room else {
             return;
         };
         let mut create = json!({
-            "content": local_notice(dialog, self.settings().remote_approvals),
-            "nonce": nonce(&format!("local:{}:{}", self.bot, dialog.id), 0),
+            "content": local_notice(&pending.dialog, self.settings().remote_approvals, pending.lane_key()),
+            "nonce": nonce(&format!("local:{}:{}", self.bot, pending.key), 0),
         });
         if let Some(source) = reply_to {
             super::put(
@@ -1114,37 +1142,74 @@ impl<T: Runtime> Intake<T> {
         }
     }
 
+    /// Fail closed for the lead's remote approvals only. A lane's eval approval stays for
+    /// `cataly work answer`; no failure here may answer it or an unrelated lead dialog.
+    async fn cannot_post(&self, pending: &Pending, why: &str) {
+        if pending.dialog.kind == DialogKind::Approval {
+            if pending.lane.is_none() {
+                self.deny(&pending.dialog, why).await;
+            }
+        } else if pending.lane.is_some() {
+            return self.stay_local(pending).await;
+        }
+        self.cards.lock().skipped.insert(pending.key.clone());
+    }
+
+    /// A work question has exactly one destination. Only an eval approval can use the home
+    /// channel when a lane has no thread.
+    async fn card_route(&self, pending: &Pending) -> Option<(Snowflake, Option<Snowflake>)> {
+        let approval = pending.dialog.kind == DialogKind::Approval;
+        match &pending.lane {
+            Some(lane) => {
+                let channel = match lane.thread {
+                    Some(thread) => thread,
+                    None if approval => self.settings().home()?,
+                    None => return None,
+                };
+                Some((channel, None))
+            }
+            None => self.route(approval).await,
+        }
+    }
+
     /// Posts one dialog, or marks it local only.
-    async fn post_card(self: &Arc<Self>, dialog: &Dialog) {
-        let skip = |me: &Self| {
-            me.cards.lock().skipped.insert(dialog.id.clone());
-        };
+    async fn post_card(self: &Arc<Self>, pending: &Pending) {
         let lang = self.language;
         let approvals = self.settings().remote_approvals.then_some(lang);
-        let Some((kind, head, choices, recommended)) = card_of(dialog, lang, approvals) else {
-            return self.stay_local(dialog).await;
+        if let Some(lane) = &pending.lane {
+            if pending.dialog.asks_eval() && approvals.is_none() {
+                self.cards.lock().skipped.insert(pending.key.clone());
+                return;
+            }
+            if self.lanes.pending_dialog(lane).is_none() {
+                return;
+            }
+        }
+        let Some((kind, head, choices, recommended)) =
+            card_of(&pending.dialog, lang, approvals, pending.lane_key())
+        else {
+            return self.stay_local(pending).await;
         };
         let mark = recommended_mark(lang);
         let approval = kind == Kind::Approval;
         if approval && !self.buttons {
-            // Approvals have no text-answer fallback (DISC-OUT req. 83).
-            self.deny(dialog, "no Gateway approval buttons").await;
-            return skip(self);
+            return self
+                .cannot_post(pending, "no Gateway approval buttons")
+                .await;
         }
-        let Some((channel, reply_to)) = self.route(approval).await else {
-            if approval {
-                self.deny(dialog, "no Discord request started this run")
-                    .await;
-            }
-            return skip(self);
+        let Some((channel, reply_to)) = self.card_route(pending).await else {
+            return self
+                .cannot_post(pending, "no Discord request started this run")
+                .await;
         };
         let body = self.body(&head, &choices, recommended, &kind);
-        if body.chars().count() > SUMMARY_MAX {
+        if body.chars().count() > SUMMARY_MAX || body.encode_utf16().count() > DISCORD_LIMIT {
             if approval {
-                self.deny(dialog, "the request is too long to show").await;
-                return skip(self);
+                return self
+                    .cannot_post(pending, "the request is too long to show")
+                    .await;
             }
-            return self.stay_local(dialog).await;
+            return self.stay_local(pending).await;
         }
         let panel = matches!(kind, Kind::Fields { .. } | Kind::Asks { .. });
         let multi = matches!(
@@ -1152,8 +1217,9 @@ impl<T: Runtime> Intake<T> {
             Kind::Ask { multi: true, .. }
                 | Kind::Form { multi: true, .. }
                 | Kind::Form { free: true, .. }
+                | Kind::Text
         ) || panel;
-        let stamp = self.stamp(approval, reply_to, &dialog.id);
+        let stamp = self.stamp(approval, reply_to, &pending.key);
         let items = match &kind {
             Kind::Fields { fields, .. } => panel::of_fields(fields),
             Kind::Asks { questions } => panel::of_questions(questions),
@@ -1163,27 +1229,24 @@ impl<T: Runtime> Intake<T> {
         let mut pages = items.as_deref().and_then(layout).unwrap_or_default();
         if panel && (!self.buttons || pages.is_empty()) {
             // Without components such a question cannot be answered on Discord; it stays local.
-            return self.stay_local(dialog).await;
+            return self.stay_local(pending).await;
         }
         let components = if panel {
             Some(pages.remove(0))
         } else {
-            (self.buttons && !multi && body.encode_utf16().count() <= DISCORD_LIMIT)
+            (self.buttons && !multi && choices.len() <= BUTTONS_MAX)
                 .then(|| buttons(&stamp, &choices, recommended, approval, mark))
         };
         let message = self
-            .first_message(dialog, channel, reply_to, &body, &stamp)
+            .first_message(pending, channel, reply_to, &body, &stamp)
             .await;
         let Some(message) = message else {
-            if approval {
-                // Fail closed (DISC-OUT req. 83).
-                self.deny(dialog, "the approval card could not be posted")
-                    .await;
-            }
-            return skip(self);
+            return self
+                .cannot_post(pending, "the question could not be posted")
+                .await;
         };
         let card = Card {
-            dialog: dialog.id.clone(),
+            dialog: pending.key.clone(),
             channel,
             message,
             kind,
@@ -1194,41 +1257,61 @@ impl<T: Runtime> Intake<T> {
             draft: items.as_deref().map_or_default(panel::draft),
             items,
             extra: Vec::new(),
-            lane: None,
+            lane: pending.lane.clone(),
         };
         if !self.publish_card(card, components).await {
-            if approval {
-                self.deny(dialog, "the approval card could not be shown")
-                    .await;
-            }
-            return;
+            return self
+                .cannot_post(pending, "the question could not be shown")
+                .await;
         }
-        self.post_parts(&dialog.id, channel, &stamp, pages).await;
+        self.post_parts(pending, channel, message, &stamp, pages)
+            .await;
         if let Some(index) = recommended {
-            self.arm_recommended(&dialog.id, message, index);
+            self.arm_recommended(&pending.key, message, index);
         }
     }
 
     /// Posts the second and later messages of a card too large for one, each with its rows.
-    async fn post_parts(&self, dialog: &str, channel: Snowflake, stamp: &str, pages: Vec<Value>) {
+    async fn post_parts(
+        &self,
+        pending: &Pending,
+        channel: Snowflake,
+        message: Snowflake,
+        stamp: &str,
+        pages: Vec<Value>,
+    ) {
+        let dialog = &pending.key;
         for (n, rows) in pages.into_iter().enumerate() {
             let seed = format!("question:{}:{dialog}:{stamp}:{}", self.bot, n + 1);
             let part = typed::words(self.language).part(n + 2);
             let part = json!({"content": part,
                 "nonce": nonce(&seed, 0), "components": rows});
-            match self.rest.create(channel, part).await {
-                Ok(v) => {
-                    if let Some(id) = v
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .and_then(Snowflake::parse)
-                        && let Some(c) = self.cards.lock().open.get_mut(dialog)
-                    {
-                        c.extra.push(id);
-                    }
+            let id = match self.rest.create(channel, part).await {
+                Ok(v) => v
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(Snowflake::parse),
+                Err(e) => {
+                    log::warn("question part not posted", &[("error", &e)]);
+                    None
                 }
-                Err(e) => log::warn("question part not posted", &[("error", &e)]),
+            };
+            let Some(id) = id else {
+                // Missing pages would shift the part numbers used by typed replies.
+                if let Some(card) = self.cards.take(dialog, message) {
+                    self.cards.remove(dialog);
+                    self.close(&card, "Closed: a question part could not be shown here.")
+                        .await;
+                    self.stay_local(pending).await;
+                }
+                return;
+            };
+            if let Some(card) = self.cards.lock().open.get_mut(dialog) {
+                card.extra.push(id);
+                continue;
             }
+            edit_closed(&self.rest, (channel, id), "Closed.").await;
+            return;
         }
     }
 
@@ -1283,7 +1366,7 @@ impl<T: Runtime> Intake<T> {
             return;
         };
         let label = card.choices.get(index).cloned().unwrap_or_default();
-        let status = match self.lead.answer(dialog, &answer).await {
+        let status = match self.answer_live(&card, &answer).await {
             Ok(()) => typed::words(self.language).default_used(quiet, &neutral(&label)),
             Err(e) => format!("Closed: {}", neutral(&e)),
         };
@@ -1376,6 +1459,9 @@ impl<T: Runtime> Intake<T> {
         if !press.by_owner(self.application, &self.owners) || press.channel != card.channel {
             return self.refuse(&press, words.owner_only).await;
         }
+        if card.lane.is_some() && self.live_dialog(&card).is_none() {
+            return self.refuse(&press, words.closed).await;
+        }
         let Some(action) = press
             .custom_id
             .strip_prefix(&format!("cy:{}:", card.stamp))
@@ -1390,7 +1476,7 @@ impl<T: Runtime> Intake<T> {
         else {
             return self.panel_press(card, &action, press).await;
         };
-        let Some(card) = self.cards.take(&card.dialog) else {
+        let Some(card) = self.cards.take(&card.dialog, card.message) else {
             return;
         };
         if !self.acknowledge_answer(&card, &press, None).await {
@@ -1518,7 +1604,6 @@ impl<T: Runtime> Intake<T> {
     /// there. On a card with several parts it answers one part; the others stay open. A plain
     /// message that does not parse as an answer is not one: it goes to normal intake, uncorrected.
     pub(super) async fn answer_by_text(&self, row: &QueueRow, inbound: &Inbound) -> bool {
-        let words = typed::words(self.language);
         let target = {
             let inner = self.cards.lock();
             let here: Vec<&Card> = inner
@@ -1549,6 +1634,12 @@ impl<T: Runtime> Intake<T> {
         let Some((card, part, reply)) = target else {
             return false;
         };
+        if !inbound.authenticated_owner
+            || self.jobs.ctx().config.borrow().discord.owners() != self.owners
+        {
+            return false;
+        }
+        let words = typed::words(self.language);
         if card.items.is_some() {
             return self
                 .answer_part(row, inbound, &card, part, reply, &words)
@@ -1564,7 +1655,7 @@ impl<T: Runtime> Intake<T> {
             }
         };
         // A valid answer that lost to a press still belongs to this question, not the inbox.
-        let Some(card) = self.cards.take(&card.dialog) else {
+        let Some(card) = self.cards.take(&card.dialog, card.message) else {
             self.correct(&card, row, words.busy).await;
             return true;
         };
@@ -1607,7 +1698,7 @@ impl<T: Runtime> Intake<T> {
             .lock()
             .open
             .get_mut(&card.dialog)
-            .filter(|current| current.draft == card.draft)
+            .filter(|current| current.message == card.message && current.draft == card.draft)
             .and_then(|current| current.take(Some((n, val))));
         let Some(card) = taken else {
             self.correct(card, row, words.busy).await;
@@ -1708,7 +1799,7 @@ mod tests {
         let _running = cards.running();
         let quiet = Duration::from_secs(3);
         let mut answer = recommended_timer(&cards, quiet);
-        cards.take("d1").unwrap();
+        cards.take("d1", Snowflake::parse("9").unwrap()).unwrap();
         // The press is still unconfirmed well past the deadline. Neither default nor give up.
         assert!(
             tokio::time::timeout(Duration::from_secs(7), &mut answer)
@@ -1805,7 +1896,7 @@ mod tests {
     }
 
     fn card(dialog: &Dialog) -> Card {
-        let (kind, body, choices, _) = card_of(dialog, Language::English, None).unwrap();
+        let (kind, body, choices, _) = card_of(dialog, Language::English, None, None).unwrap();
         let items = match &kind {
             Kind::Fields { fields, .. } => panel::of_fields(fields),
             Kind::Asks { questions } => panel::of_questions(questions),
@@ -1871,7 +1962,10 @@ mod tests {
         let d = dialog_of(&json!({"id": "f", "method": "form", "html": html})).unwrap();
         let c = card(&d);
         assert_eq!(c.choices, vec!["Red", "Blue"]);
-        assert_eq!(card_of(&d, Language::English, None).unwrap().3, Some(1));
+        assert_eq!(
+            card_of(&d, Language::English, None, None).unwrap().3,
+            Some(1)
+        );
         assert_eq!(
             answer_of(&c, &d, 1).unwrap(),
             json!({"data": {"color": "b", "k": "v"}})
@@ -1894,7 +1988,10 @@ mod tests {
         ] {
             let html = format!("<form>{field}</form>");
             let d = dialog_of(&json!({"id": "f", "method": "form", "html": html})).unwrap();
-            assert!(card_of(&d, Language::English, None).is_none(), "{field}");
+            assert!(
+                card_of(&d, Language::English, None, None).is_none(),
+                "{field}"
+            );
         }
         let html = r#"<form><input name="note" minlength="1" maxlength="1"></form>"#;
         let d = dialog_of(&json!({"id": "f", "method": "form", "html": html})).unwrap();
@@ -2158,7 +2255,10 @@ mod tests {
     fn questions_convert_and_answers_validate() {
         let d = ask(Some(1), false);
         let c = card(&d);
-        assert_eq!(card_of(&d, Language::English, None).unwrap().3, Some(1));
+        assert_eq!(
+            card_of(&d, Language::English, None, None).unwrap().3,
+            Some(1)
+        );
         assert!(c.body.contains("@\u{200b}everyone") && c.body.contains("\\`x\\`"));
         assert_eq!(
             answer_of(&c, &d, 1).unwrap(),
@@ -2178,7 +2278,7 @@ mod tests {
         );
         // A multi-select question has no recommended default.
         assert_eq!(
-            card_of(&ask(Some(1), true), Language::English, None)
+            card_of(&ask(Some(1), true), Language::English, None, None)
                 .unwrap()
                 .3,
             None
@@ -2192,9 +2292,9 @@ mod tests {
         let approval = dialog_of(&json!({"id": "a", "method": "select", "title": "Run bash?",
             "options": ["Approve Once", "Deny"]}))
         .unwrap();
-        assert!(card_of(&approval, Language::English, None).is_none());
+        assert!(card_of(&approval, Language::English, None, None).is_none());
         let (kind, body, choices, _) =
-            card_of(&approval, Language::Korean, Some(Language::Korean)).unwrap();
+            card_of(&approval, Language::Korean, Some(Language::Korean), None).unwrap();
         assert_eq!(kind, Kind::Approval);
         assert_eq!(body, "**권한 요청**\nRun bash?");
         assert_eq!(choices, ["이번만 허용", "거부"]);
@@ -2234,7 +2334,7 @@ mod tests {
         let q = json!({"id": "a", "question": "a", "options": [{"label": "A"}, {"label": "나".repeat(150)}], "recommended": 1});
         let d =
             dialog_of(&json!({"id": "m", "method": "ask", "questions": [q.clone(), q]})).unwrap();
-        let (kind, text, ..) = card_of(&d, Language::Korean, None).unwrap();
+        let (kind, text, ..) = card_of(&d, Language::Korean, None, None).unwrap();
         assert!(text.contains(" (추천)"), "{text}");
         let Kind::Asks { questions } = kind else {
             panic!("{kind:?}")
@@ -2260,7 +2360,7 @@ mod tests {
             "options": ["Approve Once", "Deny"]
         }))
         .unwrap();
-        let text = local_notice(&dialog, false);
+        let text = local_notice(&dialog, false, None);
         assert!(
             text.contains(&format!(
                 r": {padding} \[masked\] (remote approvals are off)."
@@ -2275,7 +2375,7 @@ mod tests {
         let approval = dialog_of(&json!({"id": "a-1", "method": "select",
             "title": "Run bash: rm -rf @everyone *now*", "options": ["Approve Once", "Deny"]}))
         .unwrap();
-        let text = local_notice(&approval, false);
+        let text = local_notice(&approval, false, None);
         assert!(
             text.starts_with("**Waiting on the machine:** a permission request"),
             "{text}"
@@ -2291,7 +2391,7 @@ mod tests {
         let long =
             dialog_of(&json!({"id": "we`ird", "method": "confirm", "title": "x".repeat(5000)}))
                 .unwrap();
-        let text = local_notice(&long, true);
+        let text = local_notice(&long, true, None);
         assert!(text.contains("…"), "{text}");
         assert!(text.contains("(it cannot be answered here)"), "{text}");
         assert!(!text.contains("we`ird"), "{text}");

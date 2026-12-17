@@ -404,8 +404,8 @@ pub(crate) enum SessionEvent {
     },
     /// A run OMP ended for good on a model error (its last assistant message stopped with `error`,
     /// after OMP's own retries and fallbacks): nothing answered the input it took in. `message` is
-    /// OMP's error, masked, on one line; `inputs` the lines of the run's user messages that start
-    /// with `[`, where each hand-off names its request. Once per input written: a goal or
+    /// OMP's error, masked, on one line; `inputs` the delivery IDs of the run's batches.
+    /// Once per input: a goal or
     /// background work that fails again with no input since is not told again.
     TurnFailed {
         message: String,
@@ -796,6 +796,16 @@ pub(crate) trait Control: Send + Sync + 'static {
         &self,
         session_id: &str,
         dialog_id: &str,
+        answer: &Value,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        self.answer_at(session_id, dialog_id, None, answer)
+    }
+    /// For a previously selected dialog, check its opening again under the session lock.
+    fn answer_at(
+        &self,
+        session_id: &str,
+        dialog_id: &str,
+        opened: Option<u64>,
         answer: &Value,
     ) -> impl Future<Output = Result<(), String>> + Send;
     /// Accepts the observed model after a mismatch hold (HOST req. 27).
