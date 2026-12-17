@@ -20,14 +20,24 @@ use crate::relay::discord::{API, Rest, Snowflake};
 use crate::relay::http::Base;
 use crate::sys::{fs::read_private, paths::Paths};
 
+mod doctor;
+mod prerequisite;
+
 pub(super) fn entry(mut args: impl Iterator<Item = OsString>) -> ExitCode {
-    let sign_in = match args.next() {
-        None => false,
-        Some(flag) if flag == OsStr::new("--start-at-sign-in") && args.next().is_none() => true,
+    let mode = args.next();
+    if args.next().is_some() {
+        return ExitCode::from(exit::USAGE);
+    }
+    out::enable_wizard();
+    let result = match mode.as_deref() {
+        None => run(false),
+        Some(flag) if flag == OsStr::new("--start-at-sign-in") => run(true),
+        Some(flag) if flag == OsStr::new("--prepare-omp") => prerequisite::prepare(),
+        Some(flag) if flag == OsStr::new("--diagnose") => doctor::run(false),
+        Some(flag) if flag == OsStr::new("--recover") => doctor::run(true),
         _ => return ExitCode::from(exit::USAGE),
     };
-    out::enable_wizard();
-    match run(sign_in) {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let message = match error {
@@ -114,8 +124,7 @@ pub(super) fn prepare_omp(
     use super::windows_download;
 
     // The running installer and hub do not inherit a recent user PATH change.
-    let local = local_program(r"omp\omp.exe")?;
-    let managed = local_program(r"CatalyTools\omp-19.6.0\omp.exe")?;
+    let (local, managed) = prerequisite::locations()?;
     let candidate = if let Some(path) = resolved {
         Some(path)
     } else if local.is_file() {
@@ -134,7 +143,7 @@ pub(super) fn prepare_omp(
     };
 
     let problem = if let Some(path) = &candidate {
-        if path == &managed && !windows_download::matches_pin(path, OMP_DIGEST, OMP_SIZE) {
+        if !prerequisite::trusted(path, &managed) {
             "The Cataly copy of OMP failed verification.".to_owned()
         } else if let Some(reason) = check_omp(input, path)? {
             reason
@@ -189,15 +198,7 @@ fn install_omp(
         return Ok(None);
     }
     out::line("Downloading and verifying OMP for Windows…");
-    wait_for(
-        input,
-        super::windows_download::install(
-            "https://github.com/can1357/oh-my-pi/releases/download/v19.6.0/omp-windows-x64.exe",
-            OMP_DIGEST,
-            OMP_SIZE,
-            &exe,
-        ),
-    )?;
+    wait_for(input, prerequisite::download(&exe))?;
     if let Some(problem) = check_omp(input, &exe)? {
         return Err(Failure::Refused(format!(
             "{problem} Choose Retry to repair OMP or continue without chat."

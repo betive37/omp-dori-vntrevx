@@ -6,13 +6,21 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cigar_windows_ipc::{PrivateStorageDirectory, open_owner_only_credential_file};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
 use super::CREATE_NO_WINDOW;
+use crate::status::{Progress, Report};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Connect { sign_in: bool },
+    Diagnose,
+    Recover,
+}
 
 const PORTAL: &str = "https://discord.com/developers/applications";
 const INVITE: &str = "https://discord.com/oauth2/authorize?";
@@ -42,6 +50,10 @@ pub(super) enum Completion {
 }
 
 pub(super) enum Event {
+    Fresh { omp_found: bool },
+    Installed(String),
+    Progress(Progress),
+    Report(Report),
     Log(String),
     Model(String),
     Prompt { secret: bool, text: String },
@@ -64,11 +76,11 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn start(sign_in: bool) -> io::Result<Self> {
+    pub(super) fn start(mode: Mode) -> io::Result<Self> {
         let (request, requests) = mpsc::channel();
         let (events, event_receiver) = mpsc::sync_channel(64);
         let worker = thread::Builder::new().spawn(move || {
-            let result = launch(sign_in, &requests, &events);
+            let result = launch(mode, &requests, &events);
             let _ = events.send(Event::End(result));
         })?;
         Ok(Self {
@@ -118,13 +130,27 @@ struct Runtime {
     _current: File,
 }
 
+fn local() -> Result<PathBuf, String> {
+    env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| "Cannot locate Cataly: LOCALAPPDATA is not an absolute path.".into())
+}
+
+// Presence is only a hint for the welcome screen. The signed CLI checks compatibility
+// and the managed copy's pinned digest before using a program.
+fn omp_found(local: &Path) -> bool {
+    local.join(r"omp\omp.exe").is_file()
+        || env::var_os("PATH").is_some_and(|paths| {
+            env::split_paths(&paths)
+                .filter(|dir| dir.is_absolute())
+                .any(|dir| dir.join("omp.exe").is_file())
+        })
+}
+
 impl Runtime {
     fn open() -> Result<Self, String> {
-        let program = env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .ok_or("Cannot locate Cataly: LOCALAPPDATA is not an absolute path.")?
-            .join("Cataly");
+        let program = local()?.join("Cataly");
         let root = private_directory(&program)?;
         match fs::symlink_metadata(root.path().join("uninstalling")) {
             Ok(_) => return Err("Cataly is being uninstalled.".into()),
@@ -177,7 +203,7 @@ impl Runtime {
         })
     }
 
-    fn spawn(mut self, sign_in: bool) -> Result<Child, String> {
+    fn spawn(mut self, mode: Mode) -> Result<Child, String> {
         let executable = self.directory.path().join("cataly.exe");
         let mut hash = Sha256::new();
         let mut input = (&mut self.binary).take(BINARY_MAX + 1);
@@ -213,13 +239,23 @@ impl Runtime {
         command
             .arg("--internal-windows-onboarding")
             .env("CATALY_SETUP_MODEL_LIST", "1")
+            .env("CATALY_SETUP_PROGRESS", "1")
             .current_dir(self.root.path())
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if sign_in {
-            command.arg("--start-at-sign-in");
+        match mode {
+            Mode::Diagnose => {
+                command.arg("--diagnose");
+            }
+            Mode::Recover => {
+                command.arg("--recover");
+            }
+            Mode::Connect { sign_in: true } => {
+                command.arg("--start-at-sign-in");
+            }
+            Mode::Connect { sign_in: false } => {}
         }
         command.spawn().map_err(|error| {
             format!(
@@ -299,19 +335,38 @@ pub(super) fn installed_version() -> Option<String> {
 }
 
 fn launch(
-    sign_in: bool,
+    mode: Mode,
     requests: &Receiver<Request>,
     events: &SyncSender<Event>,
 ) -> Result<(), String> {
-    let mut child = Runtime::open()?.spawn(sign_in)?;
-    supervise(&mut child, requests, events)
+    if mode == Mode::Diagnose {
+        let base = local()?;
+        if fs::symlink_metadata(base.join("Cataly"))
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            let _ = events.send(Event::Fresh {
+                omp_found: omp_found(&base),
+            });
+            return Ok(());
+        }
+    }
+    let runtime = Runtime::open()?;
+    let version = runtime.receipt.version.clone();
+    let mut child = runtime.spawn(mode)?;
+    if mode != Mode::Diagnose {
+        return supervise(&mut child, requests, events, false);
+    }
+    let _ = events.send(Event::Installed(version));
+    supervise(&mut child, requests, events, true)
 }
 
 fn supervise(
     child: &mut Child,
     requests: &Receiver<Request>,
     events: &SyncSender<Event>,
+    diagnostic: bool,
 ) -> Result<(), String> {
+    let started = Instant::now();
     let mut stdin = Some(child.stdin.take().ok_or("Cataly input is unavailable.")?);
     let stdout = child.stdout.take().ok_or("Cataly output is unavailable.")?;
     let stderr = child
@@ -335,6 +390,15 @@ fn supervise(
     let mut write_error = None;
     let mut requests = Some(requests);
     loop {
+        if diagnostic
+            && status.is_none()
+            && (requests.is_none() || started.elapsed() >= Duration::from_secs(25))
+        {
+            // This is our own read-only helper, never the hub, setup or repair worker.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Cataly did not finish its health check.".into());
+        }
         if status.is_none() {
             status = child
                 .try_wait()
@@ -353,6 +417,9 @@ fn supervise(
             return if let Some(error) = write_error {
                 Err(error)
             } else if status.success() {
+                Ok(())
+            } else if diagnostic && status.code() == Some(2) {
+                let _ = events.send(Event::Report(Report::Legacy));
                 Ok(())
             } else if status.code() == Some(2) {
                 Err(
@@ -449,6 +516,16 @@ fn parse_record(line: &str) -> Event {
         .and_then(|line| line.split_once(' '))
     {
         match kind {
+            "G" => {
+                if let Some(progress) = Progress::parse(text) {
+                    return Event::Progress(progress);
+                }
+            }
+            "R" => {
+                if let Some(report) = Report::parse(text) {
+                    return Event::Report(report);
+                }
+            }
             "M" if text.contains('/')
                 && !text.chars().any(|c| c.is_control() || c.is_whitespace()) =>
             {

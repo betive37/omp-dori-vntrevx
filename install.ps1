@@ -1,5 +1,5 @@
 # Installs Windows x64 Cataly from signed assets and adds its bin folder to the user PATH.
-# Does not install Bun or OMP, write config, or register sign-in startup.
+# Does not write config or register sign-in startup. Only -PrepareOmp opts into OMP preparation.
 # Setup passes -Update for an existing installation to restart a running hub on the new release.
 #
 #   .\install.ps1                              # newest stable Cataly release
@@ -13,7 +13,9 @@ param(
     [Parameter(ParameterSetName = 'Release')][string] $Tag,
     [string] $Prefix,
     [switch] $NoPath,
-    [switch] $Update
+    [switch] $Update,
+    [switch] $SetupProgress,
+    [switch] $PrepareOmp
 )
 
 $ErrorActionPreference = 'Stop'
@@ -174,6 +176,31 @@ function Read-Asset([string] $Name, [long] $Cap) {
     }
 }
 
+# Bypass the PowerShell pipeline and its output encoding, including on Windows PowerShell 5.1.
+if ($SetupProgress) { $ProgressStream = [Console]::OpenStandardOutput() }
+function Write-SetupProgress([string] $Phase) {
+    if (-not $SetupProgress) { return }
+    $Frame = [Text.Encoding]::ASCII.GetBytes("$([char]0x1e)G $Phase`n")
+    $ProgressStream.Write($Frame, 0, $Frame.Length)
+    $ProgressStream.Flush()
+}
+
+function Invoke-StagedCataly([Diagnostics.ProcessStartInfo] $Start, [string] $Operation) {
+    # Inherit stdout so the signed CLI's progress goes straight to Setup. Drain UTF-8
+    # stderr before waiting; PowerShell 5.1 must not turn it into a NativeCommandError.
+    $Installer = [Diagnostics.Process]::Start($Start)
+    try {
+        $Detail = $Installer.StandardError.ReadToEnd()
+        $Installer.WaitForExit()
+        if ($Installer.ExitCode -ne 0) {
+            $Failure = "$Operation failed with status $($Installer.ExitCode)"
+            if ($Detail.Trim()) { $Failure += ": $($Detail.Trim())" }
+            throw $Failure
+        }
+        if ($Detail) { [Console]::Error.Write($Detail) }
+    } finally { $Installer.Dispose() }
+}
+
 $Tmp = Join-Path ([IO.Path]::GetTempPath()) ('cataly-install-' + [guid]::NewGuid().ToString('N'))
 $Sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
 $Acl = New-Object Security.AccessControl.DirectorySecurity
@@ -189,6 +216,7 @@ if ($PSVersionTable.PSEdition -eq 'Core') {
     [void][IO.Directory]::CreateDirectory($Tmp, $Acl)
 }
 try {
+    Write-SetupProgress 'manifest'
     if (-not $From -and -not $Tag) {
         $ListFile = Join-Path $Tmp 'releases.json'
         Get-ReleaseFile "https://api.github.com/repos/$Repo/releases?per_page=30" $ListFile 1048576 15
@@ -203,6 +231,7 @@ try {
         $Tag = $Release.tag_name
     }
     Read-Asset 'SHA256SUMS' 65536
+    Write-SetupProgress 'signature'
     Read-Asset 'SHA256SUMS.sig' 1024
     $Sums = [IO.File]::ReadAllBytes((Join-Path $Tmp 'SHA256SUMS'))
     $Signature = [IO.File]::ReadAllText((Join-Path $Tmp 'SHA256SUMS.sig')).Trim()
@@ -227,7 +256,13 @@ try {
     $Extension = "cataly-$Version.ts"
     foreach ($Name in @($Binary, $Extension)) {
         if (-not $Entries.ContainsKey($Name)) { throw "The signed manifest lacks $Name" }
-        $Cap = if ($Name -ceq $Binary) { 134217728 } else { 1048576 }
+        if ($Name -ceq $Binary) {
+            Write-SetupProgress 'binary'
+            $Cap = 134217728
+        } else {
+            Write-SetupProgress 'bridge'
+            $Cap = 1048576
+        }
         Read-Asset $Name $Cap
         if ((Get-FileHash -LiteralPath (Join-Path $Tmp $Name) -Algorithm SHA256).Hash -ine $Entries[$Name]) {
             throw "$Name does not match its signed SHA-256; nothing was installed"
@@ -244,8 +279,6 @@ try {
     if ($Prefix) { $InstallArgs += @('--prefix', $Prefix) }
     if ($NoPath -and -not $Update) { $InstallArgs += '--no-path' }
     Write-Host "Cataly $Version for windows-x64; release key $ReleaseKey"
-    # Setup displays the thrown message. Read Rust's UTF-8 stderr directly, without
-    # PowerShell 5.1 turning its first line into a terminating NativeCommandError.
     $Start = [Diagnostics.ProcessStartInfo]::new($Executable)
     $Start.UseShellExecute = $false
     $Start.CreateNoWindow = $true
@@ -254,21 +287,25 @@ try {
     $Start.StandardErrorEncoding = [Text.Encoding]::UTF8
     # Framework has no ArgumentList. Paths cannot contain quotes; double trailing
     # backslashes so a folder ending in '\' cannot escape its closing quote.
-    $Start.Arguments = ($InstallArgs | ForEach-Object {
+    $InstallCommand = ($InstallArgs | ForEach-Object {
         if ($_.Contains('"')) { throw 'An installation path cannot contain a double quote.' }
         '"' + ($_ -replace '(\\+)$', '$1$1') + '"'
     }) -join ' '
-    $Installer = [Diagnostics.Process]::Start($Start)
-    try {
-        $Detail = $Installer.StandardError.ReadToEnd()
-        $Installer.WaitForExit()
-        if ($Installer.ExitCode -ne 0) {
-            $Failure = "Cataly installer failed with status $($Installer.ExitCode)"
-            if ($Detail.Trim()) { $Failure += ": $($Detail.Trim())" }
-            throw $Failure
+    if ($PrepareOmp) {
+        $Start.Arguments = '--internal-windows-onboarding --prepare-omp'
+        if ($SetupProgress) {
+            $Start.EnvironmentVariables['CATALY_SETUP_PROGRESS'] = '1'
+        } else {
+            $Start.EnvironmentVariables.Remove('CATALY_SETUP_PROGRESS')
         }
-        if ($Detail) { [Console]::Error.Write($Detail) }
-    } finally { $Installer.Dispose() }
+        Invoke-StagedCataly $Start 'OMP preparation'
+    }
+    # Do not propagate the private progress mode to a hub restarted by update.
+    if ($SetupProgress) { $Start.EnvironmentVariables.Remove('CATALY_SETUP_PROGRESS') }
+    $Start.Arguments = $InstallCommand
+    Write-SetupProgress 'activate'
+    Invoke-StagedCataly $Start 'Cataly installer'
+    Write-SetupProgress 'finishing'
     if (-not $NoPath -and -not $Update) {
         $Program = if ($Prefix) { $Prefix } else { Join-Path $env:LOCALAPPDATA 'Cataly' }
         $Bin = (Resolve-Path -LiteralPath (Join-Path $Program 'bin')).ProviderPath

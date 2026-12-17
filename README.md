@@ -183,7 +183,10 @@ For scripted installs, use `npm install --global cataly` or the release's `insta
 ```
 
 The Windows installers verify the signed release and install under `%LOCALAPPDATA%\Cataly`.
-Setup checks the OMP version and offers a verified copy if needed, without replacing your OMP.
+On the first screen, choose whether to prepare OMP first. Setup checks the version and
+downloads a verified copy (331 MB) only if needed, without replacing your OMP.
+Installation progress counts completed steps; the OMP download reports bytes received.
+After 30 seconds without progress, Setup shows how long it has been since the last update.
 For chat, click **Use my OMP default** to keep the model shown, or click a service card
 such as **Claude (Anthropic)** to choose a model for an account linked to OMP. If you don't
 see the option you want, check the next page for more cards. OMP keeps your login and
@@ -193,7 +196,12 @@ to set up the panel without chat.
 After **Apply**, check chat separately from the panel. Send messages in the home channel
 (usually `#cataly`). Starting stopped chat can process waiting messages.
 
-For repairs, reopen Setup and choose **Install / Update**. Keep `CatalyData` and its secrets.
+If Cataly stops responding, reopen Setup for a read-only check of the installed files, hub
+and chat. Update older versions that don't support diagnostics first. Confirm **Recover**
+to restore a missing bridge, apply saved settings and resume Cataly and chat as needed,
+then check the result. This may process waiting messages and use your account.
+Setup does not force-stop a busy or unresponsive hub. For installation damage, choose
+**Install / Update**. Keep `CatalyData` and its secrets.
 If a `current` folder conflict remains, check only that folder as directed. A downloaded binary
 alone is not a signed release folder; if `SHA256SUMS` is missing, use the Setup download above.
 

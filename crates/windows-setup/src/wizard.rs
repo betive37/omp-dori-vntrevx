@@ -5,9 +5,14 @@ use std::thread::{self, JoinHandle};
 
 use winsafe::{self as win, co, gui, prelude::*};
 
-use super::onboarding::{Completion, Event, Guide, Session, installed_version};
+use super::onboarding::{Completion, Event, Guide, Mode, Session};
+use crate::status::{Action, Report};
+
+#[path = "monitor.rs"]
+mod monitor;
 use super::{ARGUMENTS, FIXTURE, Installation, TITLE, install};
 use crate::choices::{Menu, PAGE_SIZE, chat_menu, page_range};
+use monitor::Monitor;
 
 #[path = "surface.rs"]
 mod surface;
@@ -100,6 +105,8 @@ fn offers_an_update_only_for_a_newer_release() {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
+    Checking { recover: bool },
+    Report(Report),
     Install,
     Installing,
     InstallFailed,
@@ -153,6 +160,7 @@ impl Stage {
 }
 
 struct Wizard {
+    monitor: Monitor,
     steps: [gui::Label; 3],
     heading: gui::Label,
     status: gui::Label,
@@ -203,6 +211,7 @@ impl Wizard {
         }
         let link = button(window, 32, 188, 244, 38, false);
         Self {
+            monitor: Monitor::new(window),
             steps: [
                 label(window, Label::Step(1), "", (200, 17), (100, 34)),
                 label(window, Label::Step(2), "", (369, 17), (116, 34)),
@@ -289,38 +298,33 @@ impl Wizard {
         self.more
             .hwnd()
             .SetWindowText(tr("More options", "다른 선택지 보기"))?;
-        self.screen(Stage::Install)?;
-        if !FIXTURE && let Some(version) = installed_version() {
-            self.installed = Some(Ok(String::new()));
-            if ARGUMENTS.is_some_and(|args| newer_setup(&version, args)) {
-                surface::set(
-                    &self.heading,
-                    tr("Update Cataly", "Cataly를 업데이트할까요?"),
-                )?;
-                surface::set(
-                    &self.status,
-                    tr(
-                        "Your settings and sign-ins are kept. You can review the connections below after updating.",
-                        "기존 설정과 로그인은 그대로 유지돼요. 업데이트 후 아래 연결을 확인할 수 있어요.",
-                    ),
-                )?;
-                self.action
-                    .hwnd()
-                    .SetWindowText(tr("&Update", "업데이트"))?;
-            } else {
-                self.screen(Stage::Connect)?;
-            }
+        if FIXTURE {
+            self.screen(Stage::Install)?;
+            self.action.hwnd().SetFocus();
+            Ok(())
         } else {
-            self.sign_in.set_check(true);
+            self.check(false)
         }
-        self.action.hwnd().SetFocus();
-        Ok(())
     }
 
     fn labels(&self, stage: Stage) -> (&'static str, &'static str, &'static str, &'static str) {
         let close = tr("Close", "닫기");
         let stop = tr("Stop setup", "설정 중단");
         match stage {
+            Stage::Checking { recover } => (
+                if recover {
+                    tr("Recovering Cataly", "Cataly를 복구하고 있어요")
+                } else {
+                    tr("Checking this PC", "이 PC의 상태를 확인하고 있어요")
+                },
+                tr(
+                    "Checking the installation and saved settings…",
+                    "설치 파일과 저장된 설정을 확인하고 있어요.",
+                ),
+                "",
+                if recover { "" } else { close },
+            ),
+            Stage::Report(_) => ("", "", tr("Check again", "다시 검사"), close),
             Stage::Install => (
                 tr(
                     "Chat with your AI in Discord",
@@ -432,8 +436,8 @@ impl Wizard {
     fn screen(&mut self, stage: Stage) -> win::AnyResult<()> {
         let (heading, status, action, close) = self.labels(stage);
         let current = match stage {
-            Stage::Install | Stage::Installing | Stage::InstallFailed => 0,
-            Stage::Finish | Stage::Unconfirmed => 2,
+            Stage::Install | Stage::Installing | Stage::InstallFailed | Stage::Checking { .. } => 0,
+            Stage::Finish | Stage::Unconfirmed | Stage::Report(_) => 2,
             _ => 1,
         };
         self.stage = stage;
@@ -468,7 +472,9 @@ impl Wizard {
             } else {
                 tr("&Install / Update", "설치 복구 / 업데이트")
             })?;
+        self.monitor.reset();
         self.refresh_controls(!action.is_empty(), !close.is_empty());
+        self.present_monitor()?;
         self.update_link()
     }
 
@@ -486,9 +492,10 @@ impl Wizard {
         }
         let busy = matches!(
             stage,
-            Stage::Installing | Stage::Connecting | Stage::Stopping
+            Stage::Installing | Stage::Connecting | Stage::Stopping | Stage::Checking { .. }
         );
-        self.progress.set_marquee(busy);
+        self.progress
+            .set_marquee(busy && stage != Stage::Installing);
         show(self.progress.hwnd(), busy);
         show(
             self.activity.hwnd(),
@@ -556,6 +563,12 @@ impl Wizard {
     fn action(&mut self) -> win::AnyResult<bool> {
         match self.stage {
             Stage::Install | Stage::InstallFailed => self.begin_install()?,
+            Stage::Report(report) => match report.action() {
+                Action::Install => self.offer_install()?,
+                Action::Recover => self.check(true)?,
+                Action::Recheck => self.check(false)?,
+                Action::Configure => self.connect()?,
+            },
             Stage::Connect | Stage::ConnectFailed | Stage::Unconfirmed => self.connect()?,
             Stage::Choice => {
                 let range = page_range(self.menu.len(), self.page);
@@ -576,14 +589,21 @@ impl Wizard {
             Stage::Acknowledge => self.send_answer(String::new())?,
             Stage::CodexRequired => self.send_answer("retry".into())?,
             Stage::Finish => return Ok(true),
-            Stage::Installing | Stage::Connecting | Stage::Stopping => {}
+            Stage::Installing | Stage::Connecting | Stage::Checking { .. } | Stage::Stopping => {}
         }
         Ok(false)
     }
 
     fn begin_install(&mut self) -> win::AnyResult<()> {
-        match thread::Builder::new().spawn(install) {
+        self.guide = None;
+        self.log.clear();
+        let prepare = !FIXTURE && self.monitor.prepare.is_checked();
+        self.monitor.prepared = prepare;
+        self.monitor.completed = false;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        match thread::Builder::new().spawn(move || install(Some(sender), prepare)) {
             Ok(worker) => {
+                self.monitor.updates = Some(receiver);
                 self.installer = Some(worker);
                 self.screen(Stage::Installing)?;
             }
@@ -595,8 +615,18 @@ impl Wizard {
     }
 
     fn complete_install(&mut self, result: Installation) -> win::AnyResult<bool> {
+        self.monitor.updates = None;
         let stage = match &result {
-            Ok(_) if !FIXTURE => Stage::Connect,
+            Ok(_) if !FIXTURE => {
+                self.monitor.completed = true;
+                self.progress.set_position(100);
+                if self.monitor.fresh.is_none() {
+                    self.installed = Some(result);
+                    self.check(false)?;
+                    return Ok(false);
+                }
+                Stage::Connect
+            }
             Ok(_) => {
                 self.installed = Some(result);
                 // Preserve the fixture's install-only completion message.
@@ -624,7 +654,9 @@ impl Wizard {
         self.log.clear();
         self.notice.clear();
         self.redraw_log()?;
-        match Session::start(self.sign_in.is_checked()) {
+        match Session::start(Mode::Connect {
+            sign_in: self.sign_in.is_checked(),
+        }) {
             Ok(session) => {
                 self.session = Some(session);
                 self.screen(Stage::Connecting)?;
@@ -1109,7 +1141,26 @@ impl Wizard {
         Ok(())
     }
 
+    fn end_session(&mut self, result: Result<(), String>) -> win::AnyResult<bool> {
+        match self.stage {
+            Stage::Stopping => {
+                self.session = None;
+                return Ok(true);
+            }
+            Stage::Checking { .. } => self.checked(result.is_ok() && self.fault.is_none())?,
+            _ => self.complete_connect(result)?,
+        }
+        Ok(false)
+    }
+
     fn tick(&mut self) -> win::AnyResult<bool> {
+        if let Some(updates) = &self.monitor.updates {
+            let latest = updates.try_iter().last();
+            if let Some(value) = latest {
+                self.milestone(value)?;
+            }
+        }
+        self.refresh_time()?;
         if self.installer.as_ref().is_some_and(JoinHandle::is_finished)
             && let Some(worker) = self.installer.take()
         {
@@ -1123,28 +1174,20 @@ impl Wizard {
         for _ in 0..64 {
             let Some(session) = &self.session else { break };
             match session.receive() {
-                Ok(Event::End(result)) => {
-                    if self.stage == Stage::Stopping {
-                        self.session = None;
-                        return Ok(true);
-                    }
-                    self.complete_connect(result)?;
-                    return Ok(false);
-                }
+                Ok(Event::End(result)) => return self.end_session(result),
                 Err(TryRecvError::Disconnected) => {
-                    if self.stage == Stage::Stopping {
-                        self.session = None;
-                        return Ok(true);
-                    }
-                    self.complete_connect(Err(
-                        "Discord setup stopped unexpectedly. Please retry.".into(),
-                    ))?;
-                    return Ok(false);
+                    return self
+                        .end_session(Err("Setup stopped unexpectedly. Please retry.".into()));
                 }
                 Err(TryRecvError::Empty) => break,
                 // While stopping, drain the channel without displaying new prompts.
                 _ if self.stage == Stage::Stopping => {}
+                Ok(Event::Progress(value)) => self.milestone(value)?,
+                Ok(event) if matches!(self.stage, Stage::Checking { .. }) => {
+                    self.record_check(event);
+                }
                 Ok(Event::Log(text)) => {
+                    self.monitor.activity();
                     self.append_log(&text);
                     changed = true;
                 }
@@ -1195,6 +1238,9 @@ impl Wizard {
                 }
                 Ok(
                     Event::Model(_)
+                    | Event::Report(_)
+                    | Event::Fresh { .. }
+                    | Event::Installed(_)
                     | Event::Prompt { .. }
                     | Event::Notice(_)
                     | Event::Completion(_),
@@ -1222,8 +1268,10 @@ impl Wizard {
     }
 
     fn request_close(&mut self) -> win::AnyResult<bool> {
-        if self.stage == Stage::Installing
-            || self.stage == Stage::Stopping && self.session.is_some()
+        if matches!(
+            self.stage,
+            Stage::Installing | Stage::Checking { recover: true }
+        ) || self.stage == Stage::Stopping && self.session.is_some()
         {
             return Ok(false);
         }
@@ -1353,7 +1401,7 @@ fn confirm_close(window: &gui::WindowMain, wizard: &RefCell<Wizard>) -> win::Any
     // MessageBox runs a nested event loop; drop the borrow before it pumps WM_TIMER.
     let ask = {
         let state = wizard.borrow();
-        state.session.is_some() && state.stage != Stage::Stopping
+        state.session.is_some() && !matches!(state.stage, Stage::Stopping | Stage::Checking { .. })
     };
     Ok(!ask
         || window.hwnd().MessageBox(
@@ -1366,14 +1414,25 @@ fn confirm_close(window: &gui::WindowMain, wizard: &RefCell<Wizard>) -> win::Any
         )? == co::DLGID::YES)
 }
 
-pub(super) fn run() -> win::AnyResult<Option<Installation>> {
-    let window = gui::WindowMain::new(gui::WindowMainOpts {
+fn confirm_recovery(window: &gui::WindowMain) -> win::SysResult<bool> {
+    Ok(window.hwnd().MessageBox(
+        tr("Restore the missing bridge, apply saved settings and start Cataly and chat as needed? Waiting messages may use your account.", "필요한 연결 파일을 복원하고 저장된 설정으로 Cataly와 채팅을 다시 시작할까요? 대기 메시지에 답하면서 계정 사용량을 쓸 수 있어요."),
+        TITLE, co::MB::YESNO | co::MB::DEFBUTTON2 | co::MB::ICONQUESTION,
+    )? == co::DLGID::YES)
+}
+
+fn setup_window() -> gui::WindowMain {
+    gui::WindowMain::new(gui::WindowMainOpts {
         title: TITLE,
         size: point(WIDTH, HEIGHT),
         class_icon: gui::Icon::Id(101),
         class_bg_brush: gui::Brush::Color(co::COLOR::WINDOW),
         ..Default::default()
-    });
+    })
+}
+
+pub(super) fn run() -> win::AnyResult<Option<Installation>> {
+    let window = setup_window();
     let wizard = Wizard::new(&window);
     let (action, close, link, update) = (
         wizard.action.clone(),
@@ -1383,10 +1442,16 @@ pub(super) fn run() -> win::AnyResult<Option<Installation>> {
     );
     let wizard = Rc::new(RefCell::new(wizard));
     bind_choices(&wizard);
+    wizard.borrow().monitor.bind(&wizard);
     action.on().bn_clicked({
         let wizard = wizard.clone();
         let window = window.clone();
         move || {
+            let recover =
+                matches!(wizard.borrow().stage, Stage::Report(r) if r.action() == Action::Recover);
+            if recover && !confirm_recovery(&window)? {
+                return Ok(());
+            }
             if wizard.borrow_mut().action()? {
                 window.close();
             }
@@ -1417,8 +1482,8 @@ pub(super) fn run() -> win::AnyResult<Option<Installation>> {
             let mut wizard = wizard.borrow_mut();
             if wizard.stage == Stage::CodexRequired {
                 wizard.send_answer("skip".into())?;
-            } else if wizard.stage.can_connect() {
-                wizard.begin_install()?;
+            } else if wizard.stage.can_connect() || matches!(wizard.stage, Stage::Report(_)) {
+                wizard.offer_install()?;
             }
             Ok(())
         }

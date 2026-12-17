@@ -10,6 +10,8 @@ mod choices;
 mod guide;
 
 #[cfg(windows)]
+mod status;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(windows)]

@@ -51,6 +51,33 @@ pub(super) fn matches_pin(path: &Path, digest: &str, size: u64) -> bool {
     sys::hex(hash.finish().as_ref()) == digest
 }
 
+#[derive(Default)]
+struct Progress {
+    written: usize,
+    reported: u128,
+}
+
+impl Progress {
+    // The HTTP sink is capped at `size`. Reserve 100 for a successful end of stream.
+    fn advance(&mut self, count: usize, size: usize) -> Option<u128> {
+        self.written += count;
+        if self.written >= size {
+            return None;
+        }
+        let percent = self.written as u128 * 100 / size as u128;
+        if percent == self.reported {
+            return None;
+        }
+        self.reported = percent;
+        Some(percent)
+    }
+}
+
+fn progress(text: &str) -> Result<(), String> {
+    super::out::wizard_frame('G', text)
+        .map_err(|err| format!("The setup window was disconnected: {err}"))
+}
+
 /// Download one fixed GitHub release asset, verifying it before publishing under a new name.
 pub(super) async fn install(
     url: &str,
@@ -68,12 +95,27 @@ pub(super) async fn install(
     }
     let cap = usize::try_from(size).map_err(|_| "the release asset is too large")?;
     let mut stage = Stage::create(destination)?;
+    let show = super::out::wizard_active() && std::env::var_os("CATALY_SETUP_PROGRESS").is_some();
+    let mut transfer = Progress::default();
+    if show {
+        progress("omp-download 0")?;
+    }
     tokio::time::timeout(
         Duration::from_secs(600),
-        http::download_into(url, cap, github, &mut |chunk| stage.write(chunk)),
+        http::download_into(url, cap, github, &mut |chunk| {
+            stage.write(chunk)?;
+            if show && let Some(percent) = transfer.advance(chunk.len(), cap) {
+                progress(&format!("omp-download {percent}"))?;
+            }
+            Ok(())
+        }),
     )
     .await
     .map_err(|_| "the download did not finish within 10 minutes")??;
+    if show && transfer.written == cap {
+        progress("omp-download 100")?;
+        progress("omp-verify")?;
+    }
     stage.publish(digest, size)
 }
 
@@ -165,6 +207,24 @@ mod tests {
     use super::*;
     use crate::sys::fs::tests::{grant_world_read, scratch};
     use std::io::Read;
+
+    #[test]
+    fn progress_counts_saved_bytes_once_per_percent_and_waits_for_eof() {
+        let mut transfer = Progress::default();
+        assert_eq!(transfer.advance(9, 1000), None);
+        assert_eq!(transfer.advance(1, 1000), Some(1));
+        assert_eq!(transfer.advance(9, 1000), None);
+        assert_eq!(transfer.advance(980, 1000), Some(99));
+        assert_eq!(transfer.advance(1, 1000), None);
+        assert_eq!(transfer.written, 1000);
+    }
+
+    #[test]
+    fn progress_does_not_round_up_or_overflow_on_the_last_chunk() {
+        let mut transfer = Progress::default();
+        assert_eq!(transfer.advance(usize::MAX - 1, usize::MAX), Some(99));
+        assert_eq!(transfer.advance(1, usize::MAX), None);
+    }
 
     fn executable_head() -> Vec<u8> {
         let mut bytes = Vec::new();

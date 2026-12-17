@@ -162,6 +162,101 @@ fn install_for_wizard(hub: &TestHub) -> PathBuf {
         .join(format!("local/Cataly/versions/{V1}/cataly.exe"))
 }
 
+fn onboarding_step(hub: &TestHub, runtime: &Path, flag: &str) -> String {
+    let output = hub
+        .sandboxed(runtime)
+        .env("CATALY_RELEASE_KEY", key_hex())
+        .env("PATH", "")
+        .args(["--internal-windows-onboarding", flag])
+        .creation_flags(NO_WINDOW)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(TEST_BOT_TOKEN));
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn doctor(hub: &TestHub, runtime: &Path, flag: &str) -> String {
+    let stdout = onboarding_step(hub, runtime, flag);
+    let mut lines = stdout.lines();
+    let reason = lines.next_back().unwrap().strip_prefix("\x1eR ").unwrap();
+    assert!(lines.all(|line| matches!(
+        line,
+        "\x1eG check-config" | "\x1eG check-hub" | "\x1eG check-chat" | "\x1eG repair"
+    )));
+    reason.to_owned()
+}
+
+#[test]
+fn setup_doctor_refuses_bad_settings_foreign_bridges_and_session_authority() {
+    let mut hub = TestHub::new("");
+    let runtime = install_for_wizard(&hub);
+    let bridge = hub.root.join("home/.omp/agent/extensions/cataly.ts");
+    std::fs::remove_file(hub.config_path()).unwrap();
+    assert_eq!(doctor(&hub, &runtime, "--diagnose"), "setup");
+    assert!(!hub.config_path().exists());
+
+    hub.write_config(&format!("[broken = \"{TEST_BOT_TOKEN}\"\n"));
+    let corrupt = std::fs::read(hub.config_path()).unwrap();
+    for flag in ["--diagnose", "--recover"] {
+        assert_eq!(doctor(&hub, &runtime, flag), "config");
+    }
+    assert_eq!(std::fs::read(hub.config_path()).unwrap(), corrupt);
+
+    hub.write_config("[update]\ncheck = false\n");
+    std::fs::write(&bridge, "unrelated extension").unwrap();
+    for flag in ["--diagnose", "--recover"] {
+        assert_eq!(doctor(&hub, &runtime, flag), "bridge-conflict");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&bridge).unwrap(),
+        "unrelated extension"
+    );
+    std::fs::remove_file(&bridge).unwrap();
+    hub.env.push(("CATALY_LAUNCH".into(), "session".into()));
+    assert_eq!(doctor(&hub, &runtime, "--recover"), "blocked");
+    assert!(!bridge.exists());
+    assert!(!hub.state().join("cataly.db").exists());
+}
+
+#[test]
+fn setup_doctor_waits_for_consent_and_reloads_without_restarting() {
+    let hub = TestHub::new("[update]\ncheck = false\n");
+    let runtime = install_for_wizard(&hub);
+    let bridge = hub.root.join("home/.omp/agent/extensions/cataly.ts");
+    let expected = std::fs::read(&bridge).unwrap();
+    let diagnose = || doctor(&hub, &runtime, "--diagnose");
+    let recover = || doctor(&hub, &runtime, "--recover");
+    assert_eq!(diagnose(), "hub-off");
+    std::fs::remove_file(&bridge).unwrap();
+    assert_eq!(diagnose(), "bridge");
+    assert!(!bridge.exists());
+    assert!(!hub.state().join("cataly.db").exists());
+
+    // Starting the hub is not proof of working chat: this home has no Discord configuration.
+    assert_eq!(recover(), "setup");
+    assert_eq!(std::fs::read(&bridge).unwrap(), expected);
+    let status = || hub.json(&["status", "--json"]);
+    let before = status();
+    hub.write_config("[update]\ncheck = false\n# owner edit\n");
+    let saved = std::fs::read(hub.config_path()).unwrap();
+    assert_eq!(diagnose(), "stale");
+    assert_eq!(status()["config_digest"], before["config_digest"]);
+    assert_eq!(recover(), "setup");
+    let after = status();
+    assert_eq!(after["pid"], before["pid"]);
+    assert_eq!(after["config_digest"], support::release::sha256(&saved));
+    assert_eq!(std::fs::read(hub.config_path()).unwrap(), saved);
+    stop_installed_hub(&hub);
+
+    // A held single-instance guard without a reachable pipe is not permission to start again.
+    let lock = std::fs::File::open(hub.state().join("hub.lock")).unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(diagnose(), "hub-timeout");
+    assert_eq!(recover(), "hub-timeout");
+    assert_eq!(hub.cli(&["status"]).status.code(), Some(3));
+}
+
 #[derive(Clone, Copy)]
 enum WizardAction {
     StopAtInvite,
@@ -760,6 +855,11 @@ fn native_onboarding_finds_stock_omp_outside_path_and_answers_in_the_home_channe
     std::fs::create_dir(&dir).unwrap();
     let exe = dir.join("omp.exe");
     std::fs::copy(installed_omp(), &exe).unwrap();
+    let before = std::fs::read(hub.config_path()).unwrap();
+    let prepared = onboarding_step(&hub, &runtime, "--prepare-omp");
+    assert!(prepared.lines().any(|line| line == "\x1eG omp-ready"));
+    assert!(!prepared.contains("omp-download"));
+    assert_eq!(std::fs::read(hub.config_path()).unwrap(), before);
     let bridge = agent.join("extensions/cataly.ts");
     let expected = std::fs::read(&bridge).unwrap();
     std::fs::remove_file(&bridge).unwrap();
@@ -794,7 +894,23 @@ fn native_onboarding_finds_stock_omp_outside_path_and_answers_in_the_home_channe
             .any(|m| m["message_reference"]["message_id"] == id && m["content"] == "ok")
             .then_some(())
     });
+    // A new OMP transcript may not exist on disk until its first turn.
+    verify_chat_recovery(&hub, &runtime, wait);
     stop_installed_hub(&hub);
+}
+
+fn verify_chat_recovery(hub: &TestHub, runtime: &Path, wait: Duration) {
+    let chat = || hub.json(&["chat", "status", "--json"]);
+    let diagnose = || doctor(hub, runtime, "--diagnose");
+    hub.until(wait, || (diagnose() == "ready").then_some(()));
+    let original = chat();
+    let session = original["session"]["session_id"].as_str().unwrap();
+    let stopped = hub.cli(&["chat", "stop"]);
+    assert!(stopped.status.success(), "{}", text(&stopped));
+    hub.until(wait, || (diagnose() == "chat-off").then_some(()));
+    assert_eq!(chat()["phase"], "stopped");
+    assert_eq!(doctor(hub, runtime, "--recover"), "ready");
+    assert_eq!(chat()["session"]["session_id"], session);
 }
 
 #[test]
