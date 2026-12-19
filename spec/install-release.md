@@ -100,7 +100,7 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 7. The install script needs only a POSIX shell, `curl`, `uname`, and `sha256sum` or `shasum`. It refuses any host
    other than Linux x86_64 or macOS arm64 and names the supported pair.
 8. Release selection: no argument means the highest stable Cataly version among the 30 newest releases
-   (excluding prereleases and drafts; at most 8 MiB for the list). An exact tag selects that release including
+   (excluding prereleases and drafts). An exact tag selects that release including
    prereleases; a local folder selects the assets in it. If no stable release exists yet, the script says so
    and suggests an exact tag.
 9. Downloads use HTTPS only, follow redirects only to HTTPS, and have bounds: 10 s to connect, 120 s per asset,
@@ -180,8 +180,8 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     disagreement is reported with the path and the exact repair command; status itself changes only the records
     (requirement 28).
 32. Check reports the latest stable release (or the given tag) against the current version: newer, same, or older.
-    It downloads only the GitHub release metadata (at most 8 MiB for the list or 1 MiB for an exact tag,
-    15 s total) and changes nothing.
+    It reads only the GitHub release metadata (15 s total) and changes nothing. The list and exact-tag
+    checks stream the response without a fixed byte limit, skipping notes and unrelated fields.
 33. Install and restart (IR-27): an explicit option on update and rollback for a running daemon. Steps: ask the
     daemon for orderly shutdown (session-host area defines it) and wait up to 60 s for the socket to close; switch;
     start the new daemon the same way it was started (the user service if enabled, otherwise detached); wait up to

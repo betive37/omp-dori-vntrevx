@@ -41,14 +41,18 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/cataly-install.XXXXXX") || fail "no temporary f
 chmod 700 "$tmp"
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
-# fetch <url> <file> <max bytes> [seconds] [error]: HTTPS only, redirects to HTTPS only, bounded.
-fetch() {
+download() {
 	command -v curl >/dev/null 2>&1 || fail "curl is not installed"
-	curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time "${4:-120}" \
-		--max-filesize "$3" -o "$tmp/$2" "$1" || fail "${5:-download of $2 failed or exceeded its limit}"
+	curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 "$@"
+}
+
+# fetch <asset url> <file> <max bytes>
+fetch() {
+	download --max-time 120 --max-filesize "$3" -o "$tmp/$2" "$1" ||
+		fail "download of $2 failed or exceeded its limit"
 	# Older curl versions enforce --max-filesize only when the server sends Content-Length.
 	size=$(wc -c <"$tmp/$2" | tr -d ' ')
-	[ "$size" -le "$3" ] || fail "${5:-$2 is larger than $3 bytes}"
+	[ "$size" -le "$3" ] || fail "$2 is larger than $3 bytes"
 }
 
 source_dir=""
@@ -73,18 +77,21 @@ if [ -n "$source_dir" ]; then
 	cp "$source_dir/cataly-$version.ts" "$tmp/" 2>/dev/null || fail "cataly-$version.ts is missing"
 else
 	if [ -z "$tag" ]; then
-		fetch "https://api.github.com/repos/$REPO/releases?per_page=30" releases.json 8388608 15 \
-			"GitHub's release list is unreachable or exceeds 8 MiB; try again, or pass an exact tag such as v0.2.0"
+		download --max-time 15 -o "$tmp/releases.json" "https://api.github.com/repos/$REPO/releases?per_page=30" ||
+			fail "GitHub's release list is unreachable; try again, or pass an exact tag such as v0.2.0"
 		# The repository also holds prereleases and releases of other software. A Cataly release is
 		# tagged v<major>.<minor>.<patch> and carries SHA256SUMS and cataly-<version>.ts; the newest
 		# stable one that is neither a draft nor a prerelease is chosen. The list is read as JSON:
 		# records split at quotes alternate between structure and string text (an escaped quote
-		# continues its string), so field order and text inside strings do not matter. Each line
-		# printed: major minor patch tag, then 1 when it also carries this host's binary and the
-		# signature.
-		newest=$(awk -v target="$target" '
-			function reset() { tag = ""; draft = 0; pre = 0; assets = "\n" }
-			function has(name) { return index(assets, "\n" name "\n") > 0 }
+		# continues its string). No relevant key, tag or asset name contains a quote, so discard
+		# those strings piece by piece instead of joining up release notes. Each line printed:
+		# major minor patch tag, then 1 when it also carries this host's binary and the signature.
+		newest=$(LC_ALL=C awk -v target="$target" '
+			function reset(  name) {
+				tag = ""; draft = 0; pre = 0
+				for (name in assets) delete assets[name]
+			}
+			function has(name) { return name in assets }
 			function flush(  v, n) {
 				if (tag !~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ || draft || pre) return
 				v = substr(tag, 2)
@@ -97,7 +104,7 @@ else
 				if (depth == 1 && key == "tag_name") tag = v
 				if (depth == 1 && key == "draft") draft = (v == "true")
 				if (depth == 1 && key == "prerelease") pre = (v == "true")
-				if (depth == 2 && key == "name") assets = assets v "\n"
+				if (depth == 2 && key == "name") assets[v] = 1
 			}
 			function word_end() {
 				if (word != "") value(word)
@@ -108,27 +115,34 @@ else
 				for (i = 1; i <= n; i++) {
 					c = substr(t, i, 1)
 					if (c ~ /[A-Za-z0-9.+-]/) {
-						if (expecting) word = word c
+						# Only boolean literals matter; still consume numbers and null for other fields.
+						if (expecting && length(word) < length("false")) word = word c
 						continue
 					}
 					word_end()
 					if (c == ":") { key = last; expecting = 1 }
 					else if (c == "[") expecting = 0
-					else if (c == "{") { expecting = 0; depth++; if (depth == 1) reset() }
-					else if (c == "}") { if (depth == 1) flush(); depth-- }
+					else if (c == "{") {
+						expecting = 0
+						if (++depth == 1) {
+							if (++count > 30) exit
+							reset()
+						}
+					} else if (c == "}") { if (depth == 1) flush(); depth-- }
 				}
 				word_end()
 			}
 			BEGIN { RS = "\"" }
 			{
-				if (!inside) { structure($0); inside = 1; text = ""; next }
-				text = text $0
+				if (!inside) { structure($0); inside = 1; escaped = 0; next }
 				n = 0
 				while (n < length($0) && substr($0, length($0) - n, 1) == "\\") n++
-				if (n % 2 == 1) { text = text "\""; next }
+				if (n % 2 == 1) { escaped = 1; next }
 				inside = 0
-				if (expecting) value(text)
-				else last = text
+				if (expecting) {
+					if (escaped || key == "") expecting = 0
+					else value($0)
+				} else last = (!escaped && $0 ~ /^(tag_name|draft|prerelease|name)$/) ? $0 : ""
 			}
 		' "$tmp/releases.json" | sort -k1,1n -k2,2n -k3,3n | tail -n 1)
 		[ -n "$newest" ] || fail "no stable Cataly release is published yet; pass an exact tag such as v0.2.0"

@@ -1,5 +1,5 @@
 //! The one HTTP client and policy (DESIGN 5.1; MSG-05, MSG-06; DISC-OUT req. 4-11): 5 s connect, a
-//! per-attempt deadline, no redirects, response bodies capped at 2 MiB by default, TLS through rustls with the
+//! per-attempt deadline, no redirects, buffered calls capped at 2 MiB, TLS through rustls with the
 //! ring provider and the webpki root set. Plain `http` is accepted only for a loopback host, which
 //! is how tests point a relay at a fake server.
 //!
@@ -371,17 +371,6 @@ pub(crate) async fn call(
     base: &Base,
     req: &Request<'_>,
     policy: Policy,
-    observe: impl FnMut(&Response),
-) -> Outcome {
-    call_with_cap(base, req, policy, BODY_CAP, observe).await
-}
-
-/// Like [`call`], with the caller's byte limit enforced as the response arrives.
-pub(crate) async fn call_with_cap(
-    base: &Base,
-    req: &Request<'_>,
-    policy: Policy,
-    cap: usize,
     mut observe: impl FnMut(&Response),
 ) -> Outcome {
     let started = Instant::now();
@@ -391,7 +380,7 @@ pub(crate) async fn call_with_cap(
     let mut maybe_sent: Option<String> = None;
     loop {
         attempt += 1;
-        let result = timeout(policy.attempt, once(base, req, cap, None))
+        let result = timeout(policy.attempt, once(base, req, BODY_CAP, None))
             .await
             .unwrap_or_else(|_| Err(Attempt::Unknown("no complete answer in time".into())));
         let elapsed = started.elapsed();
@@ -475,7 +464,11 @@ pub(crate) async fn status_at(ip: IpAddr, host: &str, path: &str) -> Result<u16,
         json: None,
         kind: Kind::Read,
     };
-    match timeout(CONNECT_TIMEOUT, exchange(tls, &base, &req, 4096, None)).await {
+    let status = async {
+        let (_driver, response) = exchange(tls, &base, &req).await?;
+        read_response(response, 4096, None).await
+    };
+    match timeout(CONNECT_TIMEOUT, status).await {
         Ok(Ok(r)) => Ok(r.status),
         Ok(Err(Attempt::NotSent(e) | Attempt::Unknown(e))) => Err(e),
         Err(_) => Err("no answer in time".into()),
@@ -599,6 +592,49 @@ async fn once(
     cap: usize,
     sink: Option<&mut ChunkSink<'_>>,
 ) -> Result<Response, Attempt> {
+    let (_driver, response) = start(base, req).await?;
+    read_response(response, cap, sink).await
+}
+
+/// A single request with backpressure from a streaming parser. Successful
+/// bodies go only to the receiver; error replies retain the usual byte cap.
+/// The caller bounds the whole operation and discards partial results on error.
+pub(crate) async fn stream_once(
+    base: &Base,
+    req: &Request<'_>,
+    frames: tokio::sync::mpsc::Sender<Bytes>,
+) -> Result<Response, String> {
+    let message = |e| match e {
+        Attempt::NotSent(why) | Attempt::Unknown(why) => why,
+    };
+    let (_driver, response) = start(base, req).await.map_err(message)?;
+    if !response.status().is_success() {
+        return read_response(response, BODY_CAP, None)
+            .await
+            .map_err(message);
+    }
+    let (parts, mut body) = response.into_parts();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| "response body unreadable")?;
+        if let Ok(data) = frame.into_data()
+            && !data.is_empty()
+            && frames.send(data).await.is_err()
+        {
+            // The parser already rejected the document. Return its error.
+            break;
+        }
+    }
+    Ok(Response {
+        status: parts.status.as_u16(),
+        headers: parts.headers,
+        body: Bytes::new(),
+    })
+}
+
+async fn start(
+    base: &Base,
+    req: &Request<'_>,
+) -> Result<(Driver, hyper::Response<hyper::body::Incoming>), Attempt> {
     let tcp = timeout(
         CONNECT_TIMEOUT,
         TcpStream::connect((base.host.as_str(), base.port)),
@@ -607,7 +643,7 @@ async fn once(
     .map_err(|_| Attempt::NotSent("connect timed out".into()))?
     .map_err(|e| Attempt::NotSent(format!("connect failed: {}", e.kind())))?;
     if !base.tls {
-        return exchange(tcp, base, req, cap, sink).await;
+        return exchange(tcp, base, req).await;
     }
     let name = ServerName::try_from(base.host.clone())
         .map_err(|_| Attempt::NotSent("invalid server name".into()))?;
@@ -621,7 +657,7 @@ async fn once(
     .await
     .map_err(|_| Attempt::NotSent("TLS handshake timed out".into()))?
     .map_err(|e| Attempt::NotSent(format!("TLS handshake failed: {e}")))?;
-    exchange(tls, base, req, cap, sink).await
+    exchange(tls, base, req).await
 }
 
 // Dropping the request future must also stop its connection, even while waiting for headers.
@@ -637,16 +673,14 @@ async fn exchange<S>(
     io: S,
     base: &Base,
     req: &Request<'_>,
-    cap: usize,
-    sink: Option<&mut ChunkSink<'_>>,
-) -> Result<Response, Attempt>
+) -> Result<(Driver, hyper::Response<hyper::body::Incoming>), Attempt>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
         .await
         .map_err(|e| Attempt::NotSent(format!("HTTP handshake failed: {e}")))?;
-    let _driver = Driver(tokio::spawn(conn));
+    let driver = Driver(tokio::spawn(conn));
     let body = req.json.clone().unwrap_or_default();
     let mut builder = hyper::Request::builder()
         .method(req.method.clone())
@@ -667,7 +701,7 @@ where
         .send_request(request)
         .await
         .map_err(|e| Attempt::Unknown(format!("request failed: {e}")))?;
-    read_response(response, cap, sink).await
+    Ok((driver, response))
 }
 
 async fn read_response<B>(
