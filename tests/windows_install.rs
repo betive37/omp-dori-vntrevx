@@ -472,6 +472,56 @@ fn stop_installed_hub(hub: &TestHub) {
 }
 
 #[test]
+fn bootstrap_selects_the_highest_stable_release_after_large_release_notes() {
+    let hub = TestHub::new("");
+    let list = hub.root.join("releases.json");
+    let mut file = std::fs::File::create(&list).unwrap();
+    file.write_all(br#"[{"body":""#).unwrap();
+    let mut notes = std::io::repeat(b'x').take(8 * 1024 * 1024 + 1);
+    std::io::copy(&mut notes, &mut file).unwrap();
+    file.write_all(
+        br#"","tag_name":"v1.9.0","draft":false,"prerelease":false,
+              "assets":[{"name":"SHA256SUMS"},{"name":"cataly-1.9.0-windows-x64"},{"name":"cataly-1.9.0.ts"}]},
+            {"assets":[{"name":"SHA256SUMS"},{"name":"cataly-1.10.0-windows-x64"},{"name":"cataly-1.10.0.ts"}],
+              "tag_name":"v1.10.0","draft":false,"prerelease":false},
+            {"tag_name":"v2.0.0","draft":false,"prerelease":true,
+              "assets":[{"name":"SHA256SUMS"},{"name":"cataly-2.0.0-windows-x64"},{"name":"cataly-2.0.0.ts"}]},
+            {"tag_name":"v3.0.0","assets":[{"name":"SHA256SUMS"},{"name":"cataly-3.0.0-windows-x64"}]}]"#,
+    )
+    .unwrap();
+    drop(file);
+
+    // Load the bootstrap's functions without entering the network or activation stages.
+    let (functions, _) = include_str!("../install.ps1")
+        .split_once("$Tmp = Join-Path")
+        .unwrap();
+    let bootstrap = hub.root.join("select.ps1");
+    std::fs::write(
+        &bootstrap,
+        format!("{functions}\nGet-StableReleaseTag $env:RELEASES\n"),
+    )
+    .unwrap();
+    let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let result = hub
+        .sandboxed(shell)
+        .env("OS", "Windows_NT")
+        .env("PROCESSOR_ARCHITECTURE", "AMD64")
+        .env("BOOTSTRAP", bootstrap)
+        .env("RELEASES", list)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "& ([ScriptBlock]::Create([IO.File]::ReadAllText($env:BOOTSTRAP)))",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", text(&result));
+    assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), "v1.10.0");
+}
+
+#[test]
 fn setup_updates_a_running_native_hub_and_keeps_its_settings() {
     use support::release::{bump, release, variant};
 

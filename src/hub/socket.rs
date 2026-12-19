@@ -19,7 +19,7 @@ use super::dispatch::{self, Authority};
 use crate::host::Role;
 use crate::log;
 use crate::proto::{self, EventsParams, MAX_LINE, Response, code, method};
-use crate::store::{EventRecord, FollowRead};
+use crate::store::{EventRecord, FollowPage, FollowRead};
 use crate::sys::peer::check_peer;
 
 const MAX_CONNECTIONS: usize = 64;
@@ -352,9 +352,9 @@ async fn follow(
     let mut stop = hub.shutdown.clone();
     let (mut last, mut page) = if let Some(after) = params.after {
         let (head, first) = tokio::sync::oneshot::channel();
-        let load = hub
-            .store
-            .read_follower(FollowRead::Wake, move |r| r.follow_batch(after, Some(head)));
+        let load = hub.store.read_follower(FollowRead::Wake, move |r| {
+            r.follow_batch(after, FollowPage::Start(head))
+        });
         let deliver = async {
             let Ok(event) = first.await else {
                 return true; // Empty page or failed read.
@@ -375,7 +375,7 @@ async fn follow(
             .store
             .read_follower(FollowRead::Wake, |r| {
                 let last = r.last_event_id()?;
-                Ok((last, r.follow_batch(last, None)))
+                Ok((last, r.follow_batch(last, FollowPage::Steady)))
             })
             .await;
         match start {
@@ -391,23 +391,29 @@ async fn follow(
         }
     };
     let mut closed = [0u8; 1];
-    let read = |after, mode| {
+    let read = |after, mode, size| {
         hub.store
-            .read_follower(mode, move |r| r.follow_batch(after, None))
+            .read_follower(mode, move |r| r.follow_batch(after, size))
     };
-    let mut flush_first = params.after.is_none();
+    let mut head_sent = params.after.is_some();
     while let Ok(batch) = page {
         if *stop.borrow() {
             return;
         }
         last = batch.through.unwrap_or(last);
-        let sending = emit(writer, id, batch.events, flush_first);
-        flush_first = true;
+        let initial = std::mem::take(&mut head_sent);
+        let sending = emit(writer, id, batch.events, !initial);
         if batch.full {
             // Start the next bounded read before encoding this batch. A stalled write can
             // hold only one lookahead, never a database snapshot or an unbounded producer.
-            let Some(next) = send_while_reading(read(last, FollowRead::Lookahead), sending).await
-            else {
+            // Give short replays another turn on the warm reader before
+            // allowing sustained backlogs to open a second SQLite cache.
+            let load = if initial {
+                read(last, FollowRead::Wake, FollowPage::FirstLookahead)
+            } else {
+                read(last, FollowRead::Lookahead, FollowPage::Steady)
+            };
+            let Some(next) = send_while_reading(load, sending).await else {
                 return;
             };
             page = next;
@@ -422,7 +428,7 @@ async fn follow(
             _ = tokio::io::AsyncReadExt::read(reader, &mut closed) => return,
             _ = stop.changed() => return,
         }
-        page = read(last, FollowRead::Wake).await;
+        page = read(last, FollowRead::Wake, FollowPage::Steady).await;
     }
 }
 

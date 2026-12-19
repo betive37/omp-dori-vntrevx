@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use tokio::sync::oneshot;
 
-use super::{DeliveryAttempt, EventRecord, EventSummary, JobRow, RunRecord};
+use super::{DeliveryAttempt, EventRecord, EventSummary, FollowPage, JobRow, RunRecord};
 
 #[cfg(test)]
 mod delivery_tests;
@@ -34,6 +34,9 @@ const WAITING_DELIVERIES: &str = "SELECT event_id, destination, 0 AS uncertain, 
 /// batch by payload as well as rows, so a slow reader cannot pin hundreds of large bodies.
 const BATCH_ROWS: u32 = 256;
 const BATCH_BYTES: usize = 1024 * 1024;
+/// Each follower may hold the page being sent and one speculative read,
+/// plus the row that crossed each byte threshold.
+const REPLAY_BYTES: usize = BATCH_BYTES / 4;
 
 pub(crate) struct EventBatch {
     pub(crate) events: Vec<EventRecord>,
@@ -196,16 +199,21 @@ impl Reads {
     pub(crate) fn follow_batch(
         &self,
         after: i64,
-        first: Option<oneshot::Sender<EventRecord>>,
+        page: FollowPage,
     ) -> rusqlite::Result<EventBatch> {
         // event_batch stops stepping at the row cap. A redundant bound LIMIT makes
         // SQLite recompile this cached statement on every execution.
         let mut stmt = self.0.prepare_cached(&format!(
             "SELECT {EVENT_COLUMNS}, NULL FROM events WHERE id > ?1 ORDER BY id"
         ))?;
-        // Each socket can hold a page in flight and a page of lookahead. Target half
-        // the router's payload budget across both, plus their crossing rows.
-        event_batch(stmt.query([after])?, BATCH_BYTES / 4, first)
+        // Yield the warm reader promptly, then limit the first speculative
+        // read without paying for small queries throughout a long replay.
+        let (budget, first) = match page {
+            FollowPage::Start(head) => (REPLAY_BYTES / 4, Some(head)),
+            FollowPage::FirstLookahead => (REPLAY_BYTES / 2, None),
+            FollowPage::Steady => (REPLAY_BYTES, None),
+        };
+        event_batch(stmt.query([after])?, budget, first)
     }
 
     /// Stream by ID if there are few old rows to skip, the head is dense, or the result is

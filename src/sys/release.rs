@@ -4,14 +4,13 @@
 
 use std::cmp::Ordering;
 use std::fmt;
-#[cfg(unix)]
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::relay::http::{self, Base, Kind, Outcome, Policy, Request};
+use crate::relay::http::{self, Base, Kind, Request};
 
 /// The product version, from the package manifest (IR req. 6).
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -103,7 +102,6 @@ const fn build_stamp() -> [u8; STAMP_LEN] {
 pub(crate) const SUMS_MAX: u64 = 64 * 1024;
 pub(crate) const EXTENSION_MAX: u64 = 1024 * 1024;
 pub(crate) const BINARY_MAX: u64 = 128 * 1024 * 1024;
-pub(crate) const METADATA_MAX: usize = 1024 * 1024;
 pub(crate) const SIGNATURE_MAX: u64 = 1024;
 /// The candidate's version report: 5 s, 64 KiB.
 pub(crate) const REPORT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -541,8 +539,8 @@ impl Release {
 const LISTED: u32 = 30;
 
 /// Reads the newest stable Cataly release, or the release of `tag` (IR req. 8, 32): one request,
-/// 15 s in all, at most 1 MiB. `Ok(None)` when no stable release exists yet. Either must carry
-/// the four assets this host installs.
+/// 15 s in all. `Ok(None)` when no stable release exists yet. Either must carry the four assets
+/// this host installs.
 pub(crate) async fn fetch_release(
     api: &Base,
     tag: Option<&str>,
@@ -564,32 +562,62 @@ pub(crate) async fn fetch_release(
         json: None,
         kind: Kind::Read,
     };
-    let policy = Policy {
-        attempt: METADATA_TIMEOUT,
-        attempts: 1,
-        budget: Duration::ZERO,
-    };
-    let outcome = tokio::time::timeout(METADATA_TIMEOUT, http::call(api, &req, policy, |_| {}))
-        .await
-        .map_err(|_| "GitHub gave no answer within 15 s".to_string())?;
-    let body = match outcome {
-        Outcome::Done(r) => r.body,
-        Outcome::Rejected(r) if r.status == 404 => return Ok(None),
-        Outcome::Rejected(r) => return Err(format!("GitHub answered HTTP {}", r.status)),
-        Outcome::RateLimited(d) => {
-            return Err(format!("GitHub asked to wait {} s", d.as_secs()));
+    let exact = tag.is_some();
+    let request = async {
+        // GitHub includes all notes and asset descriptions. Bound queued frames
+        // instead of total bytes; dropping the request also unblocks the parser.
+        let (send, frames) = tokio::sync::mpsc::channel(2);
+        let parsed = tokio::task::spawn_blocking(move || {
+            let body = BufReader::new(Metadata {
+                frames,
+                chunk: hyper::body::Bytes::new(),
+            });
+            if exact {
+                let release = parse_release(body)?;
+                release.complete()?;
+                Ok(Some(release))
+            } else {
+                latest(body)
+            }
+        });
+        let response = http::stream_once(api, &req, send)
+            .await
+            .map_err(|why| format!("GitHub: {why}"))?;
+        match response.status {
+            200..=299 => parsed
+                .await
+                .map_err(|e| format!("release reader failed: {e}"))?,
+            404 => Ok(None),
+            429 => {
+                let wait = response.retry_after().map_or(1, |d| d.as_secs());
+                Err(format!("GitHub asked to wait {wait} s"))
+            }
+            408 | 500.. => Err(format!("GitHub: HTTP {}", response.status)),
+            status => Err(format!("GitHub answered HTTP {status}")),
         }
-        Outcome::Uncertain(why) | Outcome::Failed(why) => return Err(format!("GitHub: {why}")),
     };
-    if body.len() > METADATA_MAX {
-        return Err("the release metadata is larger than 1 MiB".into());
+    tokio::time::timeout(METADATA_TIMEOUT, request)
+        .await
+        .map_err(|_| "GitHub gave no answer within 15 s".to_string())?
+}
+
+struct Metadata {
+    frames: tokio::sync::mpsc::Receiver<hyper::body::Bytes>,
+    chunk: hyper::body::Bytes,
+}
+
+impl Read for Metadata {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.chunk.is_empty() {
+            let Some(chunk) = self.frames.blocking_recv() else {
+                return Ok(0);
+            };
+            self.chunk = chunk;
+        }
+        let n = out.len().min(self.chunk.len());
+        hyper::body::Buf::copy_to_slice(&mut self.chunk, out.split_at_mut(n).0);
+        Ok(n)
     }
-    if tag.is_some() {
-        let release = parse_release(&body)?;
-        release.complete()?;
-        return Ok(Some(release));
-    }
-    latest(&body)
 }
 
 #[derive(Deserialize)]
@@ -629,8 +657,8 @@ impl RawRelease {
     }
 }
 
-fn parse_release(body: &[u8]) -> Result<Release, String> {
-    serde_json::from_slice::<RawRelease>(body)
+fn parse_release(body: impl Read) -> Result<Release, String> {
+    serde_json::from_reader::<_, RawRelease>(body)
         .map_err(|_| "the release metadata is unreadable".to_string())?
         .release()
 }
@@ -638,19 +666,46 @@ fn parse_release(body: &[u8]) -> Result<Release, String> {
 /// The newest stable Cataly release in a release list. Drafts, prereleases, tags that are not
 /// `v<version>` and releases of other software are skipped; the one chosen must be complete for
 /// this host.
-fn latest(body: &[u8]) -> Result<Option<Release>, String> {
-    let list: Vec<RawRelease> =
-        serde_json::from_slice(body).map_err(|_| "the release list is unreadable".to_string())?;
-    let newest = list
-        .into_iter()
-        .filter(|r| !r.prerelease)
-        .filter_map(|r| r.release().ok())
-        .filter(|r| r.version.stable() && r.is_cataly())
-        .max_by(|a, b| a.version.cmp(&b.version));
-    match newest {
-        Some(r) => r.complete().map(|()| Some(r)),
-        None => Ok(None),
+fn latest(body: impl Read) -> Result<Option<Release>, String> {
+    use serde::Deserializer as _;
+
+    struct Newest;
+
+    impl<'de> serde::de::Visitor<'de> for Newest {
+        type Value = Option<Release>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a list of releases")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut list: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut best: Option<Release> = None;
+            while let Some(raw) = list.next_element::<RawRelease>()? {
+                if !raw.prerelease
+                    && let Ok(r) = raw.release()
+                    && r.version.stable()
+                    && r.is_cataly()
+                    && best.as_ref().is_none_or(|b| r.version >= b.version)
+                {
+                    best = Some(r);
+                }
+            }
+            Ok(best)
+        }
     }
+
+    let mut de = serde_json::Deserializer::from_reader(body);
+    let newest = de
+        .deserialize_seq(Newest)
+        .and_then(|release| de.end().map(|()| release))
+        .map_err(|_| "the release list is unreadable".to_string())?;
+    if let Some(r) = &newest {
+        r.complete()?;
+    }
+    Ok(newest)
 }
 
 /// Downloads one asset into `dest` (created new, owner-only), at most `cap` bytes, following
@@ -828,12 +883,12 @@ mod tests {
     #[test]
     fn release_metadata() {
         let body = br#"{"tag_name":"v1.4.0","prerelease":false,"assets":[{"name":"SHA256SUMS","browser_download_url":"https://x/SHA256SUMS"}]}"#;
-        let r = parse_release(body).unwrap();
+        let r = parse_release(body.as_slice()).unwrap();
         assert_eq!(r.version.to_string(), "1.4.0");
         assert_eq!(r.asset(SUMS).unwrap(), "https://x/SHA256SUMS");
         assert!(r.asset("nope").is_err());
-        assert!(parse_release(br#"{"tag_name":"1.4.0"}"#).is_err());
-        assert!(parse_release(br#"{"tag_name":"v1.4.0","draft":true}"#).is_err());
+        assert!(parse_release(br#"{"tag_name":"1.4.0"}"#.as_slice()).is_err());
+        assert!(parse_release(br#"{"tag_name":"v1.4.0","draft":true}"#.as_slice()).is_err());
     }
 
     /// A release list entry with these asset names.
@@ -852,6 +907,54 @@ mod tests {
             binary_asset(version),
             extension_asset(version),
         ]
+    }
+
+    #[tokio::test]
+    async fn check_finds_a_stable_release_after_more_than_eight_mib_of_notes() {
+        use std::fmt::Write as _;
+
+        // No Content-Length. The stable entry comes after all the irrelevant notes.
+        let mut response = String::from("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n[");
+        let notes = "x".repeat(300 * 1024);
+        for patch in 1..LISTED {
+            write!(
+                response,
+                r#"{{"tag_name":"v2.0.{patch}","prerelease":true,"body":"{notes}"}},"#
+            )
+            .unwrap();
+        }
+        let stable = entry("v1.2.3", false, false, &full("1.2.3"));
+        write!(response, "{stable}]").unwrap();
+        let (api, _) = http::tests::canned(vec![response]).await;
+        let release = fetch_release(&api, None).await.unwrap().unwrap();
+        assert_eq!(release.tag, "v1.2.3");
+    }
+
+    #[tokio::test]
+    async fn exact_tag_skips_large_notes_and_requires_the_whole_response() {
+        let tag = "v1.2.3";
+        let mut release = entry(tag, false, false, &full("1.2.3"));
+        release["body"] = serde_json::Value::String("x".repeat(2 * 1024 * 1024));
+        let body = release.to_string();
+        let reply = |len| format!("HTTP/1.1 200 OK\r\ncontent-length: {len}\r\n\r\n{body}");
+        let (api, _) = http::tests::canned(vec![reply(body.len()), reply(body.len() + 1)]).await;
+        let found = fetch_release(&api, Some(tag)).await.unwrap().unwrap();
+        assert_eq!(found.tag, tag);
+        assert!(fetch_release(&api, Some(tag)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn release_checks_preserve_http_errors_and_reject_trailing_input() {
+        let (api, _) = http::tests::canned(vec![
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n",
+            "HTTP/1.1 429 Limited\r\nretry-after: 17\r\ncontent-length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n[] false",
+        ])
+        .await;
+        assert!(fetch_release(&api, None).await.unwrap().is_none());
+        let why = fetch_release(&api, None).await.unwrap_err();
+        assert_eq!(why, "GitHub asked to wait 17 s");
+        assert!(fetch_release(&api, None).await.is_err());
     }
 
     #[test]
@@ -880,8 +983,8 @@ mod tests {
             entry("v0.1.3", false, false, &foreign)
         ]);
         assert!(latest(none.to_string().as_bytes()).unwrap().is_none());
-        assert!(latest(b"[]").unwrap().is_none());
-        assert!(latest(b"{}").is_err());
+        assert!(latest(b"[]".as_slice()).unwrap().is_none());
+        assert!(latest(b"{}".as_slice()).is_err());
     }
 
     #[test]

@@ -65,6 +65,7 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::FollowPage;
     use crate::store::tests::{event, open_temp};
 
     #[tokio::test]
@@ -114,7 +115,7 @@ mod tests {
                 let mut at = 0;
                 let mut all = Vec::new();
                 loop {
-                    let batch = r.follow_batch(at, None)?;
+                    let batch = r.follow_batch(at, FollowPage::Steady)?;
                     for row in batch.events {
                         assert!(row.id > at);
                         at = row.id;
@@ -139,14 +140,14 @@ mod tests {
             .unwrap();
         let (head, first) = tokio::sync::oneshot::channel();
         let page = store
-            .read(move |r| r.follow_batch(0, Some(head)))
+            .read(move |r| r.follow_batch(0, FollowPage::Start(head)))
             .await
             .unwrap();
         assert!(page.full);
         let cursor = page.through.unwrap();
         assert_eq!(page.events.last().unwrap().id, cursor);
         let rest = store
-            .read(move |r| r.follow_batch(cursor, None))
+            .read(move |r| r.follow_batch(cursor, FollowPage::FirstLookahead))
             .await
             .unwrap();
         let mut received = vec![first.await.unwrap()];
@@ -157,7 +158,7 @@ mod tests {
         let (head, first) = tokio::sync::oneshot::channel();
         let last = rest.through.unwrap();
         let empty = store
-            .read(move |r| r.follow_batch(last, Some(head)))
+            .read(move |r| r.follow_batch(last, FollowPage::Start(head)))
             .await
             .unwrap();
         assert!(first.await.is_err());
@@ -175,13 +176,13 @@ mod tests {
             .unwrap();
         let (head, first) = tokio::sync::oneshot::channel();
         let page = store
-            .read(move |r| r.follow_batch(0, Some(head)))
+            .read(move |r| r.follow_batch(0, FollowPage::Start(head)))
             .await
             .unwrap();
         assert!(page.full && page.events.is_empty());
         let cursor = page.through.unwrap();
         let rest = store
-            .read(move |r| r.follow_batch(cursor, None))
+            .read(move |r| r.follow_batch(cursor, FollowPage::FirstLookahead))
             .await
             .unwrap();
         assert_eq!(first.await.unwrap(), records[0]);

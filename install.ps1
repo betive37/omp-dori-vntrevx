@@ -207,17 +207,82 @@ function Copy-Bounded([string] $File, [string] $Destination, [long] $Cap) {
     } finally { $Source.Dispose() }
 }
 
-function Get-ReleaseFile([string] $Url, [string] $Destination, [long] $Cap, [int] $Seconds) {
+function Get-ReleaseFile([string] $Url, [string] $Destination, [int] $Seconds, [Nullable[long]] $Cap) {
     # Use the inbox executable, not a PATH shim or PowerShell's curl alias.
     $Curl = Join-Path ([Environment]::SystemDirectory) 'curl.exe'
     $Seconds = [Math]::Min($Seconds, [int][Math]::Ceiling((Get-RemainingMs) / 1000))
+    $SizeArgs = @()
+    if ($null -ne $Cap) { $SizeArgs = @('--max-filesize', $Cap) }
     & $Curl --disable --proto '=https' --proto-redir '=https' --fail --silent --show-error `
-        --location --connect-timeout 10 --max-time $Seconds --max-filesize $Cap `
+        --location --connect-timeout 10 --max-time $Seconds @SizeArgs `
         --user-agent 'Cataly Windows installer' --output $Destination -- $Url
     [void](Get-RemainingMs)
-    if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $Destination).Length -gt $Cap) {
+    if ($null -eq $Cap) {
+        if ($LASTEXITCODE -ne 0) { throw "Download failed for $Url" }
+    } elseif ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $Destination).Length -gt $Cap) {
         throw "Download failed for $Url (maximum $Cap bytes)"
     }
+}
+
+# The inbox JSON reader exposes arrays as item elements. Skip release notes and
+# other unused values in the stream, without building a string or object graph.
+function Read-AssetNames($Reader) {
+    $Reader.ReadStartElement('assets')
+    while ($Reader.IsStartElement('item')) {
+        $Reader.ReadStartElement()
+        while ($Reader.IsStartElement()) {
+            if ($Reader.LocalName -ceq 'name') { $Reader.ReadElementContentAsString() }
+            else { $Reader.Skip() }
+        }
+        $Reader.ReadEndElement()
+    }
+    $Reader.ReadEndElement()
+}
+
+function Get-StableReleaseTag([string] $File) {
+    if ($PSVersionTable.PSEdition -ne 'Core') { Add-Type -AssemblyName System.Runtime.Serialization }
+    $Stream = [IO.File]::OpenRead($File)
+    try {
+        $Reader = [Runtime.Serialization.Json.JsonReaderWriterFactory]::CreateJsonReader(
+            $Stream, [Xml.XmlDictionaryReaderQuotas]::new()
+        )
+        try {
+            if ($Reader.MoveToContent() -ne [Xml.XmlNodeType]::Element -or $Reader.GetAttribute('type') -cne 'array') {
+                throw 'Expected a GitHub release list'
+            }
+            $Reader.ReadStartElement('root')
+            $Best = $null
+            $BestTag = $null
+            for ($Index = 0; $Index -lt 30 -and $Reader.IsStartElement('item'); $Index++) {
+                [void](Get-RemainingMs)
+                $Reader.ReadStartElement()
+                $Draft = $Prerelease = $false
+                $Name = $Names = $null
+                while ($Reader.IsStartElement()) {
+                    switch -CaseSensitive ($Reader.LocalName) {
+                        'draft' { $Draft = $Reader.ReadElementContentAsBoolean() }
+                        'prerelease' { $Prerelease = $Reader.ReadElementContentAsBoolean() }
+                        'tag_name' { $Name = $Reader.ReadElementContentAsString() }
+                        'assets' { $Names = @(Read-AssetNames $Reader) }
+                        default { $Reader.Skip() }
+                    }
+                }
+                $Reader.ReadEndElement()
+                if ($Draft -or $Prerelease -or $Name -cnotmatch "^v$CoreVersion$") { continue }
+                $Number = $Name.Substring(1)
+                if ('SHA256SUMS' -cnotin $Names -or "cataly-$Number-windows-x64" -cnotin $Names `
+                    -or "cataly-$Number.ts" -cnotin $Names) { continue }
+                $Version = [version]$Number
+                if ($null -eq $Best -or $Version -gt $Best) {
+                    $Best = $Version
+                    $BestTag = $Name
+                }
+            }
+            while ($Reader.IsStartElement('item')) { $Reader.Skip() }
+            $Reader.ReadEndElement()
+            return $BestTag
+        } finally { $Reader.Close() }
+    } finally { $Stream.Dispose() }
 }
 
 function Read-Asset([string] $Name, [long] $Cap) {
@@ -229,7 +294,7 @@ function Read-Asset([string] $Name, [long] $Cap) {
             throw "Missing $Name in $From. Run cataly-windows-x64-setup.exe from GitHub Releases, or point -From at a complete signed release folder: SHA256SUMS, SHA256SUMS.sig, cataly-<version>-windows-x64 and cataly-<version>.ts from the same release."
         }
     } else {
-        Get-ReleaseFile "https://github.com/$Repo/releases/download/$Tag/$Name" $Destination $Cap 120
+        Get-ReleaseFile "https://github.com/$Repo/releases/download/$Tag/$Name" $Destination 120 $Cap
     }
 }
 
@@ -279,16 +344,9 @@ try {
     Write-SetupProgress 'manifest'
     if (-not $From -and -not $Tag) {
         $ListFile = Join-Path $Tmp 'releases.json'
-        Get-ReleaseFile "https://api.github.com/repos/$Repo/releases?per_page=30" $ListFile 1048576 15
-        $Releases = Get-Content -Raw -LiteralPath $ListFile | ConvertFrom-Json
-        $Release = $Releases | Where-Object {
-            -not $_.draft -and -not $_.prerelease -and $_.tag_name -cmatch "^v$CoreVersion$" `
-                -and 'SHA256SUMS' -cin $_.assets.name `
-                -and ('cataly-' + $_.tag_name.Substring(1) + '-windows-x64') -cin $_.assets.name `
-                -and ('cataly-' + $_.tag_name.Substring(1) + '.ts') -cin $_.assets.name
-        } | Sort-Object { [version] $_.tag_name.Substring(1) } -Descending | Select-Object -First 1
-        if (-not $Release) { throw 'No stable Cataly release was found; pass an exact -Tag' }
-        $Tag = $Release.tag_name
+        Get-ReleaseFile "https://api.github.com/repos/$Repo/releases?per_page=30" $ListFile 15
+        $Tag = Get-StableReleaseTag $ListFile
+        if (-not $Tag) { throw 'No stable Cataly release was found; pass an exact -Tag' }
     }
     Read-Asset 'SHA256SUMS' 65536
     Write-SetupProgress 'signature'

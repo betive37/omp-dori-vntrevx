@@ -64,6 +64,64 @@ pub(crate) fn launch_token() -> Option<String> {
         .filter(|t| !t.is_empty())
 }
 
+/// Only JSON output without a history filter can skip building the item.
+pub(super) enum FollowItem<'a> {
+    Json(&'a str),
+    Decoded(Value, Option<&'a str>),
+}
+
+/// Validate the same strings, numbers and nesting as `Value`, without retaining
+/// a tree or copying the decoded body. `IgnoredAny` skips some of those checks.
+struct Checked;
+
+impl<'de> serde::Deserialize<'de> for Checked {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        de.deserialize_any(Self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Checked {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+        while seq.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+        while map.next_entry::<Self, Self>()?.is_some() {}
+        Ok(self)
+    }
+}
+
 pub(crate) struct Client {
     #[cfg(unix)]
     reader: BufReader<UnixStream>,
@@ -127,15 +185,13 @@ impl Client {
         line.clear();
         let limit = u64::try_from(MAX_LINE).unwrap_or(u64::MAX) + 1;
         #[cfg(unix)]
-        let read = self.read_line(timeout, limit, line);
+        let read = {
+            self.set_read_timeout(timeout)?;
+            (&mut self.reader).take(limit).read_until(b'\n', line)
+        };
         #[cfg(windows)]
         let read = self.wire.read_line(timeout, limit, line);
-        let read = read.map_err(|e| match e.kind() {
-            ErrorKind::WouldBlock | ErrorKind::TimedOut => {
-                ClientError::Protocol("no answer from the hub in time".into())
-            }
-            _ => closed_or_io(e),
-        })?;
+        let read = read.map_err(read_error)?;
         Ok((read != 0).then_some(line))
     }
 
@@ -153,20 +209,15 @@ impl Client {
     }
 
     #[cfg(unix)]
-    fn read_line(
-        &mut self,
-        timeout: Option<Duration>,
-        limit: u64,
-        line: &mut Vec<u8>,
-    ) -> std::io::Result<usize> {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), ClientError> {
         if let Err(e) = self.reader.get_ref().set_read_timeout(timeout) {
-            // macOS refuses socket options with EINVAL once the hub has closed its end. The read
-            // below still returns what the hub sent before closing, then the end of the stream.
+            // macOS refuses socket options with EINVAL once the hub has closed its end.
+            // The next read can still return what the hub sent before closing.
             if rustix::io::Errno::from_io_error(&e) != Some(rustix::io::Errno::INVAL) {
-                return Err(e);
+                return Err(read_error(e));
             }
         }
-        (&mut self.reader).take(limit).read_until(b'\n', line)
+        Ok(())
     }
 
     /// One request, one reply.
@@ -193,41 +244,151 @@ impl Client {
         }
     }
 
-    /// Streams items until EOF or `each` returns false. For a standard item frame, `each` also
-    /// gets the validated JSON slice so that a JSON consumer need not encode the item again.
-    pub(crate) fn follow<E: From<ClientError>>(
+    // Only borrow the exact Response::item envelope. Parsing the entire interior as
+    // one value rules out trailing fields. All other frames use the regular decoder.
+    fn follow_item<'a>(
+        reply: &'a [u8],
+        prefix: &[u8],
+        raw_only: bool,
+    ) -> Result<Option<FollowItem<'a>>, ClientError> {
+        if let Some(json) = reply
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(b"}\n"))
+            .and_then(|bytes| str::from_utf8(bytes).ok())
+        {
+            if raw_only {
+                if let Ok(item) = serde_json::from_str::<Option<Checked>>(json) {
+                    return Ok(item.map(|Checked| FollowItem::Json(json)));
+                }
+            } else if let Ok(item) = serde_json::from_str::<Option<Value>>(json) {
+                return Ok(item.map(|value| FollowItem::Decoded(value, Some(json))));
+            }
+        }
+        let response = Self::decode_response(reply)?;
+        if let Some(err) = response.err {
+            return Err(ClientError::Remote(err));
+        }
+        Ok(response.item.map(|value| FollowItem::Decoded(value, None)))
+    }
+
+    /// Streams items until EOF or `each` returns false.
+    pub(super) fn follow<E: From<ClientError>>(
         &mut self,
         method: &str,
         params: Value,
-        mut each: impl FnMut(Value, Option<&str>) -> Result<bool, E>,
+        raw_only: bool,
+        mut each: impl FnMut(FollowItem<'_>) -> Result<bool, E>,
     ) -> Result<(), E> {
         let id = self.send(method, params)?;
         let prefix = format!(r#"{{"v":{},"id":{id},"item":"#, proto::VERSION);
-        let mut line = Vec::new();
-        while let Some(reply) = self.receive(None, &mut line)? {
-            // Only borrow the exact Response::item envelope. Parsing the entire interior as
-            // one value rules out trailing fields. All other frames use the regular decoder.
-            let (item, raw) = if let Some(json) = reply
-                .strip_prefix(prefix.as_bytes())
-                .and_then(|rest| rest.strip_suffix(b"}\n"))
-                .and_then(|bytes| str::from_utf8(bytes).ok())
-                && let Ok(item) = serde_json::from_str::<Option<Value>>(json)
-            {
-                (item, Some(json))
-            } else {
-                let response = Self::decode_response(reply)?;
-                if let Some(err) = response.err {
-                    return Err(ClientError::Remote(err).into());
-                }
-                (response.item, None)
+        let mut deliver =
+            |reply: &[u8]| match Self::follow_item(reply, prefix.as_bytes(), raw_only)? {
+                Some(item) => each(item),
+                None => Ok(true),
             };
-            if let Some(item) = item
-                && !each(item, raw)?
-            {
+        #[cfg(unix)]
+        {
+            self.set_read_timeout(None)?;
+            follow_lines(&mut self.reader, &mut deliver)
+        }
+        #[cfg(windows)]
+        {
+            let mut line = Vec::new();
+            while let Some(reply) = self.receive(None, &mut line)? {
+                if !deliver(reply)? {
+                    break;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Read into the line storage itself. Large reads bypass the socket's small
+/// `BufReader` once any replies buffered by a preceding `--since` call are gone.
+#[cfg(unix)]
+fn follow_lines<E: From<ClientError>>(
+    reader: &mut impl BufRead,
+    mut deliver: impl FnMut(&[u8]) -> Result<bool, E>,
+) -> Result<(), E> {
+    // Idle and short-event streams need no extra storage. Leave the first
+    // split frame buffered so the large-read path picks up its prefix.
+    loop {
+        let bytes = match reader.fill_buf() {
+            Ok([]) => return Ok(()),
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(read_error(e).into()),
+        };
+        let mut rest = bytes;
+        let len = rest.skip_until(b'\n').map_err(read_error)?;
+        let line = bytes.split_at(len).0;
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        if !deliver(line)? {
+            return Ok(());
+        }
+        reader.consume(len);
+    }
+
+    let mut buf = vec![0; 64 * 1024];
+    let mut pending = 0;
+    loop {
+        let (partial, free) = buf.split_at_mut(pending);
+        let read = match reader.read(free) {
+            Ok(0) => {
+                if !partial.is_empty() {
+                    deliver(partial)?;
+                }
                 return Ok(());
             }
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(read_error(e).into()),
+        };
+        let end = pending + read;
+        // The unfinished prefix has already been scanned for newlines.
+        let mut lines = buf.split_at(end).0;
+        let mut fresh = lines.split_at(pending).1;
+        while !fresh.is_empty() {
+            fresh.skip_until(b'\n').map_err(read_error)?;
+            let (line, rest) = lines.split_at(lines.len() - fresh.len());
+            if !line.ends_with(b"\n") {
+                break;
+            }
+            if !deliver(line)? {
+                return Ok(());
+            }
+            lines = rest;
         }
-        Ok(())
+        pending = lines.len();
+        if pending == buf.len() {
+            // Append only the remaining bytes of a long frame. Growing a
+            // zero-filled read buffer would fault in pages we never received.
+            let remaining = u64::try_from(MAX_LINE + 1 - pending).unwrap_or(u64::MAX);
+            reader
+                .by_ref()
+                .take(remaining)
+                .read_until(b'\n', &mut buf)
+                .map_err(read_error)?;
+            if !deliver(&buf)? {
+                return Ok(());
+            }
+            buf.truncate(pending);
+            pending = 0;
+        } else if pending != 0 && pending < end {
+            buf.copy_within(end - pending..end, 0);
+        }
+    }
+}
+
+fn read_error(e: std::io::Error) -> ClientError {
+    match e.kind() {
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => {
+            ClientError::Protocol("no answer from the hub in time".into())
+        }
+        _ => closed_or_io(e),
     }
 }
 
@@ -569,6 +730,48 @@ mod tests {
             Err(Failure::Client(ClientError::Remote(body))) if body.message == "stop"
         ));
         assert_eq!(output, b"{\"id\":7}\n{\"id\":8}\n");
+    }
+
+    #[test]
+    fn follow_preserves_split_frames_and_an_unterminated_tail() {
+        let body = "한글".repeat(25_000);
+        let large = format!("{{\"body\":\"{body}\"}}\n");
+        let stream = format!("1\n{large}2\n3");
+        for split in [1, 2, 15, 65_535, 65_536, 65_537, stream.len() - 1] {
+            let (head, tail) = stream.as_bytes().split_at(split);
+            let mut reader = head.chain(tail);
+            let mut expected = ["1\n", &large, "2\n", "3"].into_iter();
+            follow_lines(&mut reader, |line| {
+                assert_eq!(line, expected.next().unwrap().as_bytes());
+                Ok::<_, ClientError>(true)
+            })
+            .unwrap();
+            assert_eq!(expected.next(), None);
+        }
+    }
+
+    #[test]
+    fn events_follow_json_checks_nested_values_before_printing() {
+        use super::super::{Failure, follow_events};
+        use crate::proto::EventsParams;
+        let frame = |item: &str| format!("{{\"v\":1,\"id\":1,\"item\":{item}}}\n");
+        let good = r#"{"a":[true,false,null,-1,1e308,"\ud83d\ude00"],"n":18446744073709551616}"#;
+        let deep = "[".repeat(140) + &"]".repeat(140);
+        for bad in [
+            r#"{"body":"\ud800"}"#,
+            r#"{"\udc00":0}"#,
+            r#"{"a":[1e999]}"#,
+            &deep,
+        ] {
+            let (mut client, _peer) = scripted_hub(&(frame(good) + &frame(bad)));
+            let mut output = Vec::new();
+            let result = follow_events(&mut client, EventsParams::default(), true, &mut output);
+            assert!(matches!(
+                result,
+                Err(Failure::Client(ClientError::Protocol(message))) if message.starts_with("bad reply:")
+            ));
+            assert_eq!(output, format!("{good}\n").as_bytes(), "{bad}");
+        }
     }
 
     #[test]
