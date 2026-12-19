@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.2.29 (2026-12-19)
+
+- `cataly events --follow` spends less CPU time sending large messages when a
+  reader catches up after a pause. Events still arrive in order, one per line.
+- First startup creates an empty database faster. Registering many jobs together
+  takes fewer disk writes, and recent event searches skip old message bodies.
+- Set `idle_sleep_with_work = true` under `[cataly]` to let idle chat sleep
+  while work sessions continue running. By default an open work session still
+  keeps chat awake. Remove the setting before rolling back to an older version.
+- Neither macOS build has an Apple Developer ID signature or Apple notarization.
+  macOS may ask for approval or renewed privacy permissions. Cataly's signed
+  checksums still apply.
+
 ## 0.2.28 (2026-12-19)
 
 - The hub uses less memory while idle, especially after startup and when no

@@ -16,6 +16,10 @@ const EVENT_COLUMNS: &str =
     "id, at_ms, job, subject, kind, severity, text, body, body_path, urgent, dry";
 const AFTER_ID: &str = "WHERE id > ?1 ORDER BY id LIMIT ?2";
 const SINCE_TIME: &str = "WHERE at_ms >= ?1 ORDER BY id LIMIT ?2";
+// Unary + keeps SQLite from walking the table to satisfy the inner ORDER BY. Sort only
+// IDs from the covering time index, then fetch the limited page in stream order.
+const SPARSE_TIME: &str = "WHERE id IN (SELECT id FROM events WHERE at_ms >= ?1 \
+     ORDER BY +id LIMIT ?2) ORDER BY id";
 
 // The states are disjoint. Merge the two ordered partial indexes with one page limit,
 // rather than walking past every settled destination in the primary key.
@@ -204,24 +208,48 @@ impl Reads {
         event_batch(stmt.query([after])?, BATCH_BYTES / 4, first)
     }
 
+    /// Stream by ID if there are few old rows to skip, the head is dense, or the result is
+    /// too large to sort cheaply. Neither plan assumes timestamps increase with ID.
+    fn since_time<T>(
+        &self,
+        at_ms: i64,
+        read: impl FnOnce(&str) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        // Sorting IDs costs more than a short scan. Probe the covering index only up to
+        // the crossover, without fetching payloads or counting the entire history.
+        let mut probe = self.0.prepare_cached(
+            "SELECT CASE \
+             WHEN NOT EXISTS(SELECT 1 FROM events WHERE at_ms < ?1 LIMIT 1 OFFSET 127) THEN 1 \
+             WHEN (SELECT sum(at_ms >= ?1) FROM \
+             (SELECT at_ms FROM events ORDER BY id LIMIT 8)) >= 4 THEN 1 \
+             ELSE EXISTS(SELECT 1 FROM events WHERE at_ms >= ?1 LIMIT 1 OFFSET 2048) END",
+        )?;
+        // Keep the probe row active so the selected query sees the same snapshot.
+        probe.query_row([at_ms], |row| {
+            read(if row.get(0)? { SINCE_TIME } else { SPARSE_TIME })
+        })
+    }
+
     /// The away digest lists event previews in ID order, never bodies or submission proof.
     pub(crate) fn event_summaries_since(
         &self,
         at_ms: i64,
         limit: u32,
     ) -> rusqlite::Result<Vec<EventSummary>> {
-        let mut stmt = self.0.prepare_cached(&format!(
-            "SELECT at_ms, kind, severity, text FROM events {SINCE_TIME}"
-        ))?;
-        stmt.query_map(params![at_ms, limit], |r| {
-            Ok(EventSummary {
-                at_ms: r.get(0)?,
-                kind: r.get(1)?,
-                severity: r.get(2)?,
-                text: r.get(3)?,
-            })
-        })?
-        .collect()
+        self.since_time(at_ms, |selection| {
+            let mut stmt = self.0.prepare_cached(&format!(
+                "SELECT at_ms, kind, severity, text FROM events {selection}"
+            ))?;
+            stmt.query_map(params![at_ms, limit], |r| {
+                Ok(EventSummary {
+                    at_ms: r.get(0)?,
+                    kind: r.get(1)?,
+                    severity: r.get(2)?,
+                    text: r.get(3)?,
+                })
+            })?
+            .collect()
+        })
     }
 
     /// Control-socket events, in ID order. Stop at the first event that does not fit and return
@@ -231,13 +259,23 @@ impl Reads {
         after: Option<i64>,
         since_ms: Option<i64>,
         limit: u32,
+        fits: impl FnMut(&EventRecord) -> bool,
+    ) -> rusqlite::Result<(Vec<EventRecord>, Option<i64>)> {
+        let page = |selection: &str| self.selected_page(selection, after.or(since_ms), limit, fits);
+        match (after, since_ms) {
+            (Some(_), _) => page(AFTER_ID),
+            (None, Some(ms)) => self.since_time(ms, page),
+            (None, None) => page("ORDER BY id DESC LIMIT ?1"),
+        }
+    }
+
+    fn selected_page(
+        &self,
+        selection: &str,
+        cursor: Option<i64>,
+        limit: u32,
         mut fits: impl FnMut(&EventRecord) -> bool,
     ) -> rusqlite::Result<(Vec<EventRecord>, Option<i64>)> {
-        let (selection, cursor) = match (after, since_ms) {
-            (Some(id), _) => (AFTER_ID, Some(id)),
-            (None, Some(ms)) => (SINCE_TIME, Some(ms)),
-            (None, None) => ("ORDER BY id DESC LIMIT ?1", None),
-        };
         // `fields` is never serialized. Leave large proofs in SQLite until `events.body`.
         let mut stmt = self.0.prepare_cached(&format!(
             "SELECT {EVENT_COLUMNS}, NULL FROM events {selection}"
@@ -487,5 +525,106 @@ impl Reads {
         ))?;
         stmt.query_map(params![job, dry, before], run_from_row)?
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::{Connection, Reads};
+    use crate::store::{StoreError, schema};
+
+    #[test]
+    fn since_pages_and_digests_limit_in_id_order() -> Result<(), StoreError> {
+        let dir = crate::sys::fs::tests::scratch("since-order");
+        let mut db = Connection::open_in_memory()?;
+        schema::migrate(&mut db, &dir.join("backup"))?;
+        // Gaps, ties and a clock jump: the first ID has the newest timestamp.
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2500)
+             INSERT INTO events (id, at_ms, job, subject, kind, severity, text, urgent, dry, fields)
+             SELECT 3*i, CASE WHEN i=1 THEN 300 WHEN i%100=0 THEN 200 WHEN i%10=0 THEN 100
+                              WHEN i%10=9 THEN 0 WHEN i<=8 THEN 1 ELSE 2 END,
+                    'j', 'j', 'run.done', 'info', 'event '||i, 0, i%2, '{}' FROM n;",
+        )?;
+        let reads = Reads(db);
+        let mut all = reads.events_after(0, 2500)?;
+        for event in &mut all {
+            event.fields = None;
+        }
+        for since in [301, 300, 200, 100, 2, 1] {
+            let matches = all.iter().filter(|e| e.at_ms >= since);
+            for limit in [0, 1, 20, 1000] {
+                let (page, more) = reads.event_page(None, Some(since), limit, |_| true)?;
+                assert!(page.iter().eq(matches.clone().take(limit as usize)));
+                assert_eq!(more, None);
+            }
+            for limit in [1, 20, 2001] {
+                let summaries = reads.event_summaries_since(since, limit)?;
+                let expected = matches
+                    .clone()
+                    .take(limit as usize)
+                    .map(|e| (e.at_ms, &e.kind, &e.severity, &e.text));
+                assert!(
+                    summaries
+                        .iter()
+                        .map(|e| (e.at_ms, &e.kind, &e.severity, &e.text))
+                        .eq(expected)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn since_byte_cut_keeps_snapshot_and_resumes_after_last_fit() -> Result<(), StoreError> {
+        // One row is already expired: exercise both sides of the short-scan threshold.
+        for extra_old in [0, 126, 127] {
+            check_since_snapshot(extra_old)?;
+        }
+        Ok(())
+    }
+
+    fn check_since_snapshot(extra_old: i64) -> Result<(), StoreError> {
+        let dir = crate::sys::fs::tests::scratch("since-snapshot");
+        let path = dir.join("cataly.db");
+        let mut writer = Connection::open(&path)?;
+        writer.pragma_update(None, "journal_mode", "WAL")?;
+        schema::migrate(&mut writer, &dir.join("backup"))?;
+        writer.execute_batch(
+            "INSERT INTO events (id, at_ms, job, subject, kind, severity, text, body, urgent, dry)
+             VALUES (10, 5, 'j', 'j', 'run.done', 'info', 'a', 'aa', 0, 0),
+                    (40, 3, 'j', 'j', 'run.done', 'info', 'b', 'bb', 0, 0),
+                    (70, 1, 'j', 'j', 'run.done', 'info', 'c', 'cc', 0, 0),
+                    (90, 4, 'j', 'j', 'run.done', 'info', 'd', 'dd', 0, 0);",
+        )?;
+        writer.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < ?1)
+             INSERT INTO events (id, at_ms, job, subject, kind, severity, text, urgent, dry)
+             SELECT 120+i, 1, 'j', 'j', 'run.done', 'info', 'old', 0, 0 FROM n WHERE i <= ?1",
+            [extra_old],
+        )?;
+        let reads = Reads(Connection::open(&path)?);
+        let mut bytes = 0;
+        let (page, more) = reads.event_page(None, Some(3), 20, |event| {
+            if event.id == 10 {
+                writer
+                    .execute_batch(
+                        "DELETE FROM events WHERE id = 40;
+                         INSERT INTO events (id, at_ms, job, subject, kind, severity, text, urgent, dry)
+                         VALUES (120, 3, 'j', 'j', 'run.done', 'info', 'new', 0, 0);",
+                    )
+                    .unwrap();
+            }
+            bytes += event.body.as_ref().unwrap().len();
+            bytes <= 4
+        })?;
+        assert!(page.iter().map(|e| e.id).eq([10, 40]));
+        assert_eq!(more, Some(40));
+        // An explicit ID supersedes the time filter, even for a row with an older clock.
+        let (next, _) = reads.event_page(more, Some(3), 1, |_| true)?;
+        assert!(next.iter().map(|e| e.id).eq([70]));
+        let (fresh, _) = reads.event_page(None, Some(3), 20, |_| true)?;
+        assert!(fresh.iter().map(|e| e.id).eq([10, 90, 120]));
+        Ok(())
     }
 }

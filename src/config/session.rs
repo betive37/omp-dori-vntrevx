@@ -193,6 +193,13 @@ impl SessionSettings {
     }
 }
 
+/// Only enabled idle timers have a policy for open work sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IdleSleep {
+    pub(crate) after: Duration,
+    pub(crate) with_work: bool,
+}
+
 /// `[cataly]`: present means the hub keeps a standing chat session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LeadSettings {
@@ -211,7 +218,7 @@ pub(crate) struct LeadSettings {
     pub(crate) worker_memory: bool,
     /// How long the lead must be fully idle before the hub stops its OMP and keeps its session;
     /// `None` (`0s`) never.
-    pub(crate) idle_sleep: Option<Duration>,
+    pub(crate) idle_sleep: Option<IdleSleep>,
     /// How the lead answers owner messages (DISC-OUT req. 21).
     pub(crate) answers: Answers,
     /// Who takes the owner's messages in a lane's thread.
@@ -541,8 +548,9 @@ fn runtime(errors: &mut Vec<ConfigError>, s: &mut Section<'_>, sessions: &mut Se
 }
 
 /// `[cataly] idle_sleep`: default 2 h, `0s` off, else 5 m to 720 h.
-fn idle_sleep(errors: &mut Vec<ConfigError>, l: &mut Section<'_>) -> Option<Duration> {
-    match l.duration(errors, "idle_sleep", Duration::ZERO, IDLE_SLEEP_MAX) {
+fn idle_sleep(errors: &mut Vec<ConfigError>, l: &mut Section<'_>) -> Option<IdleSleep> {
+    let with_work = l.bool(errors, "idle_sleep_with_work").unwrap_or(false);
+    let after = match l.duration(errors, "idle_sleep", Duration::ZERO, IDLE_SLEEP_MAX) {
         None => Some(IDLE_SLEEP),
         Some(Duration::ZERO) => None,
         Some(d) if d < IDLE_SLEEP_MIN => {
@@ -550,7 +558,8 @@ fn idle_sleep(errors: &mut Vec<ConfigError>, l: &mut Section<'_>) -> Option<Dura
             None
         }
         Some(d) => Some(d),
-    }
+    }?;
+    Some(IdleSleep { after, with_work })
 }
 
 /// `[cataly]`: `None` without a valid model.
@@ -816,9 +825,10 @@ mod tests {
     fn idle_sleep_is_two_hours_off_at_zero_and_bounded() {
         let lead = |extra: &str| {
             crate::config::parse(&format!("[lead]\nmodel = \"p/m\"\n{extra}"))
-                .map(|c| c.lead.unwrap().idle_sleep)
+                .map(|c| c.lead.unwrap().idle_sleep.map(|sleep| sleep.after))
         };
         assert_eq!(lead("").unwrap(), Some(Duration::from_hours(2)));
+        assert!(lead("idle_sleep = \"0s\"\nidle_sleep_with_work = \"true\"").is_err());
         assert_eq!(lead("idle_sleep = \"0s\"").unwrap(), None);
         assert_eq!(
             lead("idle_sleep = \"5m\"").unwrap(),

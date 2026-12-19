@@ -676,13 +676,15 @@ mod tests {
                 // Cron's next due time is already advanced by the scheduler before it queues a run.
                 let next_due_ms = Some(if consume { due } else { due + 120_000 });
                 ctx.store
-                    .register_job(crate::store::JobRegistration {
+                    .register_jobs(vec![crate::store::JobRegistration {
                         name: job.name.clone(),
                         kind: job.kind(),
                         trigger: job.trigger.canonical(),
                         next_due_ms,
                         now_ms: due,
-                    })
+                        restart: false,
+                        discard_dry: false,
+                    }])
                     .await
                     .unwrap();
                 let slots = ctx.command_slots.acquire_many(4).await.unwrap();
@@ -743,14 +745,18 @@ mod tests {
             let job = ctx.config().jobs.get("t").cloned().unwrap();
             let before = ctx
                 .store
-                .register_job(crate::store::JobRegistration {
+                .register_jobs(vec![crate::store::JobRegistration {
                     name: job.name.clone(),
                     kind: job.kind(),
                     trigger: job.trigger.canonical(),
                     next_due_ms: Some(now_ms() + 120_000),
                     now_ms: now_ms(),
-                })
+                    restart: false,
+                    discard_dry: false,
+                }])
                 .await
+                .unwrap()
+                .pop()
                 .unwrap();
             let slots = ctx.command_slots.acquire_many(4).await.unwrap();
             let began = now_ms();

@@ -3,18 +3,19 @@
 //! waits in the inbox until that session is accepted. The timer rides on the lead's own task.
 //!
 //! Idle means, for the whole time: no turn running and no dialog open (an approval or a question
-//! card); nothing in the lead's inbox but quiet notes (no waking message, written batch awaiting its
-//! entry or in-doubt delivery); no open lane; and no owed reply with a
+//! card); no pending waking message or sent batch awaiting its entry (quiet notes and deliveries
+//! in doubt can wait); no open lane unless the owner opts in; and no owed reply with a
 //! reminder still to come, since the reminders only reach a live lead. Quiet notes wait for the
 //! next turn anyway, so they wait through a sleep and go with the first turn after the wake. Every
 //! session event, delivery, settled in-doubt entry and start counts as activity; an idle check that
 //! finds the lead busy restarts the count. A quota block does not end with the sleep: it is kept in
 //! the store, and the woken session starts with it.
 
+use std::sync::atomic::Ordering;
 use std::sync::{MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::{Asleep, LEAD, Lead, Phase};
+use super::{Asleep, Lead, Phase};
 use crate::host::{Control, Runtime};
 use crate::log;
 use crate::store::host::SessionUpdate;
@@ -42,9 +43,9 @@ impl<R: Runtime> Lead<R> {
 
     /// The configured idle time before sleep; `None` when sleep is off. Debug builds take
     /// `CATALY_IDLE_SLEEP` instead while sleep is on, so tests need not wait the 5-minute minimum.
-    fn idle_sleep(&self) -> Option<Duration> {
-        let configured = self.env.config.borrow().lead.as_ref()?.idle_sleep?;
-        Some(test_idle_sleep().unwrap_or(configured))
+    fn sleep_policy(&self) -> Option<(Duration, bool)> {
+        let policy = self.env.config.borrow().lead.as_ref()?.idle_sleep?;
+        Some((test_idle_sleep().unwrap_or(policy.after), policy.with_work))
     }
 
     /// The kept session while the lead is asleep.
@@ -114,29 +115,37 @@ impl<R: Runtime> Lead<R> {
 
     /// How long until the idle timer is due, while a live lead may sleep.
     pub(super) fn sleep_wait(&self) -> Option<Duration> {
-        let after = self.idle_sleep()?;
+        let (after, _) = self.sleep_policy()?;
         (self.phase().0 == Phase::Live).then(|| after.saturating_sub(self.quiet_for()))
     }
 
     /// Puts the lead to sleep once it has been idle for `idle_sleep`.
     pub(super) async fn sleep_if_idle(&self) {
-        let Some(after) = self.idle_sleep() else {
+        let Some((after, with_work)) = self.sleep_policy() else {
             return;
         };
-        if self.phase().0 != Phase::Live || self.quiet_for() < after || !self.idle_now().await {
+        if self.phase().0 != Phase::Live
+            || self.quiet_for() < after
+            || !self.idle_now(with_work).await
+        {
             return;
         }
-        // One start and one delivery at a time: whichever got in first wins.
+        // One start and one delivery at a time. A request can touch the lead
+        // before it gets the lock, and a reload can change the policy mid-read.
         let _start = self.starting.lock().await;
         let _flush = self.flushing.lock().await;
-        if self.quiet_for() < after || !self.idle_now().await {
+        if !self.idle_now(with_work).await
+            || self.quiet_for() < after
+            || self.sleep_policy() != Some((after, with_work))
+            || self.shutting_down.load(Ordering::Acquire)
+        {
             return;
         }
         self.hibernate(after).await;
     }
 
     /// Whether the lead is idle now; a busy lead restarts the idle count. A failed read is busy.
-    async fn idle_now(&self) -> bool {
+    async fn idle_now(&self, with_work: bool) -> bool {
         let session_idle = self.phase().0 == Phase::Live
             && self.current().filter(|s| s.alive()).is_some_and(|s| {
                 let snapshot = s.snapshot();
@@ -149,13 +158,7 @@ impl<R: Runtime> Lead<R> {
             && matches!(
                 self.env
                     .store
-                    .read(move |r| Ok(r
-                        .inbox_open(LEAD)?
-                        .iter()
-                        .all(|row| row.state == "in_doubt"
-                            || (row.state == "pending" && !row.urgent && !row.owner))
-                        && r.lanes(true)?.is_empty()
-                        && r.owed_to_remind(since)?.is_empty()))
+                    .read(move |r| r.lead_can_sleep(since, with_work))
                     .await,
                 Ok(true)
             );

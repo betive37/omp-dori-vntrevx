@@ -874,9 +874,9 @@ impl<R: Runtime> Lead<R> {
             tokio::select! {
                 () = self.wake.notified() => {}
                 _ = probed.changed() => {}
-                // Setup can add a model without changing OMP. No new probe or incoming
-                // message will wake an already queued request in that case.
-                changed = config.changed(), if self.phase().0 == Phase::NotStarted => {
+                // Setup can add a model without a new probe. A live lead also
+                // needs to re-evaluate its sleep policy when the owner reloads it.
+                changed = config.changed(), if matches!(self.phase().0, Phase::NotStarted | Phase::Live) => {
                     if changed.is_err() {
                         return Ok(());
                     }

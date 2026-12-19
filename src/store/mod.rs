@@ -168,6 +168,9 @@ pub(crate) struct JobPatch {
     pub(crate) add_skipped: i64,
 }
 
+/// Keep one scheduler request within the writer's transaction budget.
+pub(crate) const JOB_BATCH: usize = writer::BATCH;
+
 /// Registers a configured job; a changed trigger replaces the next due time unless consumed.
 #[derive(Debug, Clone)]
 pub(crate) struct JobRegistration {
@@ -176,6 +179,10 @@ pub(crate) struct JobRegistration {
     pub(crate) trigger: String,
     pub(crate) next_due_ms: Option<i64>,
     pub(crate) now_ms: i64,
+    /// Start a re-enabled recurring schedule afresh, unless consumed.
+    pub(crate) restart: bool,
+    /// Discard trial state when switching to live operation.
+    pub(crate) discard_dry: bool,
 }
 
 /// One run of a job command.
@@ -448,8 +455,13 @@ impl Store {
         .await
     }
 
-    pub(crate) async fn register_job(&self, reg: JobRegistration) -> Result<JobRow, StoreError> {
-        self.call(|r| Request::RegisterJob(reg, r)).await
+    /// In configuration order. An error stops registration at the first failed job.
+    pub(crate) async fn register_jobs(
+        &self,
+        jobs: Vec<JobRegistration>,
+    ) -> Result<Vec<JobRow>, StoreError> {
+        debug_assert!((1..=JOB_BATCH).contains(&jobs.len()));
+        self.call(|r| Request::RegisterJobs(jobs, r)).await
     }
 
     pub(crate) async fn patch_job(
@@ -508,10 +520,6 @@ impl Store {
             reply: r,
         })
         .await
-    }
-
-    pub(crate) async fn discard_dry(&self, job: String) -> Result<(), StoreError> {
-        self.call(|r| Request::DiscardDry(job, r)).await
     }
 
     pub(crate) async fn recover(&self, now_ms: i64) -> Result<Recovery, StoreError> {
