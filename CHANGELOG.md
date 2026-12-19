@@ -2,10 +2,17 @@
 
 ## Unreleased
 
-- `cataly check`, `cataly update`, update notices and the installers work again when
-  GitHub's release list exceeds 1 MiB. On 0.2.29 or earlier, use `cataly update --tag`
-  followed by the [latest release tag](https://github.com/vntrevx/Cataly/releases/latest)
-  to bypass the list and get the fix.
+## 0.2.30 (2026-12-19)
+
+- `cataly check`, `cataly update`, update notices and the installers no longer
+  reject releases because of the size of GitHub's metadata. On 0.2.29 or earlier, use
+  `cataly update --tag v0.2.30` to bypass the list and get the fix.
+- `cataly events --follow` gives concurrent readers an earlier turn and holds
+  fewer large messages while catching up. JSON output validates messages without
+  building a second copy of each event.
+- Neither macOS build has an Apple Developer ID signature or Apple notarization.
+  macOS may ask for approval or renewed privacy permissions. Cataly's signed
+  checksums still apply.
 
 ## 0.2.29 (2026-12-19)
 
