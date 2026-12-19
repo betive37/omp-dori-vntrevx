@@ -425,28 +425,34 @@ fn follow_events(
     hub.follow(
         method::EVENTS_FOLLOW,
         serde_json::to_value(&follow).unwrap_or_default(),
-        |value, raw| {
-            if let Some((through, since)) = history
-                && value
-                    .get("id")
-                    .and_then(Value::as_i64)
-                    .is_some_and(|id| id <= through)
-                && value
-                    .get("at_ms")
-                    .and_then(Value::as_i64)
-                    .is_some_and(|at| at < since)
-            {
-                return Ok(true);
-            }
-            let written = if as_json {
-                match raw {
-                    Some(json) => out::write_line(output, json),
-                    None => out::write_json(output, &value),
+        as_json && history.is_none(),
+        |item| {
+            let written = match item {
+                client::FollowItem::Json(json) => out::write_line(output, json),
+                client::FollowItem::Decoded(value, raw) => {
+                    if let Some((through, since)) = history
+                        && value
+                            .get("id")
+                            .and_then(Value::as_i64)
+                            .is_some_and(|id| id <= through)
+                        && value
+                            .get("at_ms")
+                            .and_then(Value::as_i64)
+                            .is_some_and(|at| at < since)
+                    {
+                        return Ok(true);
+                    }
+                    if as_json {
+                        match raw {
+                            Some(json) => out::write_line(output, json),
+                            None => out::write_json(output, &value),
+                        }
+                    } else if let Ok(e) = serde_json::from_value::<EventRecord>(value) {
+                        write_event(output, &e)
+                    } else {
+                        Ok(())
+                    }
                 }
-            } else if let Ok(e) = serde_json::from_value::<EventRecord>(value) {
-                write_event(output, &e)
-            } else {
-                Ok(())
             };
             match written {
                 Ok(()) => Ok(true),

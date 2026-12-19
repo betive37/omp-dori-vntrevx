@@ -246,8 +246,7 @@ impl Base {
     }
 
     pub(crate) fn is_loopback(&self) -> bool {
-        self.host.eq_ignore_ascii_case("localhost")
-            || self.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        loopback(&self.host)
     }
 
     pub(crate) fn authority(&self) -> String {
@@ -300,6 +299,11 @@ impl Base {
     }
 }
 
+fn loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 /// A connected byte stream, plain (loopback only) or TLS.
 pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
@@ -307,13 +311,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 /// Opens a TCP connection (5 s) and, for `tls`, a TLS session (5 s) under the shared client setup.
 /// Plain connections are refused for a host that is not loopback (DISC-OUT req. 10).
 pub(crate) async fn connect(tls: bool, host: &str, port: u16) -> Result<Box<dyn Io>, String> {
-    let probe = Base {
-        tls,
-        host: host.to_string(),
-        port,
-        path: String::new(),
-    };
-    if !tls && !probe.is_loopback() {
+    if !tls && !loopback(host) {
         return Err("plain connections are allowed only to a loopback host".into());
     }
     let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
@@ -465,7 +463,7 @@ pub(crate) async fn status_at(ip: IpAddr, host: &str, path: &str) -> Result<u16,
         kind: Kind::Read,
     };
     let status = async {
-        let (_driver, response) = exchange(tls, &base, &req).await?;
+        let (_driver, response) = exchange(Box::new(tls), &base, &req).await?;
         read_response(response, 4096, None).await
     };
     match timeout(CONNECT_TIMEOUT, status).await {
@@ -635,29 +633,10 @@ async fn start(
     base: &Base,
     req: &Request<'_>,
 ) -> Result<(Driver, hyper::Response<hyper::body::Incoming>), Attempt> {
-    let tcp = timeout(
-        CONNECT_TIMEOUT,
-        TcpStream::connect((base.host.as_str(), base.port)),
-    )
-    .await
-    .map_err(|_| Attempt::NotSent("connect timed out".into()))?
-    .map_err(|e| Attempt::NotSent(format!("connect failed: {}", e.kind())))?;
-    if !base.tls {
-        return exchange(tcp, base, req).await;
-    }
-    let name = ServerName::try_from(base.host.clone())
-        .map_err(|_| Attempt::NotSent("invalid server name".into()))?;
-    let config = TLS
-        .clone()
-        .ok_or_else(|| Attempt::NotSent("TLS setup unavailable".into()))?;
-    let tls = timeout(
-        CONNECT_TIMEOUT,
-        TlsConnector::from(config).connect(name, tcp),
-    )
-    .await
-    .map_err(|_| Attempt::NotSent("TLS handshake timed out".into()))?
-    .map_err(|e| Attempt::NotSent(format!("TLS handshake failed: {e}")))?;
-    exchange(tls, base, req).await
+    let io = connect(base.tls, &base.host, base.port)
+        .await
+        .map_err(Attempt::NotSent)?;
+    exchange(io, base, req).await
 }
 
 // Dropping the request future must also stop its connection, even while waiting for headers.
@@ -669,14 +648,12 @@ impl Drop for Driver {
     }
 }
 
-async fn exchange<S>(
-    io: S,
+// Share one HTTP/1 driver for plain and TLS streams, as for WebSockets.
+async fn exchange(
+    io: Box<dyn Io>,
     base: &Base,
     req: &Request<'_>,
-) -> Result<(Driver, hyper::Response<hyper::body::Incoming>), Attempt>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
+) -> Result<(Driver, hyper::Response<hyper::body::Incoming>), Attempt> {
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
         .await
         .map_err(|e| Attempt::NotSent(format!("HTTP handshake failed: {e}")))?;

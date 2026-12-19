@@ -322,6 +322,14 @@ pub(crate) enum FollowRead {
     Lookahead,
 }
 
+/// Ramp up only while catching up from an explicit cursor. Live wakes and
+/// sustained replays use full pages.
+pub(crate) enum FollowPage {
+    Start(oneshot::Sender<EventRecord>),
+    FirstLookahead,
+    Steady,
+}
+
 /// Handle to the store: cheap to clone.
 #[derive(Clone)]
 pub(crate) struct Store {
