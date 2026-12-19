@@ -1229,24 +1229,24 @@ fn check_orders_numbered_prereleases() {
     }
 }
 
-/// `install.sh` with no tag reads the release list, as GitHub prints it, through a fake `curl`, and
-/// installs the newest stable Cataly release: newer prereleases, drafts and releases of other
-/// software are skipped, text in a release body is never taken for a tag, and a newest release
-/// without this host's binary is refused by name.
-#[test]
-fn install_sh_picks_the_newest_stable_cataly_release() {
-    let hub = sandbox("");
+/// PATH and request log for a curl that serves the sandbox's releases.json and signed assets.
+fn installer_curl(hub: &TestHub) -> (std::ffi::OsString, PathBuf) {
     // A debug build without debug info, so it stays under install.sh's 128 MiB bound.
     let r1 = release(&hub.root.join("r1"), &variant(V1, false), V1);
     let fake = hub.root.join("curl-bin");
     let log = hub.root.join("curl.log");
     std::fs::create_dir_all(&fake).unwrap();
     let curl = format!(
-        "#!/bin/sh\nout=''\nprev=''\nurl=''\n\
-         for a in \"$@\"; do [ \"$prev\" = -o ] && out=$a; prev=$a; url=$a; done\n\
+        "#!/bin/sh\nout=''\nprev=''\nurl=''\nmax=0\n\
+         for a in \"$@\"; do\n\
+             case \"$prev\" in -o) out=$a ;; --max-filesize) max=$a ;; esac\n\
+             prev=$a; url=$a\n\
+         done\n\
          echo \"$url\" >> '{log}'\n\
          case \"$url\" in\n\
-         'https://api.github.com/repos/vntrevx/Cataly/releases?per_page=30') cp '{list}' \"$out\" ;;\n\
+         'https://api.github.com/repos/vntrevx/Cataly/releases?per_page=30')\n\
+             [ \"$CHUNKED\" = 1 ] || [ \"$(wc -c <'{list}')\" -le \"$max\" ] || exit 63\n\
+             cp '{list}' \"$out\" ;;\n\
          https://github.com/vntrevx/Cataly/releases/download/v{V1}/*) cp '{r1}'/\"${{url##*/}}\" \"$out\" ;;\n\
          *) exit 22 ;;\nesac\n",
         log = log.display(),
@@ -1255,6 +1255,20 @@ fn install_sh_picks_the_newest_stable_cataly_release() {
     );
     std::fs::write(fake.join("curl"), curl).unwrap();
     std::fs::set_permissions(fake.join("curl"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut path = fake.into_os_string();
+    path.push(":");
+    path.push(support::path_without_omp());
+    (path, log)
+}
+
+/// `install.sh` with no tag reads the release list, as GitHub prints it, through a fake `curl`, and
+/// installs the newest stable Cataly release: newer prereleases, drafts and releases of other
+/// software are skipped, text in a release body is never taken for a tag, and a newest release
+/// without this host's binary is refused by name.
+#[test]
+fn install_sh_picks_the_newest_stable_cataly_release() {
+    let hub = sandbox("");
+    let (path, log) = installer_curl(&hub);
     let names = |v: &str, binary: bool| -> Value {
         let mut names = vec![
             "SHA256SUMS".to_string(),
@@ -1278,23 +1292,27 @@ fn install_sh_picks_the_newest_stable_cataly_release() {
             "body": "notes, with {braces} and \"tag_name\": \"v100.0.0\", \"name\": \"SHA256SUMS\"",
         })
     };
-    let install = |list: Value| {
-        std::fs::write(
-            hub.root.join("releases.json"),
-            serde_json::to_string_pretty(&list).unwrap(),
-        )
-        .unwrap();
-        let mut path = std::ffi::OsString::from(&fake);
-        path.push(":");
-        path.push(support::path_without_omp());
+    let install = |list: &[Value], chunked: bool| {
+        let file = std::fs::File::create(hub.root.join("releases.json")).unwrap();
+        let mut response = std::io::BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut response, list).unwrap();
+        if chunked {
+            // Without Content-Length, older curl can deliver more than the requested limit.
+            // Trailing whitespace keeps the release list valid JSON.
+            for _ in 0..1024 {
+                response.write_all(&[b'\n'; 8192]).unwrap();
+            }
+        }
+        response.flush().unwrap();
         with_env(&hub, Path::new("sh"))
-            .env("PATH", path)
+            .env("PATH", &path)
+            .env("CHUNKED", if chunked { "1" } else { "0" })
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh"))
             .output()
             .unwrap()
     };
 
-    let out = install(serde_json::json!([
+    let mut releases = vec![
         entry("v99.0.0-rc.1", false, false, names("99.0.0-rc.1", true)),
         entry("v98.0.0", true, false, names("98.0.0", true)),
         entry("v97.0.0", false, true, names("97.0.0", true)),
@@ -1302,11 +1320,19 @@ fn install_sh_picks_the_newest_stable_cataly_release() {
             "v96.0.0",
             false,
             false,
-            serde_json::json!([{ "name": "other-tool.tar.gz" }])
+            serde_json::json!([{ "name": "other-tool.tar.gz" }]),
         ),
-        entry(&format!("v{V1}"), false, false, names(V1, true)),
-        entry("v0.0.1", false, false, names("0.0.1", true)),
-    ]));
+    ];
+    // A full page of releases can put the first stable Cataly entry past 1 MiB.
+    for n in 1..=24 {
+        let v = format!("0.0.1-rc.{n}");
+        let mut release = entry(&format!("v{v}"), true, false, names(&v, true));
+        release["body"] = Value::String("Release notes. ".repeat(3000));
+        releases.push(release);
+    }
+    releases.push(entry(&format!("v{V1}"), false, false, names(V1, true)));
+    releases.push(entry("v0.0.1", false, false, names("0.0.1", true)));
+    let out = install(&releases, false);
     assert!(out.status.success(), "{}", text(&out));
     let (_, s) = status_install(&hub);
     assert_eq!(s["current"]["version"], V1, "{s}");
@@ -1319,10 +1345,22 @@ fn install_sh_picks_the_newest_stable_cataly_release() {
         "{fetched}"
     );
 
-    let out = install(serde_json::json!([
-        entry("v50.0.0", false, false, names("50.0.0", false)),
-        entry(&format!("v{V1}"), false, false, names(V1, true)),
-    ]));
+    let stable = entry(&format!("v{V1}"), false, false, names(V1, true));
+    let out = install(std::slice::from_ref(&stable), true);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("8 MiB") && said.contains("exact tag"),
+        "{said}"
+    );
+
+    let out = install(
+        &[
+            entry("v50.0.0", false, false, names("50.0.0", false)),
+            stable,
+        ],
+        false,
+    );
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(

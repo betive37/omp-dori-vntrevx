@@ -817,7 +817,7 @@ path. The values come from the specs; the main ones:
 | Job commands | per job (default 30 s, max 1 day) |
 | Bridge: connect / report tool / job tool / shell veto / stop gate | 1 s / 10 s / 60 s (longer for `answer`, `hub.restart.result`, `avatar.set`; a stopped turn ends the wait at once) / 2 s / 1 s |
 | Session file reads | header 64 KiB (1 MiB for reopen); replies start at retained request/search offsets or the last 8 MiB, searching the unread prefix within 2 s; delivery-marker search whole file within 10 s; over 64 MiB, only positive reply or marker evidence in the last 8 MiB is usable |
-| Release check / install downloads | 15 s, 1 MiB / connect 10 s, 120 s per asset, binary ≤ 128 MiB |
+| Release check / install downloads | 15 s, 8 MiB for the list or 1 MiB for one tag / connect 10 s, 120 s per asset, binary ≤ 128 MiB |
 
 ### 9.5 No panics
 
@@ -1085,7 +1085,7 @@ rest on the registry's own integrity check, not on the release signature (11.4).
   `superkit.set` share a durable launch policy. The gateway leaves running OMP processes and old package
   directories untouched; the next process start observes the new policy and active revision.
 - The hub checks GitHub's newest stable Cataly release once per 24 h (first check 10 min after start, 15 s,
-  1 MiB) and posts one owner notice per new version, never for a version the owner rolled back from. The
+  8 MiB for the list) and posts one owner notice per new version, never for a version the owner rolled back from. The
   release repository also holds prereleases and releases of other software: the check reads the list of the
   30 newest releases and takes the highest `v<major>.<minor>.<patch>` that is neither draft nor prerelease and
   carries `SHA256SUMS` and `cataly-<v>.ts`; one that lacks this host's binary or the signature is refused by

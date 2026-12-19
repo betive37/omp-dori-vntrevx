@@ -41,13 +41,14 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/cataly-install.XXXXXX") || fail "no temporary f
 chmod 700 "$tmp"
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
-# fetch <url> <file> <max bytes>: HTTPS only, redirects to HTTPS only, bounded.
+# fetch <url> <file> <max bytes> [seconds] [error]: HTTPS only, redirects to HTTPS only, bounded.
 fetch() {
 	command -v curl >/dev/null 2>&1 || fail "curl is not installed"
-	curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 120 \
-		--max-filesize "$3" -o "$tmp/$2" "$1" || fail "download of $2 failed or exceeded its limit"
+	curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time "${4:-120}" \
+		--max-filesize "$3" -o "$tmp/$2" "$1" || fail "${5:-download of $2 failed or exceeded its limit}"
+	# Older curl versions enforce --max-filesize only when the server sends Content-Length.
 	size=$(wc -c <"$tmp/$2" | tr -d ' ')
-	[ "$size" -le "$3" ] || fail "$2 is larger than $3 bytes"
+	[ "$size" -le "$3" ] || fail "${5:-$2 is larger than $3 bytes}"
 }
 
 source_dir=""
@@ -72,10 +73,8 @@ if [ -n "$source_dir" ]; then
 	cp "$source_dir/cataly-$version.ts" "$tmp/" 2>/dev/null || fail "cataly-$version.ts is missing"
 else
 	if [ -z "$tag" ]; then
-		command -v curl >/dev/null 2>&1 || fail "curl is not installed"
-		curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 15 \
-			--max-filesize 1048576 -o "$tmp/releases.json" "https://api.github.com/repos/$REPO/releases?per_page=30" ||
-			fail "GitHub's release list is unreachable; try again, or pass an exact tag such as v0.2.0"
+		fetch "https://api.github.com/repos/$REPO/releases?per_page=30" releases.json 8388608 15 \
+			"GitHub's release list is unreachable or exceeds 8 MiB; try again, or pass an exact tag such as v0.2.0"
 		# The repository also holds prereleases and releases of other software. A Cataly release is
 		# tagged v<major>.<minor>.<patch> and carries SHA256SUMS and cataly-<version>.ts; the newest
 		# stable one that is neither a draft nor a prerelease is chosen. The list is read as JSON:

@@ -257,6 +257,10 @@ if you want to delegate spoken instructions.
 When a new release is out, the hub tells you once in your home room. An npm or
 Bun install updates through the package manager it came from.
 
+If 0.2.29 or earlier reports `the release metadata is larger than 1 MiB`, run
+`cataly update --tag` followed by the [latest release tag](https://github.com/vntrevx/Cataly/releases/latest),
+including the `v`. This checks just that version instead of the full list.
+
 Upgrading to 0.2.11? The [old names still work with a warning for this release](docs/config.md#names-in-0211).
 
 <table width="100%"><tr><td>

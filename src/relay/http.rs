@@ -1,5 +1,5 @@
 //! The one HTTP client and policy (DESIGN 5.1; MSG-05, MSG-06; DISC-OUT req. 4-11): 5 s connect, a
-//! per-attempt deadline, no redirects, response bodies capped at 2 MiB, TLS through rustls with the
+//! per-attempt deadline, no redirects, response bodies capped at 2 MiB by default, TLS through rustls with the
 //! ring provider and the webpki root set. Plain `http` is accepted only for a loopback host, which
 //! is how tests point a relay at a fake server.
 //!
@@ -33,7 +33,7 @@ use crate::sys::ErrorClass;
 use crate::sys::backoff::Backoff;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Largest response body read.
+/// Default response body limit for [`call`].
 pub(crate) const BODY_CAP: usize = 2 * 1024 * 1024;
 /// Longest server-requested wait that is waited out.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
@@ -371,6 +371,17 @@ pub(crate) async fn call(
     base: &Base,
     req: &Request<'_>,
     policy: Policy,
+    observe: impl FnMut(&Response),
+) -> Outcome {
+    call_with_cap(base, req, policy, BODY_CAP, observe).await
+}
+
+/// Like [`call`], with the caller's byte limit enforced as the response arrives.
+pub(crate) async fn call_with_cap(
+    base: &Base,
+    req: &Request<'_>,
+    policy: Policy,
+    cap: usize,
     mut observe: impl FnMut(&Response),
 ) -> Outcome {
     let started = Instant::now();
@@ -380,7 +391,7 @@ pub(crate) async fn call(
     let mut maybe_sent: Option<String> = None;
     loop {
         attempt += 1;
-        let result = timeout(policy.attempt, once(base, req, BODY_CAP, None))
+        let result = timeout(policy.attempt, once(base, req, cap, None))
             .await
             .unwrap_or_else(|_| Err(Attempt::Unknown("no complete answer in time".into())));
         let elapsed = started.elapsed();

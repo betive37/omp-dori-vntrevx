@@ -103,7 +103,9 @@ const fn build_stamp() -> [u8; STAMP_LEN] {
 pub(crate) const SUMS_MAX: u64 = 64 * 1024;
 pub(crate) const EXTENSION_MAX: u64 = 1024 * 1024;
 pub(crate) const BINARY_MAX: u64 = 128 * 1024 * 1024;
-pub(crate) const METADATA_MAX: usize = 1024 * 1024;
+const TAG_METADATA_MAX: usize = 1024 * 1024;
+/// GitHub includes the notes and every asset's metadata for all 30 releases in one response.
+const LIST_METADATA_MAX: usize = 8 * 1024 * 1024;
 pub(crate) const SIGNATURE_MAX: u64 = 1024;
 /// The candidate's version report: 5 s, 64 KiB.
 pub(crate) const REPORT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -541,18 +543,22 @@ impl Release {
 const LISTED: u32 = 30;
 
 /// Reads the newest stable Cataly release, or the release of `tag` (IR req. 8, 32): one request,
-/// 15 s in all, at most 1 MiB. `Ok(None)` when no stable release exists yet. Either must carry
-/// the four assets this host installs.
+/// 15 s in all. `Ok(None)` when no stable release exists yet. Either must carry the four assets
+/// this host installs.
 pub(crate) async fn fetch_release(
     api: &Base,
     tag: Option<&str>,
 ) -> Result<Option<Release>, String> {
-    let path = match tag {
-        Some(t) if Version::parse(t).is_some() && t.starts_with('v') => {
-            format!("/repos/{REPOSITORY}/releases/tags/{t}")
-        }
+    let (path, cap) = match tag {
+        Some(t) if Version::parse(t).is_some() && t.starts_with('v') => (
+            format!("/repos/{REPOSITORY}/releases/tags/{t}"),
+            TAG_METADATA_MAX,
+        ),
         Some(t) => return Err(format!("'{t}' is not a release tag such as v1.2.3")),
-        None => format!("/repos/{REPOSITORY}/releases?per_page={LISTED}"),
+        None => (
+            format!("/repos/{REPOSITORY}/releases?per_page={LISTED}"),
+            LIST_METADATA_MAX,
+        ),
     };
     let req = Request {
         method: hyper::Method::GET,
@@ -569,7 +575,8 @@ pub(crate) async fn fetch_release(
         attempts: 1,
         budget: Duration::ZERO,
     };
-    let outcome = tokio::time::timeout(METADATA_TIMEOUT, http::call(api, &req, policy, |_| {}))
+    let request = http::call_with_cap(api, &req, policy, cap, |_| {});
+    let outcome = tokio::time::timeout(METADATA_TIMEOUT, request)
         .await
         .map_err(|_| "GitHub gave no answer within 15 s".to_string())?;
     let body = match outcome {
@@ -581,9 +588,6 @@ pub(crate) async fn fetch_release(
         }
         Outcome::Uncertain(why) | Outcome::Failed(why) => return Err(format!("GitHub: {why}")),
     };
-    if body.len() > METADATA_MAX {
-        return Err("the release metadata is larger than 1 MiB".into());
-    }
     if tag.is_some() {
         let release = parse_release(&body)?;
         release.complete()?;
@@ -852,6 +856,44 @@ mod tests {
             binary_asset(version),
             extension_asset(version),
         ]
+    }
+
+    #[tokio::test]
+    async fn check_finds_a_stable_release_after_more_than_two_mib_of_notes() {
+        use std::fmt::Write as _;
+
+        // No Content-Length. The stable release comes after both the old metadata limit
+        // and the HTTP client's default limit.
+        let mut response = String::from("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n[");
+        let notes = "x".repeat(80 * 1024);
+        for patch in 1..LISTED {
+            write!(
+                response,
+                r#"{{"tag_name":"v2.0.{patch}","prerelease":true,"body":"{notes}"}},"#
+            )
+            .unwrap();
+        }
+        let stable = entry("v1.2.3", false, false, &full("1.2.3"));
+        write!(response, "{stable}]").unwrap();
+        let (api, _) = http::tests::canned(vec![response]).await;
+        let release = fetch_release(&api, None).await.unwrap().unwrap();
+        assert_eq!(release.tag, "v1.2.3");
+    }
+
+    #[tokio::test]
+    async fn oversized_release_lists_and_tags_are_refused_before_reading_the_body() {
+        for (tag, cap) in [
+            (None, LIST_METADATA_MAX),
+            (Some("v1.2.3"), TAG_METADATA_MAX),
+        ] {
+            let (api, _) = http::tests::canned(vec![format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n",
+                cap + 1
+            )])
+            .await;
+            let why = fetch_release(&api, tag).await.unwrap_err();
+            assert_eq!(why, format!("GitHub: declared body over {cap} bytes"));
+        }
     }
 
     #[test]

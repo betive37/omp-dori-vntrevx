@@ -279,7 +279,7 @@ try {
     Write-SetupProgress 'manifest'
     if (-not $From -and -not $Tag) {
         $ListFile = Join-Path $Tmp 'releases.json'
-        Get-ReleaseFile "https://api.github.com/repos/$Repo/releases?per_page=30" $ListFile 1048576 15
+        Get-ReleaseFile "https://api.github.com/repos/$Repo/releases?per_page=30" $ListFile 8388608 15
         $Releases = Get-Content -Raw -LiteralPath $ListFile | ConvertFrom-Json
         $Release = $Releases | Where-Object {
             -not $_.draft -and -not $_.prerelease -and $_.tag_name -cmatch "^v$CoreVersion$" `

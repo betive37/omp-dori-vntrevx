@@ -244,6 +244,10 @@ API 방식은 키로 과금되며 기본 한도는 하루 30분, 3달러입니�
 새 릴리스가 나오면 허브가 홈 방에 한 번 알려줍니다. npm이나 Bun으로 설치했다면
 설치한 패키지 관리자로 업데이트합니다.
 
+0.2.29 이하에서 `the release metadata is larger than 1 MiB` 오류가 나면
+[최신 릴리스](https://github.com/vntrevx/Cataly/releases/latest)의 태그를 `v`까지 포함해
+`cataly update --tag` 뒤에 붙여 실행하세요. 전체 목록 대신 그 버전만 조회합니다.
+
 0.2.11로 업데이트하나요? [이전 이름은 이번 버전에서 경고와 함께 계속 쓸 수 있습니다](docs/config.md#names-in-0211).
 
 <table width="100%"><tr><td>

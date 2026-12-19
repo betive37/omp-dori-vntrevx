@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `cataly check`, `cataly update`, update notices and the installers work again when
+  GitHub's release list exceeds 1 MiB. On 0.2.29 or earlier, use `cataly update --tag`
+  followed by the [latest release tag](https://github.com/vntrevx/Cataly/releases/latest)
+  to bypass the list and get the fix.
+
 ## 0.2.29 (2026-12-19)
 
 - `cataly events --follow` spends less CPU time sending large messages when a
