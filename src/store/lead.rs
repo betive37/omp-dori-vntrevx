@@ -647,6 +647,22 @@ impl Reads {
         .collect()
     }
 
+    /// Check a single snapshot. An open lane normally vetoes sleep; opting out
+    /// of that check never bypasses a waiting message or an owed reminder.
+    pub(crate) fn lead_can_sleep(&self, since_ms: i64, with_work: bool) -> rusqlite::Result<bool> {
+        let snapshot = self.0.unchecked_transaction()?;
+        let idle = (with_work
+            || !snapshot
+                .prepare_cached("SELECT 1 FROM lanes WHERE state != 'closed'")?
+                .exists([])?)
+            && !self.inbox_blocks_sleep(inbox::LEAD)?
+            && self
+                .owed_replies(since_ms, Some(REMINDERS_MAX), "o.admitted_ms", 1)?
+                .is_empty();
+        snapshot.commit()?;
+        Ok(idle)
+    }
+
     /// Open owed replies with reminders left, oldest first.
     pub(crate) fn owed_to_remind(&self, since_ms: i64) -> rusqlite::Result<Vec<OwedOpen>> {
         self.owed_replies(since_ms, Some(REMINDERS_MAX), "o.admitted_ms", 200)

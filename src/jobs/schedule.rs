@@ -11,7 +11,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use crate::config::{Config, Job, Trigger, Work};
-use crate::store::{EventRecord, JobPatch, JobRegistration, JobRow};
+use crate::store::{EventRecord, JOB_BATCH, JobPatch, JobRegistration, JobRow};
 use crate::sys::now_ms;
 
 use super::cron::Cron;
@@ -130,7 +130,7 @@ pub(super) async fn scheduler(ctx: Arc<Ctx>) -> Result<(), JobsError> {
     // Don't pin the startup config and all its jobs across later reloads.
     {
         let initial = Arc::clone(&config_rx.borrow_and_update());
-        sched.reconcile(&ctx, &initial, None).await?;
+        sched.reconcile(&ctx, &initial).await?;
     }
     loop {
         if *shutdown.borrow() {
@@ -150,9 +150,7 @@ pub(super) async fn scheduler(ctx: Arc<Ctx>) -> Result<(), JobsError> {
                     continue;
                 }
                 let config = Arc::clone(&config_rx.borrow_and_update());
-                let previous: HashMap<String, Arc<Job>> =
-                    sched.slots.iter().map(|(k, s)| (k.clone(), Arc::clone(&s.job))).collect();
-                sched.reconcile(&ctx, &config, Some(&previous)).await?;
+                sched.reconcile(&ctx, &config).await?;
             }
             _ = shutdown.changed() => {}
         }
@@ -209,49 +207,35 @@ impl Sched {
         }
     }
 
-    /// Registers every configured job; with `previous`, an unconsumed recurring job switched from
-    /// disabled to enabled restarts its schedule from now, and a job going live discards its dry-run state.
-    async fn reconcile(
-        &mut self,
-        ctx: &Ctx,
-        config: &Config,
-        previous: Option<&HashMap<String, Arc<Job>>>,
-    ) -> Result<(), JobsError> {
+    /// Register in config order, one bounded writer transaction at a time.
+    async fn reconcile(&mut self, ctx: &Ctx, config: &Config) -> Result<(), JobsError> {
         let now = now_ms();
         self.slots.retain(|name, _| config.jobs.contains_key(name));
-        for (name, job) in &config.jobs {
-            let fresh = fresh_due(job, now);
-            let mut row = ctx
-                .store
-                .register_job(JobRegistration {
-                    name: name.clone(),
-                    kind: job.kind(),
-                    trigger: job.trigger.canonical(),
-                    next_due_ms: fresh,
-                    now_ms: now,
+        let mut jobs = config.jobs.iter();
+        while jobs.len() > 0 {
+            let batch = jobs.clone();
+            let registrations = jobs
+                .by_ref()
+                .take(JOB_BATCH)
+                .map(|(name, job)| {
+                    // Each name occurs once, so its slot still holds the previous configuration.
+                    let old = self.slots.get(name).map(|slot| &slot.job);
+                    JobRegistration {
+                        name: name.clone(),
+                        kind: job.kind(),
+                        trigger: job.trigger.canonical(),
+                        next_due_ms: fresh_due(job, now),
+                        now_ms: now,
+                        restart: old.is_some_and(|old| !old.enabled && job.enabled)
+                            && !matches!(job.trigger, Trigger::Once { .. }),
+                        discard_dry: old.is_some_and(|old| old.dry_run && !job.dry_run),
+                    }
                 })
-                .await?;
-            if let Some(old) = previous.and_then(|p| p.get(name)) {
-                if !row.consumed
-                    && !old.enabled
-                    && job.enabled
-                    && !matches!(job.trigger, Trigger::Once { .. })
-                {
-                    let patch = JobPatch {
-                        next_due_ms: Some(fresh),
-                        ..JobPatch::default()
-                    };
-                    row = ctx
-                        .store
-                        .patch_job(name.clone(), patch)
-                        .await?
-                        .unwrap_or(row);
-                }
-                if old.dry_run && !job.dry_run {
-                    ctx.store.discard_dry(name.clone()).await?;
-                }
+                .collect();
+            let rows = ctx.store.register_jobs(registrations).await?;
+            for (row, (name, job)) in rows.into_iter().zip(batch) {
+                self.put(name, Arc::clone(job), row);
             }
-            self.put(name, Arc::clone(job), row);
         }
         Ok(())
     }
@@ -504,6 +488,192 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn registration_covers_multiple_batches_and_a_partial_tail() {
+        use std::fmt::Write as _;
+
+        let count = 2 * JOB_BATCH + 7;
+        let mut cfg = String::new();
+        for i in 0..count {
+            writeln!(cfg, "[jobs.j{i}]\nkind = \"health\"\nenabled = false").unwrap();
+        }
+        let (ctx, _stop, _dir) = ctx_with(&cfg, "sched-many");
+        let mut sched = Sched::default();
+        sched.reconcile(&ctx, &ctx.config()).await.unwrap();
+        let commits = ctx.store.commit_latency().summary().unwrap().count;
+        assert!(commits <= count / 10, "{commits} commits for {count} jobs");
+        ctx.store
+            .read(move |r| {
+                for i in 0..count {
+                    let name = format!("j{i}");
+                    let row = r.job(&name)?.unwrap();
+                    assert_eq!(row.next_due_ms, Some(row.created_ms));
+                    assert_eq!(row, sched.slots[&name].row);
+                    assert!(!Sched::schedulable(&sched.slots[&name]));
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn going_live_across_batches_preserves_holds_consumption_and_live_memory() {
+        use std::fmt::Write as _;
+
+        use crate::store::{Apply, MemoryWrite};
+
+        let count = JOB_BATCH + 3;
+        let config = |extra: &str| {
+            let mut cfg = String::new();
+            for i in 0..count {
+                writeln!(cfg, "[jobs.j{i:03}]\nkind = \"health\"\n{extra}").unwrap();
+            }
+            cfg
+        };
+        let (ctx, _stop, _dir) =
+            ctx_with(&config("enabled = false\ndry_run = true"), "sched-boundary");
+        let mut sched = Sched::default();
+        sched.reconcile(&ctx, &ctx.config()).await.unwrap();
+
+        let held = JOB_BATCH - 1;
+        let consumed = JOB_BATCH;
+        for i in [held, consumed] {
+            let patch = JobPatch {
+                next_due_ms: Some((i != consumed).then_some(1)),
+                held: Some(true),
+                consumed: Some(i == consumed),
+                add_skipped: 3,
+                ..JobPatch::default()
+            };
+            ctx.store
+                .patch_job(format!("j{i:03}"), patch)
+                .await
+                .unwrap();
+        }
+        let memory = (0..count)
+            .flat_map(|i| {
+                [false, true].map(|dry| MemoryWrite {
+                    job: format!("j{i:03}"),
+                    subject: "s".into(),
+                    condition: "c".into(),
+                    dry,
+                    value: Some("v".into()),
+                })
+            })
+            .collect();
+        ctx.store
+            .apply(Apply {
+                memory,
+                ..Apply::default()
+            })
+            .await
+            .unwrap();
+        let live = crate::config::parse(&config("")).unwrap();
+        let before = ctx.store.commit_latency().summary().unwrap().count;
+        sched.reconcile(&ctx, &live).await.unwrap();
+        let commits = ctx.store.commit_latency().summary().unwrap().count - before;
+        assert_eq!(commits, count.div_ceil(JOB_BATCH));
+        ctx.store
+            .read(move |r| {
+                for i in 0..count {
+                    let name = format!("j{i:03}");
+                    let row = r.job(&name)?.unwrap();
+                    let slot = &sched.slots[&name];
+                    let paused = i == held || i == consumed;
+                    assert_eq!(row, slot.row, "{name}");
+                    assert_eq!(row.skipped, if paused { 3 } else { 0 });
+                    assert_eq!(row.held, paused);
+                    assert_eq!(row.consumed, i == consumed);
+                    if i == consumed {
+                        assert_eq!(row.next_due_ms, None);
+                    } else {
+                        assert!(row.next_due_ms.is_some_and(|due| due > 1));
+                    }
+                    assert_eq!(Sched::schedulable(slot), !paused);
+                    assert_eq!(r.memory_value(&name, "s", "c", true)?, None);
+                    assert_eq!(
+                        r.memory_value(&name, "s", "c", false)?.as_deref(),
+                        Some("v")
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn registration_reloads_existing_changed_reenabled_and_fresh_jobs() {
+        use crate::store::{Apply, MemoryWrite};
+
+        let cfg = "[jobs.a]\nkind = \"health\"\n\
+                   [jobs.b]\nkind = \"health\"\nenabled = false\ndry_run = true\n\
+                   [jobs.c]\nkind = \"health\"\nevery = \"1h\"\n";
+        let (ctx, _stop, _dir) = ctx_with(cfg, "sched-mixed");
+        let mut sched = Sched::default();
+        sched.reconcile(&ctx, &ctx.config()).await.unwrap();
+        for name in ["a", "b", "c"] {
+            let patch = JobPatch {
+                next_due_ms: Some(Some(1)),
+                held: Some(name == "a"),
+                add_skipped: 3,
+                ..JobPatch::default()
+            };
+            ctx.store.patch_job(name.into(), patch).await.unwrap();
+        }
+        ctx.store
+            .apply(Apply {
+                memory: [false, true]
+                    .map(|dry| MemoryWrite {
+                        job: "b".into(),
+                        subject: "s".into(),
+                        condition: "c".into(),
+                        dry,
+                        value: Some("keep-live".into()),
+                    })
+                    .into(),
+                ..Apply::default()
+            })
+            .await
+            .unwrap();
+        let updated = crate::config::parse(
+            "[jobs.a]\nkind = \"health\"\n\
+             [jobs.b]\nkind = \"health\"\n\
+             [jobs.c]\nkind = \"health\"\nevery = \"2h\"\n\
+             [jobs.d]\nkind = \"health\"\n",
+        )
+        .unwrap();
+        sched.reconcile(&ctx, &updated).await.unwrap();
+        ctx.store
+            .read(move |r| {
+                let fresh = r.job("d")?.unwrap();
+                assert_eq!(fresh.next_due_ms, Some(fresh.created_ms));
+                assert_eq!(fresh.skipped, 0);
+                for name in ["a", "b", "c", "d"] {
+                    let row = r.job(name)?.unwrap();
+                    assert_eq!(row, sched.slots[name].row);
+                    assert_eq!(row.trigger, updated.jobs[name].trigger.canonical());
+                    assert_eq!(row.held, name == "a");
+                    assert_eq!(row.skipped, if name == "d" { 0 } else { 3 });
+                    let due = if name == "a" {
+                        Some(1)
+                    } else {
+                        fresh.next_due_ms
+                    };
+                    assert_eq!(row.next_due_ms, due);
+                }
+                assert_eq!(r.memory_value("b", "s", "c", true)?, None);
+                assert_eq!(
+                    r.memory_value("b", "s", "c", false)?.as_deref(),
+                    Some("keep-live")
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn interval_run_is_not_requeued_by_refresh_or_reload() {
         let cmd = command(&std::env::current_dir().unwrap(), SUCCESS);
         for kind in ["probe", "items"] {
@@ -517,17 +687,13 @@ mod tests {
                 .unwrap();
             let config = ctx.config();
             let mut sched = Sched::default();
-            sched.reconcile(&ctx, &config, None).await.unwrap();
+            sched.reconcile(&ctx, &config).await.unwrap();
             let due = sched.slots["p"].row.next_due_ms.unwrap();
             sched.fire_due(&ctx, due).await.unwrap();
             assert!(ctx.is_running("p"));
             sched.refresh(&ctx, "p").await.unwrap();
             sched.fire_due(&ctx, due).await.unwrap();
-            let previous = HashMap::from([("p".into(), Arc::clone(&config.jobs["p"]))]);
-            sched
-                .reconcile(&ctx, &config, Some(&previous))
-                .await
-                .unwrap();
+            sched.reconcile(&ctx, &config).await.unwrap();
             sched.fire_due(&ctx, due).await.unwrap();
             let row = ctx.store.read(|r| r.job("p")).await.unwrap().unwrap();
             assert_eq!(row.next_due_ms, Some(due));
@@ -560,7 +726,7 @@ mod tests {
     async fn owner_ticks_use_one_commit() {
         let (ctx, _stop, _dir) = ctx_with("[jobs.h]\nkind = \"health\"\n", "owner-commits");
         let mut sched = Sched::default();
-        sched.reconcile(&ctx, &ctx.config(), None).await.unwrap();
+        sched.reconcile(&ctx, &ctx.config()).await.unwrap();
         let job = Arc::clone(&ctx.config().jobs["h"]);
         let before = ctx.store.commit_latency().summary().unwrap().count;
         for _ in 0..8 {
@@ -601,7 +767,7 @@ mod tests {
                 crate::store::Store::open(&dir.join("cataly.db"), &dir.join("backup")).unwrap();
             let (ctx, _stop) = ctx_in(store, &dir, &config(&dir));
             let mut sched = Sched::default();
-            sched.reconcile(&ctx, &ctx.config(), None).await.unwrap();
+            sched.reconcile(&ctx, &ctx.config()).await.unwrap();
             sched.fire_due(&ctx, now_ms()).await.unwrap();
             ctx.commands.lock().await.recv().await.unwrap();
             panic!("the owner commit fault must abort");
@@ -652,7 +818,7 @@ mod tests {
             assert_eq!(events.len(), usize::from(committed));
             assert_eq!(row.next_due_ms.unwrap() > now_ms(), committed);
             let mut sched = Sched::default();
-            sched.reconcile(&ctx, &ctx.config(), None).await.unwrap();
+            sched.reconcile(&ctx, &ctx.config()).await.unwrap();
             sched.fire_due(&ctx, now_ms()).await.unwrap();
             assert_eq!(ctx.is_running("mail"), !committed);
             if !committed {
@@ -794,7 +960,7 @@ mod tests {
         let jobs = jobs_of(&ctx);
         let config = ctx.config();
         let mut sched = Sched::default();
-        sched.reconcile(&ctx, &config, None).await.unwrap();
+        sched.reconcile(&ctx, &config).await.unwrap();
 
         // Leave one slot for the manual run. The child cannot finish until the test opens its gate.
         let slots = ctx
@@ -831,7 +997,7 @@ mod tests {
         manual.await.unwrap();
         drop(slots);
         let mut reloaded = Sched::default();
-        reloaded.reconcile(&ctx, &config, None).await.unwrap();
+        reloaded.reconcile(&ctx, &config).await.unwrap();
         reloaded.fire_due(&ctx, due).await.unwrap();
         assert!(matches!(
             jobs.resume("o", false).await,
@@ -868,7 +1034,7 @@ mod tests {
         let (ctx, _stop, _dir) = ctx_with(&cfg, "sched-once-pending");
         let config = ctx.config();
         let mut sched = Sched::default();
-        sched.reconcile(&ctx, &config, None).await.unwrap();
+        sched.reconcile(&ctx, &config).await.unwrap();
         let slots = ctx
             .command_slots
             .acquire_many(u32::try_from(COMMAND_SLOTS).unwrap())
@@ -880,8 +1046,8 @@ mod tests {
         sched.refresh(&ctx, "o").await.unwrap();
         sched.fire_due(&ctx, due).await.unwrap();
         let empty = crate::config::parse("").unwrap();
-        sched.reconcile(&ctx, &empty, None).await.unwrap();
-        sched.reconcile(&ctx, &config, None).await.unwrap();
+        sched.reconcile(&ctx, &empty).await.unwrap();
+        sched.reconcile(&ctx, &config).await.unwrap();
         sched.fire_due(&ctx, due).await.unwrap();
         let row = ctx.store.read(|r| r.job("o")).await.unwrap().unwrap();
         assert!(!row.consumed && !row.held);
@@ -953,7 +1119,7 @@ mod tests {
         let (ctx, _stop, _dir) = ctx_with(&cfg, "sched-once-edit");
         let jobs = crate::jobs::tests::jobs_of(&ctx);
         let mut sched = Sched::default();
-        sched.reconcile(&ctx, &ctx.config(), None).await.unwrap();
+        sched.reconcile(&ctx, &ctx.config()).await.unwrap();
         jobs.hold("held").await.unwrap();
         sched.refresh(&ctx, "held").await.unwrap();
         sched
@@ -967,21 +1133,13 @@ mod tests {
             "kind = \"probe\"\nevery = \"1h\"".to_string(),
             edited.to_string(),
         ] {
-            let previous = sched
-                .slots
-                .iter()
-                .map(|(name, slot)| (name.clone(), Arc::clone(&slot.job)))
-                .collect();
             let cfg = job("o", &trigger)
                 + &job("held", edited)
                 + &job("waiting", edited)
                 + &job("fresh", edited);
             let config = Arc::new(crate::config::parse(&cfg).unwrap());
             ctx.config_tx.send_replace(Arc::clone(&config));
-            sched
-                .reconcile(&ctx, &config, Some(&previous))
-                .await
-                .unwrap();
+            sched.reconcile(&ctx, &config).await.unwrap();
             let row = ctx.store.read(|r| r.job("o")).await.unwrap().unwrap();
             assert_eq!(row.kind, config.jobs["o"].kind());
             assert_eq!(row.trigger, config.jobs["o"].trigger.canonical());

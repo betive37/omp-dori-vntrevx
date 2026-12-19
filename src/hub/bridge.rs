@@ -1305,6 +1305,12 @@ mod tests {
             now,
         );
         let since = now - OWED_WINDOW_MS;
+        assert!(
+            !store
+                .read(move |r| r.lead_can_sleep(since, true))
+                .await
+                .unwrap()
+        );
         // The rollover read (#628) keeps exhausted replies, newest first.
         let open = store.read(|r| r.owed_open_recent(201)).await.unwrap();
         assert_eq!(open.len(), 201);

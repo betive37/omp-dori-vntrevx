@@ -174,13 +174,24 @@ pub(crate) fn migrate(conn: &mut Connection, backup_dir: &Path) -> Result<(), St
             tx.execute_batch(RESTART_FOLLOW_UPS)?;
         }
         tx.commit()?;
+        if current == latest {
+            return Ok(());
+        }
     }
+    // A version-zero file can already hold data. Check for an empty schema in
+    // the transaction that will populate it, not by file size or version alone.
+    let mut tx = conn.transaction()?;
+    let bootstrap = current == 0
+        && tx.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM main.sqlite_schema)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
     for (index, migration) in MIGRATIONS.iter().enumerate() {
         let version = i64::try_from(index).unwrap_or(i64::MAX) + 1;
         if version <= current {
             continue;
         }
-        let tx = conn.transaction()?;
         tx.execute_batch(migration.sql)?;
         if !migration.additive {
             tx.execute(
@@ -190,8 +201,14 @@ pub(crate) fn migrate(conn: &mut Connection, backup_dir: &Path) -> Result<(), St
             )?;
         }
         tx.execute_batch(&format!("PRAGMA user_version = {version}"))?;
-        tx.commit()?;
+        // Only a fresh store is all-or-nothing. On upgrades a later failure
+        // must leave the last successful version durable for the next start.
+        if !bootstrap && version < latest {
+            tx.commit()?;
+            tx = conn.transaction()?;
+        }
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -248,6 +265,55 @@ mod tests {
         assert_eq!(v, latest());
         migrate(&mut conn, &dir.join("backup")).unwrap();
         assert!(!dir.join("backup").exists(), "no backup for a fresh store");
+    }
+
+    #[test]
+    fn a_full_disk_during_bootstrap_leaves_an_empty_retryable_store() {
+        let dir = scratch("schema-full");
+        let mut conn = Connection::open(dir.join("s.db")).unwrap();
+        // Room for the first tables, not for the complete schema.
+        conn.execute_batch("PRAGMA page_size=4096; PRAGMA max_page_count=48;")
+            .unwrap();
+        let backup = dir.join("backup");
+        assert!(migrate(&mut conn, &backup).is_err());
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        conn.execute_batch("PRAGMA max_page_count=10000;").unwrap();
+        migrate(&mut conn, &backup).unwrap();
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            latest()
+        );
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn unversioned_owner_data_keeps_completed_steps_after_a_later_conflict() {
+        let dir = scratch("schema-unversioned");
+        let mut conn = Connection::open(dir.join("s.db")).unwrap();
+        // Version two would create sessions. This file is v0, but not empty.
+        conn.execute_batch("CREATE TABLE sessions(x); INSERT INTO sessions VALUES (7);")
+            .unwrap();
+        assert!(migrate(&mut conn, &dir.join("backup")).is_err());
+        let state = conn
+            .query_row(
+                "SELECT user_version, x FROM pragma_user_version, sessions",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, (1, 7));
+        conn.execute_batch("DROP TABLE sessions;").unwrap();
+        migrate(&mut conn, &dir.join("backup")).unwrap();
+        assert!(dir.join("backup/cataly-v1.db").exists());
     }
 
     #[test]

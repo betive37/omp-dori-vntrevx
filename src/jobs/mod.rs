@@ -917,8 +917,10 @@ pub(crate) mod tests {
             trigger: "probe every 30s".into(),
             next_due_ms: Some(0),
             now_ms: 0,
+            restart: false,
+            discard_dry: false,
         };
-        ctx.store.register_job(reg).await.unwrap();
+        ctx.store.register_jobs(vec![reg]).await.unwrap();
         // No scheduler runs in this test; drain its queue so refresh sends do not block.
         let drain = Arc::clone(&ctx);
         tokio::spawn(async move { while drain.commands.lock().await.recv().await.is_some() {} });

@@ -9,6 +9,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde::Serialize as _;
+use serde_json::ser::{CharEscape, Formatter};
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::Semaphore;
 
@@ -430,7 +432,10 @@ async fn follow(
 #[serde(remote = "EventRecord")]
 struct FollowEvent {
     at_ms: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "follow_body"
+    )]
     body: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     body_path: Option<String>,
@@ -452,6 +457,80 @@ struct FollowFrame {
     item: EventRecord,
 }
 
+// Only the body uses the formatter's byte hook, and only with bytes from a UTF-8
+// string. Keep the usual string path for small fields and short notifications.
+fn follow_body<'a, S: serde::Serializer>(
+    body: impl Into<Option<&'a String>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match body.into() {
+        Some(text) if text.len() >= 128 => serializer.serialize_bytes(text.as_bytes()),
+        other => other.serialize(serializer),
+    }
+}
+
+struct FollowJson;
+
+impl Formatter for FollowJson {
+    fn write_byte_array<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        mut bytes: &[u8],
+    ) -> std::io::Result<()> {
+        self.begin_string(writer)?;
+        while let Some((&byte, tail)) = bytes.split_first() {
+            if let Some(escape) = json_escape(byte) {
+                self.write_char_escape(writer, escape)?;
+                bytes = tail;
+            } else {
+                // Skip whole words, then find the exact ASCII boundary. Write the
+                // entire unescaped run at once, including any multibyte characters.
+                let words = tail.as_chunks::<8>().0;
+                let skip = words
+                    .iter()
+                    .copied()
+                    .position(needs_escape)
+                    .unwrap_or(words.len())
+                    * 8;
+                let rest = tail.split_at(skip).1;
+                let end = rest
+                    .iter()
+                    .position(|&b| json_escape(b).is_some())
+                    .unwrap_or(rest.len());
+                let (plain, next) = bytes.split_at(1 + skip + end);
+                writer.write_all(plain)?;
+                bytes = next;
+            }
+        }
+        self.end_string(writer)
+    }
+}
+
+// If no byte is below the threshold, subtraction cannot borrow across bytes.
+// Otherwise the first such byte sets its high bit. XOR turns an exact match into zero.
+fn needs_escape(word: [u8; 8]) -> bool {
+    let x = u64::from_ne_bytes(word);
+    let zero = |v: u64| v.wrapping_sub(u64::from_ne_bytes([1; 8])) & !v;
+    let control = x.wrapping_sub(u64::from_ne_bytes([32; 8])) & !x;
+    let quote = zero(x ^ u64::from_ne_bytes([b'"'; 8]));
+    let slash = zero(x ^ u64::from_ne_bytes([b'\\'; 8]));
+    (control | quote | slash) & u64::from_ne_bytes([128; 8]) != 0
+}
+
+fn json_escape(byte: u8) -> Option<CharEscape> {
+    Some(match byte {
+        b'"' => CharEscape::Quote,
+        b'\\' => CharEscape::ReverseSolidus,
+        8 => CharEscape::Backspace,
+        b'\t' => CharEscape::Tab,
+        b'\n' => CharEscape::LineFeed,
+        12 => CharEscape::FormFeed,
+        b'\r' => CharEscape::CarriageReturn,
+        0..=31 => CharEscape::AsciiControl(byte),
+        _ => return None,
+    })
+}
+
 /// Flush the head unless it was sent during the read, then group small frames.
 async fn emit(
     writer: &mut (impl AsyncWrite + Unpin),
@@ -466,16 +545,14 @@ async fn emit(
         if let Some(body) = &event.body {
             lines.reserve((body.len() + 256).next_power_of_two());
         }
-        if serde_json::to_writer(
-            &mut lines,
-            &FollowFrame {
-                v: proto::VERSION,
-                id,
-                item: event,
-            },
-        )
-        .is_err()
-        {
+        let mut json = serde_json::Serializer::with_formatter(&mut lines, FollowJson);
+        let encoded = FollowFrame {
+            v: proto::VERSION,
+            id,
+            item: event,
+        }
+        .serialize(&mut json);
+        if encoded.is_err() {
             return false;
         }
         lines.push(b'\n');
@@ -575,6 +652,33 @@ mod tests {
             dry: false,
             fields: Some(r#"{"private":true}"#.into()),
         }
+    }
+
+    #[tokio::test]
+    async fn follow_bodies_match_json_at_every_escape_and_word_boundary() {
+        let ascii: String = (0..=127).map(char::from).collect();
+        let mut events = Vec::new();
+        for offset in 0..8 {
+            let prefix = "가나다".repeat(20) + &"x".repeat(offset);
+            for body in [
+                format!("{prefix}{ascii}끝"),
+                format!("{prefix}{}\\\"\n", "a".repeat(8192)),
+                format!("{prefix}{}", "\0\t\n\r\"\\".repeat(64)),
+                format!("{prefix}{}", "한글".repeat(5)),
+            ] {
+                events.push(EventRecord {
+                    body: Some(body),
+                    ..follow_event(9)
+                });
+            }
+        }
+        let expected: String = events
+            .iter()
+            .map(|event| Response::item(5, serde_json::to_value(event).unwrap()).to_line())
+            .collect();
+        let mut wire = Vec::new();
+        assert!(emit(&mut wire, 5, events, true).await);
+        assert_eq!(wire, expected.as_bytes());
     }
 
     #[tokio::test(start_paused = true)]

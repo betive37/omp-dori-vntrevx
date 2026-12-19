@@ -462,13 +462,15 @@ mod tests {
         for (name, success_end, dry, latest_outcome, _) in cases {
             let job = ctx.config().jobs[name].clone();
             ctx.store
-                .register_job(JobRegistration {
+                .register_jobs(vec![JobRegistration {
                     name: name.into(),
                     kind: job.kind(),
                     trigger: job.trigger.canonical(),
                     next_due_ms: Some(now),
                     now_ms: old,
-                })
+                    restart: false,
+                    discard_dry: false,
+                }])
                 .await
                 .unwrap();
             for (dry, end, outcome) in [
@@ -530,13 +532,15 @@ mod tests {
         let old = now - 3 * 3_600_000;
         let job = ctx.config().jobs["p"].clone();
         ctx.store
-            .register_job(JobRegistration {
+            .register_jobs(vec![JobRegistration {
                 name: job.name.clone(),
                 kind: job.kind(),
                 trigger: job.trigger.canonical(),
                 next_due_ms: Some(now),
                 now_ms: old,
-            })
+                restart: false,
+                discard_dry: false,
+            }])
             .await
             .unwrap();
         for (live, level) in [(old, "warn"), (now, "ok")] {

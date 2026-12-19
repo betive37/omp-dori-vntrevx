@@ -16,8 +16,8 @@ use crate::sys::latency::Latency;
 
 /// Requests waiting for the writer.
 const QUEUE: usize = 256;
-/// Most requests folded into one transaction.
-const BATCH: usize = 64;
+/// Most request steps folded into one transaction, counting each job separately.
+pub(super) const BATCH: usize = 64;
 /// Events kept: everything from the last 7 days, and at least the newest 1,000.
 const EVENT_KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
 const EVENT_KEEP_MIN: i64 = 1000;
@@ -28,7 +28,7 @@ pub(crate) type Reply<T> = oneshot::Sender<Result<T, StoreError>>;
 
 /// Every mutation the store accepts.
 pub(crate) enum Request {
-    RegisterJob(JobRegistration, Reply<JobRow>),
+    RegisterJobs(Vec<JobRegistration>, Reply<Vec<JobRow>>),
     PatchJob(
         String,
         JobPatch,
@@ -46,7 +46,6 @@ pub(crate) enum Request {
         detail: Option<String>,
         reply: Reply<()>,
     },
-    DiscardDry(String, Reply<()>),
     Recover(i64, Reply<Recovery>),
     Maintain(i64, Reply<()>),
     FinishOutputCleanup {
@@ -76,6 +75,15 @@ pub(crate) enum Request {
     ),
 }
 
+impl Request {
+    fn steps(&self) -> usize {
+        match self {
+            Self::RegisterJobs(jobs, _) => jobs.len(),
+            _ => 1,
+        }
+    }
+}
+
 type Finisher = Box<dyn FnOnce(Option<&StoreError>) + Send>;
 
 pub(crate) fn start(
@@ -102,13 +110,20 @@ fn run(
     latency: &Latency,
 ) -> Result<(), StoreError> {
     let mut batch = Vec::with_capacity(BATCH);
-    while let Some(first) = rx.blocking_recv() {
+    let mut pending = None;
+    while let Some(first) = pending.take().or_else(|| rx.blocking_recv()) {
+        let mut remaining = BATCH.saturating_sub(first.steps());
         batch.push(first);
-        while batch.len() < BATCH {
-            match rx.try_recv() {
-                Ok(next) => batch.push(next),
-                Err(_) => break,
+        while remaining > 0 {
+            let Ok(next) = rx.try_recv() else { break };
+            let steps = next.steps();
+            if steps > remaining {
+                // Keep the whole request first in line for the next commit.
+                pending = Some(next);
+                break;
             }
+            remaining -= steps;
+            batch.push(next);
         }
         let started = Instant::now();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -166,7 +181,7 @@ fn execute(tx: &Transaction<'_>, req: Request) -> rusqlite::Result<Finisher> {
         Request::Coord(write, r) => step(tx, r, |t| {
             super::coord::write(t, &write, crate::sys::now_ms())
         }),
-        Request::RegisterJob(reg, r) => step(tx, r, |t| register_job(t, &reg)),
+        Request::RegisterJobs(jobs, reply) => register_jobs(tx, jobs, reply),
         Request::PatchJob(name, patch, events, r) => step(tx, r, |t| {
             let row = patch_job(t, &name, &patch)?;
             let records = if row.is_some() {
@@ -195,10 +210,6 @@ fn execute(tx: &Transaction<'_>, req: Request) -> rusqlite::Result<Finisher> {
         } => step(tx, reply, |t| {
             delivery(t, event_id, &destination, state, detail.as_deref())
         }),
-        Request::DiscardDry(job, r) => step(tx, r, |t| {
-            t.execute("DELETE FROM job_memory WHERE job = ?1 AND dry = 1", [job])
-                .map(drop)
-        }),
         Request::Recover(now, r) => step(tx, r, |t| recover(t, now)),
         Request::Maintain(now, r) => step(tx, r, |t| maintain(t, now)),
         Request::FinishOutputCleanup {
@@ -219,6 +230,40 @@ fn execute(tx: &Transaction<'_>, req: Request) -> rusqlite::Result<Finisher> {
             Ok(())
         }),
     }
+}
+
+fn register_jobs(
+    tx: &Transaction<'_>,
+    jobs: Vec<JobRegistration>,
+    reply: Reply<Vec<JobRow>>,
+) -> rusqlite::Result<Finisher> {
+    let mut rows = Vec::with_capacity(jobs.len());
+    for mut job in jobs {
+        if reply.is_closed() {
+            if !rows.is_empty() {
+                break;
+            }
+            // Only the first registration was already queued, not a subsequent restart.
+            job.restart = false;
+        }
+        let row = match savepoint(tx, |t| register_job(t, &job))? {
+            Ok(row) => row,
+            Err(e) => return Ok(finish(reply, Err(e))),
+        };
+        // A failed discard used to leave this job's new schedule in place.
+        // Keep that boundary without a separate commit or a scheduler round-trip.
+        if job.discard_dry
+            && !reply.is_closed()
+            && let Err(e) = savepoint(tx, |t| {
+                t.prepare_cached("DELETE FROM job_memory WHERE job = ?1 AND dry = 1")?
+                    .execute([&job.name])
+            })?
+        {
+            return Ok(finish(reply, Err(e)));
+        }
+        rows.push(row);
+    }
+    Ok(finish(reply, Ok(rows)))
 }
 
 fn changed_one(rows: usize) -> rusqlite::Result<()> {
@@ -247,6 +292,14 @@ fn step<T: Send + 'static>(
     reply: Reply<T>,
     f: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
 ) -> rusqlite::Result<Finisher> {
+    Ok(finish(reply, savepoint(tx, f)?))
+}
+
+/// A request error rolls back that step; a transaction error stops the writer.
+fn savepoint<T>(
+    tx: &Transaction<'_>,
+    f: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<rusqlite::Result<T>> {
     tx.execute_batch("SAVEPOINT request")?;
     let result = match f(tx) {
         // SQLite can roll back the entire batch. The next SAVEPOINT would then
@@ -259,7 +312,11 @@ fn step<T: Send + 'static>(
         ok => ok,
     };
     tx.execute_batch("RELEASE request")?;
-    Ok(Box::new(move |commit_error| {
+    Ok(result)
+}
+
+fn finish<T: Send + 'static>(reply: Reply<T>, result: rusqlite::Result<T>) -> Finisher {
+    Box::new(move |commit_error| {
         let answer = match (result, commit_error) {
             (Err(e), _) => Err(StoreError::from(e)),
             (Ok(_), Some(e)) => Err(e.clone()),
@@ -272,7 +329,7 @@ fn step<T: Send + 'static>(
                 &[("error", &error)],
             );
         }
-    }))
+    })
 }
 
 pub(super) fn append_events(
@@ -327,38 +384,46 @@ pub(super) fn append_events(
 }
 
 fn job_row(tx: &Transaction<'_>, name: &str) -> rusqlite::Result<Option<JobRow>> {
-    tx.query_row(
-        &format!(
-            "SELECT {} FROM jobs WHERE name = ?1",
-            super::read::JOB_COLUMNS
-        ),
-        [name],
-        super::read::job_from_row,
-    )
+    tx.prepare_cached(&format!(
+        "SELECT {} FROM jobs WHERE name = ?1",
+        super::read::JOB_COLUMNS
+    ))?
+    .query_row([name], super::read::job_from_row)
     .optional()
 }
 
 fn register_job(tx: &Transaction<'_>, reg: &JobRegistration) -> rusqlite::Result<JobRow> {
     match job_row(tx, &reg.name)? {
-        Some(row) if row.trigger == reg.trigger && row.kind == reg.kind => Ok(row),
+        Some(row) if row.trigger == reg.trigger && row.kind == reg.kind => {
+            if !reg.restart || row.consumed || row.next_due_ms == reg.next_due_ms {
+                return Ok(row);
+            }
+            tx.prepare_cached("UPDATE jobs SET next_due_ms = ?2 WHERE name = ?1")?
+                .execute(params![reg.name, reg.next_due_ms])?;
+        }
         Some(row) => {
             // A changed trigger starts the schedule afresh unless this name was already consumed.
             // Consumption and holds stay even when the kind changes.
             let next = if row.consumed { None } else { reg.next_due_ms };
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE jobs SET kind = ?2, trigger = ?3, next_due_ms = ?4 WHERE name = ?1",
-                params![reg.name, reg.kind, reg.trigger, next],
-            )?;
-            job_row(tx, &reg.name)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+            )?
+            .execute(params![reg.name, reg.kind, reg.trigger, next])?;
         }
         None => {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO jobs (name, kind, trigger, next_due_ms, created_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![reg.name, reg.kind, reg.trigger, reg.next_due_ms, reg.now_ms],
-            )?;
-            job_row(tx, &reg.name)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+            )?
+            .execute(params![
+                reg.name,
+                reg.kind,
+                reg.trigger,
+                reg.next_due_ms,
+                reg.now_ms
+            ])?;
         }
     }
+    job_row(tx, &reg.name)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 
 fn patch_job(tx: &Transaction<'_>, name: &str, p: &JobPatch) -> rusqlite::Result<Option<JobRow>> {
@@ -611,6 +676,126 @@ fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_stops_at_failure_or_cancellation_without_losing_the_prefix() {
+        let dir = crate::sys::fs::tests::scratch("register-prefix");
+        let path = dir.join("cataly.db");
+        let mut db = Connection::open(&path).unwrap();
+        crate::store::schema::migrate(&mut db, &dir.join("backup")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_job AFTER INSERT ON jobs WHEN NEW.name = 'bad' \
+             BEGIN SELECT RAISE(FAIL, 'bad job'); END;",
+        )
+        .unwrap();
+
+        let (tx, rx) = mpsc::channel(3);
+        let enqueue = |names: &[&str]| {
+            let jobs = names
+                .iter()
+                .map(|name| JobRegistration {
+                    name: (*name).into(),
+                    kind: "probe",
+                    trigger: "probe every 30s".into(),
+                    next_due_ms: Some(10),
+                    now_ms: 10,
+                    restart: false,
+                    discard_dry: false,
+                })
+                .collect();
+            let (reply, answer) = oneshot::channel();
+            tx.blocking_send(Request::RegisterJobs(jobs, reply))
+                .unwrap();
+            answer
+        };
+        let failed = enqueue(&["first", "bad", "last"]);
+        // This request must carry over to the next transaction without letting a hold pass it.
+        let mut cancelled = ["cancelled"; BATCH];
+        cancelled[0] = "queued";
+        drop(enqueue(&cancelled));
+        let (reply, confirmation) = oneshot::channel();
+        let hold = JobPatch {
+            held: Some(true),
+            ..JobPatch::default()
+        };
+        tx.blocking_send(Request::PatchJob("queued".into(), hold, Vec::new(), reply))
+            .unwrap();
+        drop(tx);
+        run(db, rx, &Latency::default()).unwrap();
+        assert!(matches!(
+            failed.blocking_recv().unwrap(),
+            Err(StoreError::Sql(_))
+        ));
+        let (_, row) = confirmation.blocking_recv().unwrap().unwrap();
+        assert!(row.unwrap().held);
+        let db = Connection::open(path).unwrap();
+        let names = db
+            .prepare("SELECT name FROM jobs ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(names, ["first", "queued"]);
+    }
+
+    #[test]
+    fn failed_dry_discard_keeps_the_new_schedule_but_stops_the_tail() {
+        for stored in ["probe every 30s", "probe every 60s"] {
+            let dir = crate::sys::fs::tests::scratch("discard-fail");
+            let mut db = Connection::open_in_memory().unwrap();
+            crate::store::schema::migrate(&mut db, &dir.join("backup")).unwrap();
+            db.execute(
+                "INSERT INTO jobs (name, kind, trigger, held, next_due_ms, skipped, created_ms)
+                 VALUES ('bad', 'probe', ?1, 1, 1, 3, 1)",
+                [stored],
+            )
+            .unwrap();
+            // FAIL keeps earlier deletes. Fail on the second dry row in either scan order.
+            db.execute_batch(
+                "INSERT INTO job_memory (job, subject, condition, dry, value, updated_ms) VALUES
+                 ('first', 's', 'c', 1, 'dry', 1), ('first', 's', 'c', 0, 'live', 1),
+                 ('bad', 'a', 'c', 1, 'dry', 1), ('bad', 'z', 'c', 1, 'dry', 1),
+                 ('last', 's', 'c', 1, 'dry', 1);
+                 CREATE TRIGGER fail_discard BEFORE DELETE ON job_memory
+                 WHEN OLD.job = 'bad'
+                  AND (SELECT COUNT(*) FROM job_memory WHERE job = 'bad' AND dry = 1) = 1
+                 BEGIN SELECT RAISE(FAIL, 'dry discard'); END;",
+            )
+            .unwrap();
+            let jobs = ["first", "bad", "last"].map(|name| JobRegistration {
+                name: name.into(),
+                kind: "probe",
+                trigger: "probe every 30s".into(),
+                next_due_ms: Some(10),
+                now_ms: 10,
+                restart: name == "bad",
+                discard_dry: true,
+            });
+            let (reply, result) = oneshot::channel();
+            let tx = db.transaction().unwrap();
+            let finish = register_jobs(&tx, jobs.into(), reply).unwrap();
+            tx.commit().unwrap();
+            finish(None);
+            assert!(matches!(
+                result.blocking_recv().unwrap(),
+                Err(StoreError::Sql(_))
+            ));
+
+            let reads = crate::store::Reads(db);
+            let bad = reads.job("bad").unwrap().unwrap();
+            assert_eq!(bad.trigger, "probe every 30s");
+            assert_eq!(bad.next_due_ms, Some(10));
+            assert!(bad.held);
+            assert_eq!(bad.skipped, 3);
+            assert_eq!(reads.memory("bad", true).unwrap().len(), 2);
+            assert!(reads.job("first").unwrap().is_some());
+            assert_eq!(reads.memory_value("first", "s", "c", true).unwrap(), None);
+            assert_eq!(reads.memory("first", false).unwrap().len(), 1);
+            assert!(reads.job("last").unwrap().is_none());
+            assert_eq!(reads.memory("last", true).unwrap().len(), 1);
+        }
+    }
 
     #[test]
     fn a_rolled_back_batch_cannot_commit_its_tail() {

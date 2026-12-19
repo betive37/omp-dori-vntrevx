@@ -5788,6 +5788,63 @@ fn in_catalys_work_threads_a_thread_made_beside_the_request_leaves_the_answer_wi
     hub.stop();
 }
 
+/// The owner may let an idle lead sleep after work has already started. The
+/// lane's process and bridge stay live, including through the lead's wake.
+#[test]
+fn sleep_with_work_reloads_without_restarting_the_lane() {
+    let (mut hub, work) = lane_hub("");
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    let settings = format!(
+        "{config}[cataly]\nmodel = \"fake/primary\"\ncwd = \"{}\"\nidle_sleep_with_work = true\n",
+        work.display()
+    );
+    hub.write_config(&format!("{settings}idle_sleep = \"0s\"\n"));
+    hub.env
+        .push(("CATALY_IDLE_SLEEP".into(), PathBuf::from("2s")));
+    start(&mut hub);
+    let lead = || hub.json(&["chat", "status", "--json"]);
+    let first = hub.until(WAIT, || {
+        let v = lead();
+        (v["phase"] == "live").then_some(v)
+    });
+    let session = &first["session"]["session_id"];
+    assert!(session.is_string(), "{first}");
+    open(&hub, "keep-working", &json!({}));
+    let rec = record(&hub, "keep-working");
+    let (mut bridge, _) = hello(&hub, &rec);
+    assert!(rec["pid"].is_number(), "{rec}");
+
+    hub.write_config(&format!("{settings}idle_sleep = \"5m\"\n"));
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    hub.until(WAIT, || {
+        let v = lead();
+        (v["phase"] == "asleep" && v["asleep"]["session_id"] == *session).then_some(())
+    });
+    let report = bridge.lane_tool(
+        "wake",
+        &rec["session_id"],
+        json!({ "op": "report", "needs": "lead", "text": "sleep-work-wake" }),
+    );
+    assert_ne!(report["error"], true, "{report}");
+    let woke = hub.until(WAIT, || {
+        let v = lead();
+        (v["phase"] == "live").then_some(v)
+    });
+    assert_eq!(&woke["session"]["session_id"], session, "{woke}");
+    let file = Path::new(woke["session"]["session_file"].as_str().unwrap());
+    hub.until(WAIT, || {
+        std::fs::read_to_string(file)
+            .unwrap()
+            .contains("sleep-work-wake")
+            .then_some(())
+    });
+    let after = record(&hub, "keep-working");
+    assert_eq!(after["pid"], rec["pid"]);
+    assert_eq!(after["session_id"], rec["session_id"]);
+    drop(bridge);
+    assert!(hub.stop().success());
+}
+
 /// A lane the owner opened while the lead sleeps: its start and a progress report are quiet and
 /// leave the lead asleep; a stuck report wakes it on the same session, and both reports reach that
 /// session (the quiet one with the first turn after the wake).

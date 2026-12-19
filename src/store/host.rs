@@ -834,6 +834,18 @@ impl Reads {
         )
     }
 
+    /// A written batch or a waiting wake blocks sleep. Quiet notes and uncertain
+    /// deliveries stay in the inbox without having to load their bodies here.
+    pub(super) fn inbox_blocks_sleep(&self, target: &str) -> rusqlite::Result<bool> {
+        self.0
+            .prepare_cached(
+                "SELECT 1 FROM inbox WHERE target IN (?1, ?2) \
+                 AND state IN ('pending', 'sent', 'in_doubt') \
+                 AND (state = 'sent' OR (state = 'pending' AND (urgent <> 0 OR owner <> 0)))",
+            )?
+            .exists(params![target, workflow_target(target)])
+    }
+
     /// Count in-doubt rows without reading message bodies. Include the partial index predicate.
     pub(crate) fn inbox_in_doubt_count(&self, target: &str) -> rusqlite::Result<i64> {
         self.0.query_row(
@@ -1119,6 +1131,39 @@ mod tests {
             owner: true,
             identity: identity.map(Into::into),
         })
+    }
+
+    #[test]
+    fn only_actionable_lead_mail_blocks_sleep() -> Result<(), crate::store::StoreError> {
+        let dir = crate::sys::fs::tests::scratch("sleep-mail");
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        crate::store::schema::migrate(&mut db, &dir.join("backup"))?;
+        let reads = Reads(db);
+        for target in ["lead", "workflow:lead", "work-1"] {
+            for (state, urgent, owner, blocks) in [
+                ("pending", false, false, false),
+                ("pending", true, false, true),
+                ("pending", false, true, true),
+                ("sent", false, false, true),
+                ("in_doubt", true, true, false),
+                ("delivered", true, true, false),
+            ] {
+                reads.0.execute(
+                    "INSERT INTO inbox (target, sender, text, urgent, owner, state, created_ms, updated_ms)
+                     VALUES (?1, 'hub', 'message', ?2, ?3, ?4, 0, 0)",
+                    params![target, urgent, owner, state],
+                )?;
+                for with_work in [false, true] {
+                    assert_eq!(
+                        reads.lead_can_sleep(0, with_work)?,
+                        target == "work-1" || !blocks,
+                        "{target}: {state} urgent={urgent} owner={owner} with_work={with_work}"
+                    );
+                }
+                reads.0.execute("DELETE FROM inbox", [])?;
+            }
+        }
+        Ok(())
     }
 
     #[test]
