@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- In a long conversation, the hub finds the answer to a new request without
+  rereading up to 8 MiB of the lead's session file. It reads the newest 16 KiB
+  first and falls back to the full read when the request is not there.
+
 ## 0.2.30 (2026-12-19)
 
 - `cataly check`, `cataly update`, update notices and the installers no longer
