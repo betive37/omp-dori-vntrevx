@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- CI model checks how a work session's submission is proven and closed, with
+  [TLA-ts](https://tla-ts.com): a result settles only its own submission, checks
+  never run twice, and only the owner's word closes over unsent work. Nothing
+  changes at run time.
 - A hub that stops while rolling back a failed fresh work-session start now
   finishes the rollback at its next start, or holds the start with its work
   retained. Before, the restart tried to save a close the store refuses, and the
@@ -38,10 +42,6 @@
 - Neither macOS build has an Apple Developer ID signature or Apple notarization.
   macOS may ask for approval or renewed privacy permissions. Cataly's signed
   checksums still apply.
-- CI model checks how a work session's submission is proven and closed, with
-  [TLA-ts](https://tla-ts.com): a result settles only its own submission, checks
-  never run twice, and only the owner's word closes over unsent work. Nothing
-  changes at run time.
 
 ## 0.2.29 (2026-12-19)
 
