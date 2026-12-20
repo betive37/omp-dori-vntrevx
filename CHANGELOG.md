@@ -9,6 +9,10 @@
 - `cataly events --since` and the away digest no longer slow down sharply
   once more than 2,048 events match and most of the history is older. They
   start from the oldest matching event instead of reading every older one.
+- If the hub stops after posting an answer but before marking the request
+  done, the restart adds the done mark even when a later background turn
+  failed to post. A request that joined that answer is also settled as answered
+  instead of abandoned. Nothing is posted again.
 
 ## 0.2.30 (2026-12-19)
 
