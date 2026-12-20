@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use winsafe::{HPROCESS, co};
 
 use crate::support::contract::{enabled, installed_omp};
-use crate::support::discord::FakeDiscord;
+use crate::support::discord::{FakeDiscord, expected_reply};
 use crate::support::model::{FakeModel, models_yml};
 use crate::support::{TestHub, create_private_dir, patience, toml_path};
 
@@ -85,7 +85,8 @@ fn assert_same_conversation(before: &Value, after: &Value) {
     assert_ne!(before["session"]["pid"], after["session"]["pid"], "{after}");
 }
 
-fn exact_reply(discord: &FakeDiscord, model: &FakeModel, request: u64, text: &str) {
+fn exact_reply(discord: &FakeDiscord, model: &FakeModel, lead: &Value, request: u64, text: &str) {
+    let text = expected_reply(lead, text);
     let request = request.to_string();
     let deadline = Instant::now() + patience(WAIT);
     loop {
@@ -179,13 +180,13 @@ fn stock_headless_bridge_and_owner_restarts() {
     });
 
     discord.say(FakeDiscord::message(ROOM, LEAD_REQUEST, OWNER, LEAD_PROMPT));
-    exact_reply(&discord, &model, LEAD_REQUEST, LEAD_ACK);
+    exact_reply(&discord, &model, &first, LEAD_REQUEST, LEAD_ACK);
     let second = ready_lead(&hub, Some(&first));
     assert_same_conversation(&first, &second);
     assert_eq!(hub.json(&["status", "--json"])["pid"], before["pid"]);
 
     discord.say(FakeDiscord::message(ROOM, HUB_REQUEST, OWNER, HUB_PROMPT));
-    exact_reply(&discord, &model, HUB_REQUEST, HUB_ACK);
+    exact_reply(&discord, &model, &second, HUB_REQUEST, HUB_ACK);
     // The successor is still running in the same job. Wait only for the original here.
     let mut original = hub.child.take().unwrap();
     assert!(
@@ -206,8 +207,8 @@ fn stock_headless_bridge_and_owner_restarts() {
     assert_ne!(restarted["started_ms"], before["started_ms"], "{restarted}");
     assert_eq!(restarted["version"], before["version"], "{restarted}");
     assert!(restarted["config_error"].is_null(), "{restarted}");
-    exact_reply(&discord, &model, HUB_REQUEST, HEALTHY);
     let third = ready_lead(&hub, Some(&second));
+    exact_reply(&discord, &model, &third, HUB_REQUEST, HEALTHY);
     assert_same_conversation(&first, &third);
     let health: Value = serde_json::from_slice(&hub.cli(&["health", "--json"]).stdout).unwrap();
     assert!(

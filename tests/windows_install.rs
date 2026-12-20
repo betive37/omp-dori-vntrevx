@@ -949,12 +949,16 @@ fn native_onboarding_finds_stock_omp_outside_path_and_answers_in_the_home_channe
     let id = 910_000_000_000_000_001;
     fake.say(FakeDiscord::message(HOME, id, APP_OWNER, "hello"));
     let id = id.to_string();
-    fake.wait(wait, |f| {
+    let reply = fake.wait(wait, |f| {
         f.bot_messages(HOME)
-            .iter()
-            .any(|m| m["message_reference"]["message_id"] == id && m["content"] == "ok")
-            .then_some(())
+            .into_iter()
+            .find(|m| m["message_reference"]["message_id"] == id)
     });
+    let lead = hub.json(&["chat", "status", "--json"]);
+    assert_eq!(
+        reply["content"],
+        support::discord::expected_reply(&lead, "ok")
+    );
     // A new OMP transcript may not exist on disk until its first turn.
     verify_chat_recovery(&hub, &runtime, wait);
     stop_installed_hub(&hub);

@@ -268,6 +268,15 @@ fn work_status(l: &Lanes, key: &str) -> Value {
     l.lane("status", &json!({"key": key})).unwrap()[0].clone()
 }
 
+/// A live lane can still be answering its kickoff. The model also records tool results
+/// before streaming the turn end. Send each request as a new turn, not a steer.
+fn wait_for_idle_lane(l: &Lanes, key: &str) {
+    l.hub.until(WAIT, || {
+        let r = work_status(l, key);
+        (r["live"] == true && r["state"] == "running" && r["agent"] == "idle").then_some(())
+    });
+}
+
 fn transcript(l: &Lanes, key: &str) -> Vec<Value> {
     let lane = work_status(l, key);
     let file = lane["session_file"].as_str().unwrap();
@@ -354,9 +363,7 @@ fn lead_selects_managed_lane_workflows_in_stock_omp() {
 
 fn check_busy_lane(l: &Lanes, gate: &ModelHold) {
     let key = "keyword-lane";
-    l.hub.until(WAIT, || {
-        (work_status(l, key)["agent"] == "idle").then_some(())
-    });
+    wait_for_idle_lane(l, key);
     l.lane("model", &json!({"key": key, "model": "fake/held"}))
         .unwrap();
     l.lane("send", &json!({"key": key, "text": "BUSY-STEER-CONTRACT"}))
@@ -1003,6 +1010,7 @@ fn approved_result(
     name: &str,
     done: impl Fn(&str) -> bool,
 ) -> (String, Vec<String>) {
+    wait_for_idle_lane(l, key);
     let sent = l.lane("send", &json!({ "key": key, "text": text }));
     assert!(sent.is_ok(), "{sent:?}");
     let mut asked = Vec::new();
@@ -1065,10 +1073,6 @@ fn a_lane_and_its_subagent_run_eval_under_the_owners_omp_settings_in_stock_omp()
     let mut l = Lanes::new();
     l.start();
     l.open("on-1");
-    l.hub.until(WAIT, || {
-        let r = l.record("on-1");
-        (r["live"] == true && r["state"] == "running").then_some(())
-    });
     let own = json!({ "language": "js", "code": "console.log('LANE' + '-EVAL-RAN')" });
     let text = format!("Run this.\nCALL eval {own}");
     let (ran, asked) = approved_result(&l, "on-1", &text, "eval", |t| t.contains("LANE-EVAL-RAN"));
@@ -1121,10 +1125,6 @@ fn a_lane_subagent_ignores_retired_shell_rules_and_cannot_run_eval_in_stock_omp(
     let mut l = Lanes::with("eval = \"ask\"\n", "");
     l.start();
     l.open("sub-1");
-    l.hub.until(WAIT, || {
-        let r = l.record("sub-1");
-        (r["live"] == true && r["state"] == "running").then_some(())
-    });
     let calls = [
         (
             "bash",
@@ -1185,12 +1185,7 @@ fn a_lanes_eval_cell_waits_for_the_owner_in_stock_omp() {
     let cell = json!({ "language": "js", "code": "console.log('EVAL' + '-RAN')" });
     let answers = [("Deny", false), ("Approve", true), ("Deny", false)];
     for (seen, (answer, runs)) in answers.into_iter().enumerate() {
-        // The model records the tool result before streaming the end of the turn.
-        // Send each cell as a new turn, not a steer into the previous one.
-        l.hub.until(WAIT, || {
-            let r = work_status(&l, "ev-1");
-            (r["live"] == true && r["state"] == "running" && r["agent"] == "idle").then_some(())
-        });
+        wait_for_idle_lane(&l, "ev-1");
         let text = format!("Run this.\nCALL eval {cell}");
         l.lane("send", &json!({ "key": "ev-1", "text": text }))
             .unwrap();
