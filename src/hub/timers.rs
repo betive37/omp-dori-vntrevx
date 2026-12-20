@@ -536,7 +536,7 @@ impl Timers {
             .collect();
         for name in due {
             if let Some(entry) = state.timers.get_mut(&name)
-                && !self.fire(entry, now).await
+                && !Box::pin(self.fire(entry, now)).await
             {
                 state.timers.remove(&name);
             }

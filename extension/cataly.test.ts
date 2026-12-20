@@ -95,6 +95,7 @@ test("message_end previews keep a whole-character UTF-8 prefix of at most 2 KiB"
 		[exactBlocks, exact, false, false],
 		[[...exactBlocks, textBlock("")], exact, true, false],
 		[[textBlock("a".repeat(2047)), textBlock("")], "a".repeat(2047) + "\n", false, true],
+		[[textBlock("a".repeat(2046)), textBlock("𐐷".repeat(1000))], "a".repeat(2046) + "\n", true, true],
 		[[textBlock(""), textBlock("한")], "한", false, true],
 		["\uFEFF\uD800x\uDC00", "\uFEFF\uFFFDx\uFFFD", false, true],
 		[" ".repeat(2048) + "x", " ".repeat(2048), true, false],
@@ -123,6 +124,13 @@ test("only final assistant answers exclude commentary; user and general previews
 		expect(await message("assistant", "stop", [aside, answer, { type }])).toMatchObject({ final_answer: false, text: `${aside.text}\ndone` });
 	expect(await message("assistant", "stop", [{ ...aside, text: "x".repeat(3000) }, { ...answer, text: "한".repeat(683) }]))
 		.toMatchObject({ final_answer: true, text: "한".repeat(682), truncated: true });
+	const blank = { type: "text", text: " ".repeat(2048) };
+	expect(await message("assistant", "stop", [aside, blank, answer]))
+		.toMatchObject({ final_answer: true, text: blank.text, truncated: true });
+	expect(await pi.emit("session_stop", {}, ctx)).toEqual({ continue: true, additionalContext: "owed" });
+	expect(await message("assistant", "stop", [aside, blank, answer, { type: "toolCall" }]))
+		.toMatchObject({ final_answer: false, text: `${aside.text}\n${blank.text}`.slice(0, 2048), truncated: true });
+	expect(await message("user", "stop", [{ ...answer, text: "" }, answer])).toMatchObject({ text: "\ndone" });
 	const user = await message("user", "stop", [aside, answer]);
 	expect(user?.text).toBe(`${aside.text}\ndone`);
 	expect(user).not.toHaveProperty("final_answer");

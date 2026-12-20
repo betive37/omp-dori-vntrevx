@@ -455,11 +455,11 @@ fn help_for(path: &[String]) -> Option<Invocation> {
 }
 
 /// Parses the words after the program name; the error is the one-line refusal.
-pub(crate) fn parse(words: &[String]) -> Result<Invocation, String> {
+pub(crate) fn parse(words: Vec<String>) -> Result<Invocation, String> {
     invocation(words).map_err(|message| message.replace(char::is_control, " "))
 }
 
-fn invocation(words: &[String]) -> Result<Invocation, String> {
+fn invocation(words: Vec<String>) -> Result<Invocation, String> {
     let Some((first, rest)) = words.split_first() else {
         return Ok(Invocation::Help(None));
     };
@@ -481,16 +481,15 @@ fn invocation(words: &[String]) -> Result<Invocation, String> {
     {
         return Ok(help);
     }
-    let spec = command(first, words)?;
+    let spec = command(first, &words)?;
     let mut parsed = Parsed {
         spec,
         args: Vec::new(),
         flags: Vec::new(),
         values: Vec::new(),
     };
-    let mut rest = words.iter().skip(spec.path.len());
+    let mut rest = words.into_iter().skip(spec.path.len());
     while let Some(word) = rest.next() {
-        let word = word.as_str();
         if word == "--help" || word == "-h" {
             return Ok(Invocation::Help(Some(spec)));
         }
@@ -502,7 +501,7 @@ fn invocation(words: &[String]) -> Result<Invocation, String> {
             if parsed.value(name).is_some() {
                 return Err(format!("{word} given twice"));
             }
-            parsed.values.push((name, value.clone()));
+            parsed.values.push((name, value));
         } else if let Some(name) = spec.flags.iter().find(|f| **f == word) {
             if !parsed.flag(name) {
                 parsed.flags.push(name);
@@ -516,7 +515,7 @@ fn invocation(words: &[String]) -> Result<Invocation, String> {
                     spec.args.get(parsed.args.len()).unwrap_or(&"argument")
                 ));
             }
-            parsed.args.push(word.to_string());
+            parsed.args.push(word);
         } else {
             return Err(format!(
                 "unexpected argument '{word}' for '{}'",
@@ -584,7 +583,7 @@ mod tests {
     }
 
     fn run(s: &[&str]) -> Parsed {
-        match parse(&words(s)).unwrap() {
+        match parse(words(s)).unwrap() {
             Invocation::Run(p) => p,
             Invocation::Help(h) => panic!("unexpected help: {h:?}"),
         }
@@ -633,7 +632,7 @@ mod tests {
             ),
             (&["launch", "--help"][..], "unknown command 'launch --help'"),
         ] {
-            let err = parse(&words(input)).unwrap_err();
+            let err = parse(words(input)).unwrap_err();
             assert!(err.contains(needle), "{input:?}: {err}");
             assert!(!err.contains(char::is_control));
         }
@@ -641,25 +640,25 @@ mod tests {
 
     #[test]
     fn help_runs_nothing() {
-        assert!(matches!(parse(&[]).unwrap(), Invocation::Help(_)));
+        assert!(matches!(parse(Vec::new()).unwrap(), Invocation::Help(_)));
         assert!(matches!(
-            parse(&words(&["--help"])).unwrap(),
+            parse(words(&["--help"])).unwrap(),
             Invocation::Help(_)
         ));
-        match parse(&words(&["job", "run", "--help"])).unwrap() {
+        match parse(words(&["job", "run", "--help"])).unwrap() {
             Invocation::Help(h) => assert!(usage(h).starts_with("cataly job run <name>")),
             Invocation::Run(_) => panic!("help expected"),
         }
-        match parse(&words(&["help", "job", "run"])).unwrap() {
+        match parse(words(&["help", "job", "run"])).unwrap() {
             Invocation::Help(Some(spec)) => assert_eq!(spec.path, ["job", "run"]),
             other => panic!("expected command-specific help, got {other:?}"),
         }
         assert!(matches!(
-            parse(&words(&["worker", "--help"])).unwrap(),
+            parse(words(&["worker", "--help"])).unwrap(),
             Invocation::Help(None)
         ));
         assert!(matches!(
-            parse(&words(&["help", "worker"])).unwrap(),
+            parse(words(&["help", "worker"])).unwrap(),
             Invocation::Help(None)
         ));
         assert!(usage(None).contains("config check"));

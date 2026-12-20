@@ -129,6 +129,10 @@ impl Default for Media {
 }
 
 impl Media {
+    pub(super) fn configured(settings: &OpsSettings) -> bool {
+        settings.banner.is_some() || settings.thumbnail.is_some()
+    }
+
     /// The images `[ops]` names, with the embedded artwork for each one that is unset, missing,
     /// unreadable, over [`MAX_BYTES`] or not a PNG or JPEG. The second part says, once per
     /// [`Media::load`] call, why a configured file was not used.

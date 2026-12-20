@@ -341,16 +341,15 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
                         }
                         Err(why) => return Err(why),
                     };
-                    hub.lead
-                        .deliver(Message {
-                            sender: HUB_SENDER.into(),
-                            text,
-                            urgent: wakes_lead(e),
-                            owner: false,
-                            identity: Some(identity_of(e)),
-                            request_id: None,
-                        })
-                        .await
+                    Box::pin(hub.lead.deliver(Message {
+                        sender: HUB_SENDER.into(),
+                        text,
+                        urgent: wakes_lead(e),
+                        owner: false,
+                        identity: Some(identity_of(e)),
+                        request_id: None,
+                    }))
+                    .await
                 }
                 .await;
                 match delivered {

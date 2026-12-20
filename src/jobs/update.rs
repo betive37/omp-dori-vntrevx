@@ -28,6 +28,7 @@ use crate::sys::release::{self, Release, Version};
 /// The memory this task keeps (survives a restart, IR req. 39).
 const JOB: &str = "update";
 const SUBJECT: &str = "release";
+const LAST_CHECK: &str = "last_check_ms";
 /// The memory subject holding the version of the hub's last run.
 const HUB: &str = "hub";
 /// One check per day; the next is due a day after the attempt, whatever its result (IR req. 36).
@@ -68,6 +69,9 @@ pub(crate) async fn run(
     // outcome. The old updater may still append its final result after this hub starts.
     let mut outcome_log = std::fs::File::open(&jobs.ctx().update_log).ok();
     let mut memory = load(&jobs).await?;
+    // Only this task records release attempts. Keep just its deadline between polls, not
+    // the notice memory: post_outcome can change that even with release checks disabled.
+    let mut next = next_check(&memory);
     let mut watched = BTreeSet::new();
     let mut pending = None;
     if let Some(previous) = changed(&mut memory, layout.as_ref()) {
@@ -107,30 +111,22 @@ pub(crate) async fn run(
     loop {
         post_outcome(&jobs, &mut outcome_log).await?;
         let config = Arc::clone(&jobs.ctx().config.borrow());
-        let mut memory = load(&jobs).await?;
-        let last = memory
-            .get(SUBJECT, "last_check_ms")
-            .and_then(|v| v.parse::<i64>().ok());
-        let since_start = started.elapsed();
-        let wait_start = config.update.first_after.saturating_sub(since_start);
-        let wait_day = last.map_or(Duration::ZERO, |l| {
-            Duration::from_millis(u64::try_from(l + EVERY_MS - now_ms()).unwrap_or(0))
-        });
-        let wait = if config.update.check {
-            wait_start.max(wait_day)
-        } else {
-            LOOK
-        };
+        let wait = check_wait(&config, started.elapsed(), next, now_ms());
         if !wait.is_zero() {
-            // The next pass reloads both. Don't pin a replaced config while asleep.
             drop(config);
-            drop(memory);
             tokio::select! {
-                () = tokio::time::sleep(wait.min(LOOK)) => continue,
+                () = tokio::time::sleep(wait) => continue,
                 _ = stop.changed() => return Ok(()),
             }
         }
-        memory.transition(SUBJECT, "last_check_ms", &now_ms().to_string());
+        let mut memory = load(&jobs).await?;
+        let attempted = now_ms();
+        // Recheck the durable deadline before the request, including after a clock step.
+        next = next_check(&memory);
+        if attempted < next {
+            continue;
+        }
+        memory.transition(SUBJECT, LAST_CHECK, &attempted.to_string());
         let api = config.update.api()?;
         let fetched = tokio::select! {
             r = release::fetch_release(&api, None) => r,
@@ -157,7 +153,24 @@ pub(crate) async fn run(
                 .map_err(|e| e.to_string())?;
         }
         save(&jobs, memory).await?;
+        next = attempted.saturating_add(EVERY_MS);
     }
+}
+
+fn next_check(memory: &Memory) -> i64 {
+    memory
+        .get(SUBJECT, LAST_CHECK)
+        .and_then(|v| v.parse::<i64>().ok())
+        .map_or(i64::MIN, |last| last.saturating_add(EVERY_MS))
+}
+
+fn check_wait(config: &Config, elapsed: Duration, next: i64, now: i64) -> Duration {
+    if !config.update.check {
+        return LOOK;
+    }
+    let start = config.update.first_after.saturating_sub(elapsed);
+    let day = Duration::from_millis(u64::try_from(next.saturating_sub(now)).unwrap_or(0));
+    start.max(day).min(LOOK)
 }
 
 /// Send the old updater's failure through the existing post-update route and notice memory.
@@ -865,6 +878,31 @@ mod tests {
             "Cataly is asleep (since 2027-01-15T08:00:00Z) and wakes on the same conversation \
              when it is needed."
         );
+    }
+
+    #[test]
+    fn re_enabling_checks_preserves_both_startup_and_daily_deadlines() {
+        let mut config = config::parse("[update]\nfirst_after = \"10s\"").unwrap();
+        let mut memory = Memory::new(JOB, false, Vec::new());
+        let elapsed = Duration::from_secs(9);
+        let now = 2 * EVERY_MS;
+        assert_eq!(
+            check_wait(&config, elapsed, next_check(&memory), now),
+            Duration::from_secs(1)
+        );
+
+        let last = now - EVERY_MS + 2_000;
+        memory.transition(SUBJECT, LAST_CHECK, &last.to_string());
+        let next = next_check(&memory);
+        config.update.check = false;
+        assert_eq!(check_wait(&config, elapsed, next, now), LOOK);
+        config.update.check = true;
+        assert_eq!(
+            check_wait(&config, elapsed, next, now),
+            Duration::from_secs(2)
+        );
+        assert_eq!(check_wait(&config, LOOK, next, now + 2_000), Duration::ZERO);
+        assert_eq!(check_wait(&config, LOOK, next, now - EVERY_MS), LOOK);
     }
 
     /// With the check off, no request reaches the release API.

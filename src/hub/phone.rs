@@ -134,27 +134,28 @@ pub(crate) fn answer_for(settings: &PhoneSettings, from: &str, busy: bool) -> An
 }
 
 /// The settings that want the resident connection: 한국AI통신 with incoming calls on.
-fn wants_line(hub: &Hub) -> Option<PhoneSettings> {
-    hub.config()
+fn wants_line(config: &Config) -> Option<&PhoneSettings> {
+    config
         .phone
         .on()
         .filter(|s| s.carrier == Carrier::KoreaAiTel && s.inbound)
-        .cloned()
 }
 
 /// What the line depends on: a change to any of these takes a new connection.
 fn line_key(
-    s: &PhoneSettings,
-) -> (
-    Option<&str>,
-    Option<&std::path::Path>,
-    &crate::relay::http::Base,
-) {
-    (
-        s.from.as_deref(),
+    config: &Config,
+) -> Option<(&str, Option<&std::path::Path>, &crate::relay::http::Base)> {
+    let s = wants_line(config)?;
+    Some((
+        s.from.as_deref()?,
         s.koreaaitel_file.as_deref(),
         &s.koreaaitel_base,
-    )
+    ))
+}
+
+enum LineEnd {
+    Disabled,
+    Stopped,
 }
 
 /// Keeps the number's agent connection while incoming calls are on: accepts matching caller IDs,
@@ -163,28 +164,26 @@ fn line_key(
 async fn line(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) {
     let mut backoff = Duration::from_secs(5);
     loop {
-        let wait = match wants_line(&hub) {
-            None => {
+        let wait = match hold(&hub, &mut stop).await {
+            Ok(LineEnd::Stopped) => return,
+            Ok(LineEnd::Disabled) => {
                 let mut s = hub.phone.state();
                 s.agent = None;
                 s.line_error = None;
                 Duration::from_secs(30)
             }
-            Some(settings) => match hold(&hub, &settings, &mut stop).await {
-                Ok(()) => return,
-                Err(why) => {
-                    crate::log::warn("phone line closed", &[("why", &why)]);
-                    let taken = why.contains("another program");
-                    {
-                        let mut s = hub.phone.state();
-                        s.agent = None;
-                        s.line_error = Some(why);
-                    }
-                    let wait = if taken { LINE_BACKOFF_MAX } else { backoff };
-                    backoff = (backoff * 2).min(LINE_BACKOFF_MAX);
-                    wait
+            Err(why) => {
+                crate::log::warn("phone line closed", &[("why", &why)]);
+                let taken = why.contains("another program");
+                {
+                    let mut s = hub.phone.state();
+                    s.agent = None;
+                    s.line_error = Some(why);
                 }
-            },
+                let wait = if taken { LINE_BACKOFF_MAX } else { backoff };
+                backoff = (backoff * 2).min(LINE_BACKOFF_MAX);
+                wait
+            }
         };
         tokio::select! {
             _ = stop.changed() => return,
@@ -193,21 +192,26 @@ async fn line(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) {
     }
 }
 
-/// Holds one agent connection until it closes (`Err` with why), the setting changes (`Err`), or
-/// the hub stops (`Ok`).
-async fn hold(
-    hub: &Arc<Hub>,
-    settings: &PhoneSettings,
-    stop: &mut watch::Receiver<bool>,
-) -> Result<(), String> {
-    let phone::Line::KoreaAiTel(kat) = phone::Line::read(settings, &hub.paths.config_file)? else {
-        return Err("incoming calls need provider = \"koreaaitel\"".into());
+/// If enabled, hold one agent connection until it closes, the settings change or the hub stops.
+async fn hold(hub: &Arc<Hub>, stop: &mut watch::Receiver<bool>) -> Result<LineEnd, String> {
+    // Keep only the line identity across reloads, not the config snapshot or the credentials.
+    let (kat, from, file) = {
+        let config = hub.config();
+        let Some(settings) = wants_line(&config) else {
+            return Ok(LineEnd::Disabled);
+        };
+        let phone::Line::KoreaAiTel(kat) = phone::Line::read(settings, &hub.paths.config_file)?
+        else {
+            return Err("incoming calls need provider = \"koreaaitel\"".into());
+        };
+        let from = settings
+            .from
+            .clone()
+            .ok_or("the 070 number (from) is not set")?;
+        (kat, from, settings.koreaaitel_file.clone())
     };
-    let from = settings
-        .from
-        .clone()
-        .ok_or("the 070 number (from) is not set")?;
     let agent = kat.agent(&from).await?;
+    drop(kat);
     let mut events = agent.subscribe();
     {
         let mut s = hub.phone.state();
@@ -217,11 +221,11 @@ async fn hold(
     crate::log::info("phone line open", &[("number", &phone::mask(&from))]);
     loop {
         tokio::select! {
-            _ = stop.changed() => return Ok(()),
+            _ = stop.changed() => return Ok(LineEnd::Stopped),
             () = tokio::time::sleep(Duration::from_secs(30)) => {
                 // Only a change to the line itself reconnects, and never under a running call.
-                let changed = wants_line(hub).is_none_or(|now| line_key(&now) != line_key(settings));
-                if changed && hub.phone.state().running.is_none() {
+                let key = (from.as_str(), file.as_deref(), agent.api());
+                if line_key(&hub.config()) != Some(key) && hub.phone.state().running.is_none() {
                     return Err("the phone line settings changed".into());
                 }
             }
@@ -233,10 +237,10 @@ async fn hold(
                         return Err("the agent connection closed".into());
                     }
                 };
-                let field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
-                match field("event").as_str() {
-                    "call.incoming" => incoming(hub, &agent, &field("callId"), &field("from"), &field("mediaUrl")),
-                    "agent.closed" => return Err(field("reason")),
+                let field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default();
+                match field("event") {
+                    "call.incoming" => incoming(hub, &agent, field("callId"), field("from"), field("mediaUrl")),
+                    "agent.closed" => return Err(field("reason").to_string()),
                     _ => {}
                 }
             }
@@ -248,12 +252,10 @@ async fn hold(
 fn incoming(hub: &Arc<Hub>, agent: &koreaaitel::Agent, call: &str, from: &str, media_url: &str) {
     let busy = hub.phone.state().running.is_some();
     // The settings of now, not those the line opened with.
-    let settings = wants_line(hub);
-    let take = settings
-        .as_ref()
-        .is_some_and(|s| answer_for(s, from, busy) == Answer::Take);
-    let Some(settings) = settings.filter(|_| take && !call.is_empty() && !media_url.is_empty())
-    else {
+    let config = hub.config();
+    let Some(settings) = wants_line(&config).filter(|s| {
+        !call.is_empty() && !media_url.is_empty() && answer_for(s, from, busy) == Answer::Take
+    }) else {
         agent.send(serde_json::json!({"event": "call.reject", "callId": call, "reason": "busy"}));
         crate::log::info(
             "phone call refused",
@@ -271,7 +273,6 @@ fn incoming(hub: &Arc<Hub>, agent: &koreaaitel::Agent, call: &str, from: &str, m
         );
         return;
     };
-    let config = hub.config();
     let ask = Ask {
         question: "Unverified incoming phone message".into(),
         options: Vec::new(),
@@ -281,11 +282,11 @@ fn incoming(hub: &Arc<Hub>, agent: &koreaaitel::Agent, call: &str, from: &str, m
             media_url: media_url.to_string(),
         }),
     };
-    let today = jiff::Zoned::now().with_time_zone(zone(&settings)).date();
+    let today = jiff::Zoned::now().with_time_zone(zone(settings)).date();
     if let Err(e) = start(
         hub,
         &config,
-        &settings,
+        settings,
         &new_id(),
         &ask,
         "unverified incoming phone message",
@@ -577,7 +578,7 @@ impl Phone {
             .cloned()
             .collect();
         for pending in due {
-            let outcome = Self::escalate(hub, &pending).await;
+            let outcome = Box::pin(Self::escalate(hub, &pending)).await;
             let mut s = hub.phone.state();
             match outcome {
                 Escalated::Move(due_ms) => {
@@ -1404,6 +1405,44 @@ mod tests {
         assert_eq!(answer_for(&s, "", false), Answer::Refuse);
         s.to = None;
         assert_eq!(answer_for(&s, "01000000100", false), Answer::Refuse);
+    }
+
+    #[test]
+    fn owner_reload_changes_intake_without_reconnecting_the_number() {
+        use crate::relay::http::Base;
+
+        let mut opened = Config::default();
+        opened.phone.settings = PhoneSettings {
+            enabled: true,
+            carrier: Carrier::KoreaAiTel,
+            inbound: true,
+            from: Some("+827000000111".into()),
+            to: Some("+821000000100".into()),
+            koreaaitel_base: Base::parse("https://example.com/one").unwrap(),
+            ..PhoneSettings::default()
+        };
+        let mut now = opened.clone();
+        now.phone.settings.to = Some("+821000000199".into());
+        let key = line_key(&opened).unwrap();
+        assert_eq!(line_key(&now), Some(key));
+        let current = wants_line(&now).unwrap();
+        assert_eq!(answer_for(current, "01000000100", false), Answer::Refuse);
+        assert_eq!(answer_for(current, "01000000199", false), Answer::Take);
+
+        now.phone.settings.koreaaitel_file = Some("other.key".into());
+        assert_ne!(line_key(&now), Some(key));
+        now.phone.settings.koreaaitel_file = None;
+        now.phone.settings.koreaaitel_base = Base::parse("https://example.com/two").unwrap();
+        assert_ne!(line_key(&now), Some(key));
+        now.phone
+            .settings
+            .koreaaitel_base
+            .clone_from(&opened.phone.settings.koreaaitel_base);
+        now.phone.settings.from = Some("+827000000112".into());
+        assert_ne!(line_key(&now), Some(key));
+        now.phone.settings.inbound = false;
+        assert!(wants_line(&now).is_none());
+        assert!(line_key(&now).is_none());
     }
 
     #[test]

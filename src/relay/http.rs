@@ -351,7 +351,10 @@ pub(crate) async fn websocket(
 ) -> Result<WebSocket, String> {
     use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
     let io = connect(tls, host, port).await?;
+    // Start with one TLS record of plaintext per idle Gateway or Socket Mode connection.
+    // Tungstenite reserves larger payloads on demand, after checking the frame limit.
     let config = WebSocketConfig::default()
+        .read_buffer_size(16 * 1024)
         .max_message_size(Some(frame_max))
         .max_frame_size(Some(frame_max));
     let (ws, _) = timeout(
@@ -755,6 +758,37 @@ pub(crate) mod tests {
     use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn websocket_reads_large_frames_and_rejects_an_oversize_header() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::{Error, Message};
+
+        const MAX: u16 = 32 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("ws://127.0.0.1:{port}/");
+        let frame = Message::text("x".repeat(usize::from(MAX)));
+        let server = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut peer = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            peer.send(frame.clone()).await.unwrap();
+            // Unmasked text frame: refuse its declared length even without a payload.
+            let [hi, lo] = (MAX + 1).to_be_bytes();
+            peer.get_mut()
+                .write_all(&[0x81, 126, hi, lo])
+                .await
+                .unwrap();
+        };
+        let client = async {
+            let mut ws = websocket(false, "127.0.0.1", port, &url, usize::from(MAX))
+                .await
+                .unwrap();
+            assert_eq!(ws.next().await.unwrap().unwrap(), frame);
+            assert!(matches!(ws.next().await, Some(Err(Error::Capacity(_)))));
+        };
+        tokio::join!(server, client);
+    }
 
     /// The requests a [`canned`] server received, each as its full text (head and body).
     pub(crate) type Seen = Arc<Mutex<Vec<String>>>;

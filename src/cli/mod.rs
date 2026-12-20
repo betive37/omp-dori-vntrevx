@@ -154,7 +154,7 @@ fn run_cli(args: impl Iterator<Item = OsString>) -> ExitCode {
     else {
         return ExitCode::from(fail(exit::USAGE, "command arguments must be UTF-8"));
     };
-    let parsed = match args::parse(&words) {
+    let parsed = match args::parse(words) {
         Ok(Invocation::Run(parsed)) => parsed,
         Ok(Invocation::Help(spec)) => {
             out::text(&help(spec, help_language()));
@@ -424,7 +424,7 @@ fn follow_events(
     };
     hub.follow(
         method::EVENTS_FOLLOW,
-        serde_json::to_value(&follow).unwrap_or_default(),
+        follow,
         as_json && history.is_none(),
         |item| {
             let written = match item {

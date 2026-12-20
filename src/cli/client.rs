@@ -17,6 +17,9 @@ use crate::sys::fs::FsError;
 /// Connecting must succeed within this time.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// An inline body fills one window; the envelope can spill into the next.
+const FOLLOW_BUFFER: usize = 64 * 1024;
+
 /// A call failed.
 #[derive(Debug)]
 pub(crate) enum ClientError {
@@ -73,6 +76,30 @@ pub(super) enum FollowItem<'a> {
 /// Validate the same strings, numbers and nesting as `Value`, without retaining
 /// a tree or copying the decoded body. `IgnoredAny` skips some of those checks.
 struct Checked;
+
+/// A single escape (often a trailing newline) makes serde copy the whole
+/// preceding string. In the hub's sorted event shape, omit only a literal
+/// run inside the open body string from validation. Keep the number, both
+/// quotes, every escape and all structural bytes for the regular decoder.
+fn checked_item(json: &str) -> serde_json::Result<Option<Checked>> {
+    if json.len() >= 8192
+        && let Some(body) = json.strip_prefix(r#"{"at_ms":"#).and_then(|at| {
+            at.trim_start_matches(|c: char| c == '-' || c.is_ascii_digit())
+                .strip_prefix(r#","body":""#)
+        })
+    {
+        let plain = proto::plain_json_bytes(body.as_bytes());
+        let mut compact = [0; 512];
+        let len = json.len() - plain;
+        if let Some(sample) = compact.get_mut(..len) {
+            let (header, tail) = sample.split_at_mut(json.len() - body.len());
+            header.copy_from_slice(json.as_bytes().split_at(header.len()).0);
+            tail.copy_from_slice(body.as_bytes().split_at(plain).1);
+            return serde_json::from_slice(sample);
+        }
+    }
+    serde_json::from_str(json)
+}
 
 impl<'de> serde::Deserialize<'de> for Checked {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
@@ -152,7 +179,7 @@ impl Client {
         })
     }
 
-    fn send(&mut self, method: &str, params: Value) -> Result<u64, ClientError> {
+    fn send(&mut self, method: &str, params: impl serde::Serialize) -> Result<u64, ClientError> {
         let id = self.next_id;
         self.next_id += 1;
         let request = Request {
@@ -257,7 +284,7 @@ impl Client {
             .and_then(|bytes| str::from_utf8(bytes).ok())
         {
             if raw_only {
-                if let Ok(item) = serde_json::from_str::<Option<Checked>>(json) {
+                if let Ok(item) = checked_item(json) {
                     return Ok(item.map(|Checked| FollowItem::Json(json)));
                 }
             } else if let Ok(item) = serde_json::from_str::<Option<Value>>(json) {
@@ -275,7 +302,7 @@ impl Client {
     pub(super) fn follow<E: From<ClientError>>(
         &mut self,
         method: &str,
-        params: Value,
+        params: proto::EventsParams,
         raw_only: bool,
         mut each: impl FnMut(FollowItem<'_>) -> Result<bool, E>,
     ) -> Result<(), E> {
@@ -298,6 +325,10 @@ impl Client {
                 if !deliver(reply)? {
                     break;
                 }
+                if line.capacity() > 2 * FOLLOW_BUFFER && self.wire.reader.buffer().is_empty() {
+                    line.clear();
+                    line.shrink_to(FOLLOW_BUFFER);
+                }
             }
             Ok(())
         }
@@ -308,7 +339,7 @@ impl Client {
 /// `BufReader` once any replies buffered by a preceding `--since` call are gone.
 #[cfg(unix)]
 fn follow_lines<E: From<ClientError>>(
-    reader: &mut impl BufRead,
+    reader: &mut BufReader<impl Read>,
     mut deliver: impl FnMut(&[u8]) -> Result<bool, E>,
 ) -> Result<(), E> {
     // Idle and short-event streams need no extra storage. Leave the first
@@ -332,7 +363,7 @@ fn follow_lines<E: From<ClientError>>(
         reader.consume(len);
     }
 
-    let mut buf = vec![0; 64 * 1024];
+    let mut buf = vec![0; FOLLOW_BUFFER];
     let mut pending = 0;
     loop {
         let (partial, free) = buf.split_at_mut(pending);
@@ -379,6 +410,11 @@ fn follow_lines<E: From<ClientError>>(
             pending = 0;
         } else if pending != 0 && pending < end {
             buf.copy_within(end - pending..end, 0);
+        }
+        // Reuse the allocation while the next frame is already arriving, but
+        // don't pin a rare, heavily escaped frame across a live wait.
+        if pending == 0 && buf.capacity() > 2 * FOLLOW_BUFFER && reader.buffer().is_empty() {
+            buf.shrink_to_fit();
         }
     }
 }
@@ -739,7 +775,7 @@ mod tests {
         let stream = format!("1\n{large}2\n3");
         for split in [1, 2, 15, 65_535, 65_536, 65_537, stream.len() - 1] {
             let (head, tail) = stream.as_bytes().split_at(split);
-            let mut reader = head.chain(tail);
+            let mut reader = BufReader::new(head.chain(tail));
             let mut expected = ["1\n", &large, "2\n", "3"].into_iter();
             follow_lines(&mut reader, |line| {
                 assert_eq!(line, expected.next().unwrap().as_bytes());
@@ -771,6 +807,31 @@ mod tests {
                 Err(Failure::Client(ClientError::Protocol(message))) if message.starts_with("bad reply:")
             ));
             assert_eq!(output, format!("{good}\n").as_bytes(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn large_body_validation_preserves_escaped_and_malformed_frames() {
+        let body = "가".repeat(4096);
+        for at in ["-1", "0", "9223372036854775807", "", "--7", "01"] {
+            for suffix in [
+                r#"\n","id":8}"#,
+                r#"\ud83d\ude00"}"#,
+                r#"\ud800"}"#,
+                r#"\x30"}"#,
+                r#"","id":1e999}"#,
+                r#""},"extra":1"#,
+                "\u{1}\"}",
+                "\"}",
+                "",
+            ] {
+                let json = format!(r#"{{"at_ms":{at},"body":"{body}{suffix}"#);
+                assert_eq!(
+                    checked_item(&json).is_ok(),
+                    serde_json::from_str::<Value>(&json).is_ok(),
+                    "{at} {suffix:?}"
+                );
+            }
         }
     }
 

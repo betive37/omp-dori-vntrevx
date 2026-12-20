@@ -400,10 +400,13 @@ pub(crate) async fn run(
             let config = jobs.ctx().config.borrow();
             (Judge::of(&config), config.hub.language)
         };
-        let pending = store
-            .read(|r| r.pending_answers(PAGE))
+        let (pending, watching) = store
+            .read(|r| r.promise_poll(PAGE, END, now_ms().saturating_sub(WATCH_MS * 2)))
             .await
             .map_err(|e| e.to_string())?;
+        // A rule or an in-flight judge can register a watch after the probe. Check those
+        // under WATCH as usual, and always join finished judges even on an idle turn.
+        let inspect = watching || !pending.is_empty() || !tasks.is_empty();
         for post in pending {
             let id = post.id;
             if running.contains(&id) {
@@ -424,10 +427,12 @@ pub(crate) async fn run(
                     (id, classify(&store, candidate, Some(judge), language).await)
                 });
             } else {
-                classify(&store, candidate, None, language).await?;
+                Box::pin(classify(&store, candidate, None, language)).await?;
             }
         }
-        check(&store, &jobs, now_ms()).await?;
+        if inspect {
+            Box::pin(check(&store, &jobs, now_ms())).await?;
+        }
         tokio::select! {
             () = tokio::time::sleep(CHECK) => {}
             result = tasks.join_next(), if !tasks.is_empty() => {

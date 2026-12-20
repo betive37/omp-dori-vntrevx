@@ -407,7 +407,10 @@ pub(crate) async fn run<T: Runtime>(
             );
             async move {
                 shared.set(|h| h.owner = config.discord.owner.map(|o| o.to_string()));
-                match Intake::start(&shared, &env, &config, &stop).await {
+                let started = Intake::start(&shared, &env, &config, &stop).await;
+                // This connection can outlive many unrelated config reloads.
+                drop(config);
+                match started {
                     Ok(intake) => intake.serve(stop, rx).await,
                     Err(stop) => stop,
                 }
@@ -440,7 +443,7 @@ pub(crate) struct Intake<T: Runtime> {
     pub(super) jobs: crate::jobs::Jobs,
     shared: Arc<Shared>,
     gateway_url: WsUrl,
-    token_intents: (String, u64),
+    intents: u64,
     scope: Mutex<Scope>,
     /// What the Gateway showed of live requests and threads, shared with the relay's lookup.
     threadless: Arc<Threadless>,
@@ -511,7 +514,7 @@ impl<T: Runtime> Intake<T> {
         config: &Config,
         stop: &watch::Receiver<bool>,
     ) -> Result<Arc<Self>, Stop> {
-        let settings = config.discord.clone();
+        let settings = &config.discord;
         let owners = settings.owners();
         let owner = settings
             .owner
@@ -533,8 +536,7 @@ impl<T: Runtime> Intake<T> {
             )));
         }
         let (scope, unreadable) = listed(&rest, &settings.channels).await?;
-        let gateway_url = gateway_url(&rest, &settings).await?;
-        let token = rest.token().to_string();
+        let gateway_url = gateway_url(&rest, settings).await?;
         let threadless = Arc::new(Threadless::default());
         let pipeline = Arc::new(Pipeline::new(
             Arc::new(DiscordRelay {
@@ -564,11 +566,11 @@ impl<T: Runtime> Intake<T> {
         });
         let voice = env.tap.as_ref().is_some_and(|t| (t.wanted)(config));
         let intake = Arc::new(Self {
-            token_intents: (token, gateway::intents(settings.follow_threads, voice)),
+            intents: gateway::intents(settings.follow_threads, voice),
             tap: (env.tap.clone(), voice),
             tap_retired: Mutex::new(false),
             events: Arc::clone(&env.events),
-            settings: Mutex::new(settings),
+            settings: Mutex::new(settings.clone()),
             language: config.hub.language,
             rest,
             bot,
@@ -702,6 +704,9 @@ impl<T: Runtime> Intake<T> {
     /// Whether `new` differs from the running settings in the watched channels and home only.
     fn rooms_only(&self, new: &DiscordSettings) -> bool {
         let now = self.settings();
+        if *now == *new {
+            return true;
+        }
         let mut same = new.clone();
         same.channels.clone_from(&now.channels);
         same.home = now.home;
@@ -812,8 +817,8 @@ impl<T: Runtime> Intake<T> {
             .then(|| Presence::new(self.lead.state(), config.borrow().hub.language));
         let gateway = Gateway {
             url: self.gateway_url.clone(),
-            token: self.token_intents.0.clone(),
-            intents: self.token_intents.1,
+            token: self.rest.token().to_string(),
+            intents: self.intents,
             ops: self.active_tap().map(|t| Arc::clone(&t.ops)),
             presence: presence.as_ref().map(Presence::follow),
             presence_gap: gateway::PRESENCE_GAP,

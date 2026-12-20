@@ -1584,7 +1584,7 @@ mod tests {
         let parse_setup = |args: &[&str]| {
             let mut words = vec!["setup".to_string()];
             words.extend(args.iter().map(|s| (*s).to_string()));
-            match crate::cli::args::parse(&words).unwrap() {
+            match crate::cli::args::parse(words).unwrap() {
                 crate::cli::args::Invocation::Run(p) => p,
                 crate::cli::args::Invocation::Help(_) => panic!("expected Run"),
             }

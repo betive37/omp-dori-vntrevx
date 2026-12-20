@@ -861,7 +861,7 @@ async fn start<T: Runtime>(
     config: Arc<Config>,
     shutdown: watch::Receiver<bool>,
 ) -> Stop {
-    let settings = config.slack.clone();
+    let settings = &config.slack;
     let Some(owner) = settings.owner.clone() else {
         return Stop::Fatal("no owner configured".into());
     };
@@ -915,6 +915,7 @@ async fn start<T: Runtime>(
         store: env.store.clone(),
         loopback: settings.api_base.as_ref().is_some_and(Base::is_loopback),
     };
+    drop(config);
     round
         .serve(
             |stop| socket.run(stop),
@@ -1088,14 +1089,12 @@ impl<T: Runtime> Socket<T> {
                 },
             };
             let read_at = Instant::now();
-            let text = match frame {
-                Frame::Text(t) => t.to_string(),
+            let parsed = match frame {
+                Frame::Text(t) => serde_json::from_str::<Value>(t.as_str()),
                 Frame::Close(_) => return Down::Again("socket closed".into()),
                 _ => continue,
             };
-            let Ok(v) = serde_json::from_str::<Value>(&text) else {
-                continue;
-            };
+            let Ok(v) = parsed else { continue };
             match v.get("type").and_then(Value::as_str) {
                 Some("hello") => {
                     self.shared.set(|h| {
@@ -1276,7 +1275,7 @@ impl<T: Runtime> Socket<T> {
         let mention = m
             .get("text")
             .and_then(Value::as_str)
-            .is_some_and(|t| t.contains(&format!("<@{}>", self.account)));
+            .is_some_and(|t| t.contains(self.round.pipeline.relay.mention.as_str()));
         let remembered = match thread_ts {
             Some(_) if !(direct || mention) => {
                 if recorded(&self.store, &room).await {

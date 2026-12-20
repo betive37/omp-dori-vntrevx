@@ -441,7 +441,8 @@ impl<R: Runtime> Lanes<R> {
         if self.unassigned_desk(rec)
             && let Ok(_change) = self.desk_change.try_lock()
         {
-            self.retire_desk(&rec.key).await;
+            // Only an unassigned desk needs the large close future, not every lane pass.
+            Box::pin(self.retire_desk(&rec.key)).await;
         }
         if rec.state == State::Claimed {
             self.start_proof(rec);

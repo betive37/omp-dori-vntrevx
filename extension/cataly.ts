@@ -165,6 +165,26 @@ function upstreamOf(model: Model | undefined): string | undefined {
 
 const lastThinking = (ctx: Ctx) => safe(() => ctx.sessionManager.getEntries().findLast(entry => entry.type === "thinking_level_change"));
 
+/** Reuse the first block. When joining, keep only the preview plus one unit to detect truncation.
+ * Final answers skip leading empty blocks; general previews keep every separator. */
+function previewParts(parts: Json[], final: boolean): string {
+	let first: string | undefined, blocks: string[] | undefined, length = 0;
+	for (const b of parts) {
+		if (b?.type !== "text" || typeof b.text !== "string" || (final && b.phase === "commentary")) continue;
+		if (first === undefined) {
+			if (final && !b.text) continue;
+			first = b.text;
+			length = first.length;
+		} else {
+			const next = b.text.slice(0, TEXT_CUT - length);
+			(blocks ??= [first]).push(next);
+			length += 1 + next.length;
+		}
+		if (length > TEXT_CUT) break;
+	}
+	return blocks?.join("\n") ?? first ?? "";
+}
+
 /** Agent registry IDs of this realm's accepted sessions and subagents, with the session the hub knows. */
 const owners = new Map<string, string>();
 
@@ -666,15 +686,19 @@ export class Bridge {
 		const ev = e as unknown as Json, m = (ev.message ?? ev) as Json, role = String(m.role ?? ""), { content } = m;
 		if (role !== "user" && role !== "assistant" && !(role === "custom" && m.display)) return;
 		const stop = m.stopReason as string | undefined, delivery = (m.details as Json | undefined)?.delivery;
-		const parts = Array.isArray(content) ? content as Json[] : [], text = (b: Json) => b?.type === "text" && typeof b.text === "string" ? b.text : undefined;
-		const final = role === "assistant" && stop === "stop" && !parts.some(b => b?.type === "toolCall" || b?.type === "tool_use" || b?.type === "toolUse")
-			? (typeof content === "string" ? content : parts.reduce((out, b) => { const t = b?.phase !== "commentary" && text(b); return typeof t === "string" ? (out ? `${out}\n${t}` : t) : out; }, "")) : "";
-		const final_answer = role === "assistant" ? /[^\p{White_Space}]/u.test(final) : undefined;
-		const all = final_answer ? final : typeof content === "string" ? content : parts.flatMap(b => { const t = text(b); return t === undefined ? [] : [t]; }).join("\n");
-		// A UTF-16 unit needs at least one UTF-8 byte; encodeInto stops before splitting a scalar.
-		const { read } = new TextEncoder().encodeInto(all.slice(0, TEXT_CUT + 1), new Uint8Array(TEXT_CUT));
-		const visible = { text: all.slice(0, read).toWellFormed(), truncated: read < all.length };
-		if (final_answer !== undefined) this.lastAnswer = final_answer && /[^\p{White_Space}]/u.test(visible.text);
+		const parts = Array.isArray(content) ? content as Json[] : [], nonblank = /[^\p{White_Space}]/u;
+		// A tool call or the first nonblank answer can occur beyond the visible prefix.
+		const final_answer = role !== "assistant" ? undefined : stop === "stop" && (typeof content === "string"
+			? nonblank.test(content)
+			: !parts.some(b => b?.type === "toolCall" || b?.type === "tool_use" || b?.type === "toolUse")
+				&& parts.some(b => b?.type === "text" && b.phase !== "commentary" && typeof b.text === "string" && nonblank.test(b.text)));
+		const prefix = typeof content === "string" ? content : previewParts(parts, Boolean(final_answer));
+		// Each UTF-16 unit costs at most three UTF-8 bytes. Only longer previews need a scalar-safe cut.
+		// The encoder's scratch bytes are never read; only its count of whole input units is used.
+		const read = prefix.length * 3 <= TEXT_CUT ? prefix.length
+			: new TextEncoder().encodeInto(prefix.slice(0, TEXT_CUT + 1), Buffer.allocUnsafe(TEXT_CUT)).read;
+		const visible = { text: prefix.slice(0, read).toWellFormed(), truncated: read < prefix.length };
+		if (final_answer !== undefined) this.lastAnswer = final_answer && (!visible.truncated || nonblank.test(visible.text));
 		this.event("message_end", { role, ...visible, final_answer, stop, entry: ev.entryId ?? m.id, at: m.timestamp, ...(delivery ? { delivery, file: this.file() } : {}) });
 	}
 

@@ -155,6 +155,11 @@ jobs:
                 export CARGO_ENCODED_RUSTFLAGS
               else
                 export RUSTFLAGS="--remap-path-prefix=$dir=/cataly --remap-path-prefix=$CARGO_HOME_REMAP=/cargo --remap-path-prefix=$rustc_sysroot=/rustc"
+                # Rust's static musl startup supports packed relative relocations.
+                # Keep PIE, but don't map a full ELF relocation per pointer at launch.
+                if [ "$RUNNER_OS" = Linux ]; then
+                  RUSTFLAGS+=" -C link-arg=-Wl,-z,pack-relative-relocs"
+                fi
               fi
               cargo build --locked --release --features voice --target ${{ matrix.triple }} \
                 --config 'profile.release.incremental=false' )

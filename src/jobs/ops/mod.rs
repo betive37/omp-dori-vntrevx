@@ -18,6 +18,7 @@ pub(crate) mod recovery;
 pub(crate) mod render;
 pub(crate) mod voice;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -67,7 +68,8 @@ type VoiceFn = Arc<dyn Fn() -> BoxFut<'static, Option<voice::Voice>> + Send + Sy
 /// The hand-off between the router, the buttons and the panel task.
 #[derive(Default)]
 pub(crate) struct Ops {
-    inbox: Mutex<VecDeque<EventRecord>>,
+    /// Routine events have no alert or recent line, but still take a slot for FIFO eviction.
+    inbox: Mutex<VecDeque<Option<Recent>>>,
     wake: Notify,
     people: OnceLock<PeopleFn>,
     voice: OnceLock<VoiceFn>,
@@ -91,13 +93,14 @@ pub(crate) struct Ops {
 
 impl Ops {
     /// An event for the ops room (from the router).
-    pub(crate) fn take(&self, event: EventRecord) {
+    pub(super) fn take(&self, event: Cow<'_, EventRecord>) {
+        let recent = (!routine(&event)).then(|| recent_of(event));
         {
             let mut inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
             if inbox.len() >= INBOX_MAX {
                 inbox.pop_front();
             }
-            inbox.push_back(event);
+            inbox.push_back(recent);
         }
         self.wake.notify_one();
     }
@@ -127,12 +130,9 @@ impl Ops {
         self.asked.notified().await;
     }
 
-    fn drain(&self) -> Vec<EventRecord> {
-        self.inbox
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .drain(..)
-            .collect()
+    fn drain(&self) -> VecDeque<Option<Recent>> {
+        let mut inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *inbox)
     }
 
     fn trouble(&self, why: Option<String>) {
@@ -150,9 +150,7 @@ impl Ops {
     /// read (up to two images of 8 MiB each) only when one changed on disk since the last read. A
     /// file that cannot be used is told once, not on every pass.
     async fn media(&self, settings: &OpsSettings) -> Arc<Media> {
-        let (media, complaints) = if settings.banner.is_none() && settings.thumbnail.is_none() {
-            (Arc::default(), Vec::new())
-        } else {
+        let (media, complaints) = if Media::configured(settings) {
             let settings = settings.clone();
             let kept = self.loaded().clone();
             let read = tokio::task::spawn_blocking(move || {
@@ -179,6 +177,9 @@ impl Ops {
                     (Arc::default(), Vec::new())
                 }
             }
+        } else {
+            *self.loaded() = None;
+            (Arc::default(), Vec::new())
         };
         let now = (!complaints.is_empty()).then(|| complaints.join("; "));
         let mut last = self.images.lock().unwrap_or_else(PoisonError::into_inner);
@@ -240,7 +241,7 @@ enum Act {
     Nothing,
 }
 
-fn act(e: &EventRecord) -> Act {
+fn act(e: &Recent) -> Act {
     let key = |what: &str| format!("{what}:{}", e.job);
     match e.kind.as_str() {
         // The key 0.2.10 gave its pressure alert, so a card opened before the update closes too.
@@ -257,19 +258,30 @@ fn act(e: &EventRecord) -> Act {
     }
 }
 
-/// Events the recent list leaves out: the panel shows them already, or they are routine.
+/// These events neither trigger an alert nor appear in the recent list.
 fn routine(e: &EventRecord) -> bool {
     matches!(e.kind.as_str(), "pr.baseline" | "pr.pushed" | "run.skipped")
         || (e.kind == "run.done" && e.severity == "info")
 }
 
-fn recent_of(e: &EventRecord) -> Recent {
-    Recent {
-        at_ms: e.at_ms,
-        kind: e.kind.clone(),
-        job: e.job.clone(),
-        fields: e.fields.clone(),
-        text: e.text.clone(),
+/// Keep just what the panel words, never the command output or its path. Only a concurrent
+/// delivery to another destination needs us to copy even these fields.
+fn recent_of(event: Cow<'_, EventRecord>) -> Recent {
+    match event {
+        Cow::Owned(e) => Recent {
+            at_ms: e.at_ms,
+            kind: e.kind,
+            job: e.job,
+            fields: e.fields,
+            text: e.text,
+        },
+        Cow::Borrowed(e) => Recent {
+            at_ms: e.at_ms,
+            kind: e.kind.clone(),
+            job: e.job.clone(),
+            fields: e.fields.clone(),
+            text: e.text.clone(),
+        },
     }
 }
 
@@ -296,7 +308,7 @@ impl<B: Board + ?Sized> Turn<'_, B> {
     pub(crate) async fn run(
         &self,
         mut panel: Panel,
-        events: Vec<EventRecord>,
+        events: VecDeque<Option<Recent>>,
         jobs: &[JobView],
         force: bool,
     ) -> Option<i64> {
@@ -309,12 +321,10 @@ impl<B: Board + ?Sized> Turn<'_, B> {
         };
         let before = state.clone();
         let muted = muted_until(self.store, self.now).await;
-        for e in &events {
-            let recent = recent_of(e);
-            if !routine(e) {
-                state.recent.push(recent.clone());
-            }
-            match act(e) {
+        let excess = state.recent.len().saturating_sub(RECENT_KEEP);
+        state.recent.drain(..excess);
+        for recent in events.into_iter().flatten() {
+            match act(&recent) {
                 Act::Open(key, kind) => {
                     let (title, detail) = self.words(&recent);
                     self.open(&mut state, &key, kind, &title, &detail, muted)
@@ -336,9 +346,11 @@ impl<B: Board + ?Sized> Turn<'_, B> {
                 }
                 Act::Nothing => {}
             }
+            if state.recent.len() == RECENT_KEEP {
+                state.recent.remove(0);
+            }
+            state.recent.push(recent);
         }
-        let excess = state.recent.len().saturating_sub(RECENT_KEEP);
-        state.recent.drain(..excess);
         self.jobs(&mut state, jobs, muted).await;
         let now = self.now;
         state
@@ -350,7 +362,7 @@ impl<B: Board + ?Sized> Turn<'_, B> {
         {
             log::warn("ops record not saved", &[("error", &e)]);
         }
-        panel.recent.clone_from(&state.recent);
+        panel.recent = state.recent;
         panel.muted_until_ms = muted;
         let key = panel_key(self.channel);
         let message = self.message(&key).await;
@@ -844,25 +856,43 @@ pub(super) async fn run(ctx: Arc<Ctx>) -> Result<(), JobsError> {
 async fn room(
     ctx: &Ctx,
     config: &Config,
-) -> Result<Option<(String, Arc<Rest>, Snowflake)>, String> {
-    let Some(dest) = config.ops.destination.clone() else {
-        return Ok(None);
-    };
-    let Some(Destination::Discord { channel }) = config.destination(&dest) else {
+    dest: &str,
+) -> Result<Option<(Arc<Rest>, Snowflake)>, String> {
+    let Some(Destination::Discord { channel }) = config.destination(dest) else {
         return Ok(None);
     };
     let rest = ctx.discord(config)?;
     let channel = rest.resolve(&channel).await?;
-    Ok(Some((dest, rest, channel)))
+    Ok(Some((rest, channel)))
 }
 
 async fn pass(ctx: &Arc<Ctx>, people: &PeopleFn) {
     let config = ctx.config();
     let events = ctx.ops.drain();
-    let (dest, rest, channel) = match room(ctx, &config).await {
+    let Some(dest) = &config.ops.destination else {
+        *ctx.ops.loaded() = None;
+        return ctx.ops.trouble(None);
+    };
+    Box::pin(active_panel(ctx, people, &config, dest, events)).await;
+}
+
+async fn active_panel(
+    ctx: &Arc<Ctx>,
+    people: &PeopleFn,
+    config: &Config,
+    dest: &str,
+    events: VecDeque<Option<Recent>>,
+) {
+    let (rest, channel) = match room(ctx, config, dest).await {
         Ok(Some(r)) => r,
-        Ok(None) => return ctx.ops.trouble(None),
-        Err(e) => return ctx.ops.trouble(Some(e)),
+        unavailable => {
+            // This pass won't reach media(). Only the applied settings retire the cache, not
+            // a temporary failure to reach Discord while the same artwork is still in use.
+            if !Media::configured(&config.ops) {
+                *ctx.ops.loaded() = None;
+            }
+            return ctx.ops.trouble(unavailable.err());
+        }
     };
     ctx.ops.trouble(None);
     let now = now_ms();
@@ -880,7 +910,7 @@ async fn pass(ctx: &Arc<Ctx>, people: &PeopleFn) {
     };
     let media = ctx.ops.media(&config.ops).await;
     let force = ctx.ops.refresh.swap(false, Ordering::SeqCst);
-    let panel = gather(ctx, &config, &jobs, people, &media, force).await;
+    let panel = gather(ctx, config, &jobs, people, &media, force).await;
     let board = Messages {
         rest,
         now,
@@ -892,7 +922,7 @@ async fn pass(ctx: &Arc<Ctx>, people: &PeopleFn) {
         board: &board,
         settings: &config.ops,
         lang: config.hub.language,
-        dest: &dest,
+        dest,
         channel: &channel,
         now,
         version: env!("CARGO_PKG_VERSION"),

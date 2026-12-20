@@ -17,6 +17,33 @@ pub(crate) const VERSION: u32 = 1;
 /// Longest line either side sends.
 pub(crate) const MAX_LINE: usize = 1024 * 1024;
 
+/// Length of the leading run that can occur literally inside a JSON string.
+/// For UTF-8 input the first control, quote or backslash is a scalar boundary.
+pub(crate) fn plain_json_bytes(bytes: &[u8]) -> usize {
+    // If no byte is below the threshold, subtraction cannot borrow across bytes.
+    // Otherwise the first such byte sets its high bit. XOR turns an exact match into zero.
+    fn needs_escape(word: [u8; 8]) -> bool {
+        let x = u64::from_ne_bytes(word);
+        let zero = |v: u64| v.wrapping_sub(u64::from_ne_bytes([1; 8])) & !v;
+        let control = x.wrapping_sub(u64::from_ne_bytes([32; 8])) & !x;
+        let quote = zero(x ^ u64::from_ne_bytes([b'"'; 8]));
+        let slash = zero(x ^ u64::from_ne_bytes([b'\\'; 8]));
+        (control | quote | slash) & u64::from_ne_bytes([128; 8]) != 0
+    }
+    let words = bytes.as_chunks::<8>().0;
+    let skip = words
+        .iter()
+        .copied()
+        .position(needs_escape)
+        .unwrap_or(words.len())
+        * 8;
+    let rest = bytes.split_at(skip).1;
+    skip + rest
+        .iter()
+        .position(|&b| matches!(b, 0..=31 | b'"' | b'\\'))
+        .unwrap_or(rest.len())
+}
+
 /// Version-1 wire names stay stable across a CLI update without a hub restart.
 pub(crate) mod method {
     pub(crate) const STATUS: &str = "status";
@@ -75,11 +102,11 @@ pub(crate) mod code {
 
 /// A request as sent on the wire.
 #[derive(Debug, Serialize)]
-pub(crate) struct Request<'a> {
+pub(crate) struct Request<'a, P> {
     pub(crate) v: u32,
     pub(crate) id: u64,
     pub(crate) method: &'a str,
-    pub(crate) params: Value,
+    pub(crate) params: P,
     /// The launch token the caller's environment carries (`CATALY_LAUNCH`): it runs inside a session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) launch: Option<&'a str>,

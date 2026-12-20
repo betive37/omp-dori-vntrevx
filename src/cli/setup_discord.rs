@@ -1850,7 +1850,7 @@ mod tests {
         .map(str::to_string)
         .collect();
         let crate::cli::args::Invocation::Run(parsed) =
-            crate::cli::args::parse(&words).expect("args parse")
+            crate::cli::args::parse(words).expect("args parse")
         else {
             panic!("expected Run");
         };
@@ -1867,7 +1867,7 @@ mod tests {
             .map(str::to_string)
             .collect();
         let crate::cli::args::Invocation::Run(id_parsed) =
-            crate::cli::args::parse(&id_words).expect("id args parse")
+            crate::cli::args::parse(id_words).expect("id args parse")
         else {
             panic!("expected Run");
         };
