@@ -1213,6 +1213,13 @@ hub on the new version; see the README). A build without a compiled-in release k
 release's signature with the public key in `CATALY_RELEASE_KEY` (64 hex digits). An update you ask
 Cataly for gets the hub's own value, so set it where the hub runs (for a service, in
 `secrets/service.env`).
+With `auto = true`, a check that finds such a release starts `cataly update --tag` for that exact release,
+with the same signature check and the same wait of up to a minute for busy sessions, and the
+notice says it is installing instead (your `template` is not used for it). A busy session or voice
+call defers installation to the next daily check. If an update switches back or needs manual
+attention, that version is not retried automatically. The same applies after a downgrade.
+You can still request an update manually. Remove `auto` before
+rolling back to 0.2.30 or earlier, which rejects it as an unknown setting.
 After the hub first runs a different version than its previous run, it says once that it was
 updated (or rolled back) and which sessions it resumed; an ordinary restart says nothing. Both go
 out like any job post (no mentions) and are not sent to Cataly as work. Without `destinations`
@@ -1235,6 +1242,7 @@ in the store is lost. Install the current version again to get the hub and the c
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
 | `update.check` | boolean | `true` | | Daily check for a newer stable release; off means no request is ever made. |
+| `update.auto` | boolean | `false` | | Install a newer stable release when the daily check finds it, instead of only announcing it. |
 | `update.first_after` | duration | `"10m"` | 1s–24h | First check after the hub starts. |
 | `update.api_base` | string | GitHub's API | localhost only | Test override. |
 | `update.template` | string | see below | fields `{current}`, `{latest}`, `{url}`; `{{`/`}}` for braces | The notice wording; line breaks are kept. |
@@ -1248,6 +1256,16 @@ Default notice, in `[hub] language` (`ko`, then `en`):
 {current} -> {latest} {url}
 
 A new version is out, Master. Say "update" and I will install it.
+{current} -> {latest} {url}
+```
+
+With `auto = true`:
+
+```text
+새로운 버전이 나와 바로 설치합니다, 주인님. 바쁜 세션이 있으면 다음 일일 확인 때 다시 시도합니다.
+{current} -> {latest} {url}
+
+A new version is out, Master. Installing it now; if sessions are busy, the next daily check tries again.
 {current} -> {latest} {url}
 ```
 
@@ -1282,6 +1300,7 @@ Rolled back to {latest}.
 ```toml
 [update]
 check = true
+# auto = true
 # template = "Cataly {latest} is out (you have {current}): {url}"
 # destinations = ["phone"]
 ```

@@ -99,7 +99,7 @@ pub(crate) struct Hub {
     phone: Arc<phone::Phone>,
     #[cfg(feature = "voice")]
     pub(crate) voice: Arc<voice::Voice<Hosted>>,
-    /// The one owner-bound op waiting to end the hub (an update, a hub restart).
+    /// The one op waiting to end the hub (an update, a hub restart).
     ending: owner::Ending,
     /// Do not start another saved reset while OMP is still handling one.
     reset_in_progress: tokio::sync::Mutex<()>,
@@ -273,6 +273,11 @@ impl Hub {
     /// sessions are never stopped. An accepted stop begins with [`Hub::stop`]. The refusal names
     /// the sessions in the owner's language: `cataly update` shows it to him as it is.
     fn may_stop(&self) -> Result<(), String> {
+        // A call may have started while an unattended update was downloading.
+        #[cfg(feature = "voice")]
+        if self.ending.automatic() && self.voice.wind_down().is_some() {
+            return Err("busy: a voice call is under way".into());
+        }
         let language = self.config().hub.language;
         let mut busy: Vec<String> = self
             .lead
@@ -1291,13 +1296,16 @@ fn spawn_release_tasks(
 ) {
     let jobs = hub.jobs.clone();
     let stop = shutdown.clone();
+    let view = Arc::clone(hub);
+    let resumed: crate::jobs::update::ResumedView = Arc::new(move || view.resumed());
     let hub = Arc::clone(hub);
-    let resumed: crate::jobs::update::ResumedView = Arc::new(move || hub.resumed());
+    let auto: crate::jobs::update::AutoStart = Arc::new(move |latest| updater::auto(&hub, latest));
     supervisor.spawn("update", move || {
         crate::jobs::update::run(
             jobs.clone(),
             layout.clone(),
             Arc::clone(&resumed),
+            Arc::clone(&auto),
             stop.clone(),
         )
     });

@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- CI model checks how a work session's submission is proven and closed, with
+  [TLA-ts](https://tla-ts.com): a result settles only its own submission, checks
+  never run twice, and only the owner's word closes over unsent work. Nothing
+  changes at run time.
+- A hub that stops while rolling back a failed fresh work-session start now
+  finishes the rollback at its next start, or holds the start with its work
+  retained. Before, the restart tried to save a close the store refuses, and the
+  work session stayed in `starting` at every later start.
+- `cataly events --since` and the away digest no longer slow down sharply
+  once more than 2,048 events match and most of the history is older. They
+  start from the oldest matching event instead of reading every older one.
+- If the hub stops after posting an answer but before marking the request
+  done, the restart adds the done mark even when a later background turn
+  failed to post. A request that joined that answer is also settled as answered
+  instead of abandoned. Nothing is posted again.
+- A timer fires once even if the hub stops right after it fires. Before, a
+  one-shot timer could fire again after the restart. A follow-up Cataly
+  promised is also announced once when it falls due, however the hub stops.
+- In a long conversation, the hub finds the answer to a new request without
+  rereading up to 8 MiB of the lead's session file. It reads the newest 16 KiB
+  first and falls back to the full read when the request is not there.
+- Set `auto = true` under `[update]` to install a newer stable release when the
+  daily check finds it, through the same `cataly update` you would ask for. It
+  waits for busy sessions the same way, tries again at the next daily check if
+  the update does not go through, and never installs a version you rolled back
+  from. It is off by default. Remove the setting before rolling back to 0.2.30
+  or earlier.
+- Discord replies and work session updates show the live session's model and
+  reasoning effort in small text when OMP reports both and the footer fits.
+
 ## 0.2.30 (2026-12-19)
 
 - `cataly check`, `cataly update`, update notices and the installers no longer

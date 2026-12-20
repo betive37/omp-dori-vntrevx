@@ -47,6 +47,13 @@ pub(crate) enum CoordWrite {
         old: String,
         doc: Option<String>,
     },
+    /// Applies `write` and appends `notice` in the same transaction, the notice only when the
+    /// write took effect (any answer but [`CoordDone::Moved`]): a stop between the two can neither
+    /// lose the event nor record it twice.
+    WithNotice {
+        write: Box<CoordWrite>,
+        notice: Box<super::NewEvent>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +117,16 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &CoordWrite, now: i64) -> rusqlite:
             } else {
                 CoordDone::Done
             })
+        }
+        CoordWrite::WithNotice {
+            write: inner,
+            notice,
+        } => {
+            let done = write(tx, inner, now)?;
+            if done != CoordDone::Moved {
+                super::writer::append_events(tx, vec![notice.as_ref().clone()])?;
+            }
+            Ok(done)
         }
     }
 }
@@ -190,5 +207,56 @@ mod tests {
         assert_eq!(ids, ["a", "b", "c", "d"]);
         let one = store.read(|r| r.coord("item", "d")).await.unwrap().unwrap();
         assert_eq!(one.version, 1);
+    }
+
+    #[tokio::test]
+    async fn a_notice_commits_with_its_write_or_not_at_all() {
+        let (store, _h, dir) = open_temp("store-coord-notice");
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        let with = |write: CoordWrite| CoordWrite::WithNotice {
+            write: Box::new(write),
+            notice: Box::new(crate::store::tests::event("hub", "timer.fired", &[])),
+        };
+        let notices = async || store.read(|r| r.events_after(0, 10)).await.unwrap().len();
+        assert_eq!(
+            store.coord(with(put("a", Some(0)))).await.unwrap(),
+            CoordDone::Saved(1)
+        );
+        assert_eq!(notices().await, 1);
+        // A write that does not take effect records no notice.
+        assert_eq!(
+            store.coord(with(put("a", Some(0)))).await.unwrap(),
+            CoordDone::Moved
+        );
+        assert_eq!(notices().await, 1);
+        // A notice that fails takes the write back with it.
+        db.execute_batch(
+            "CREATE TRIGGER fail_notice BEFORE INSERT ON events
+             BEGIN SELECT RAISE(ABORT, 'forced notice failure'); END;",
+        )
+        .unwrap();
+        let delete = CoordWrite::Delete {
+            kind: "item".into(),
+            id: "a".into(),
+        };
+        let error = store.coord(with(delete.clone())).await.unwrap_err();
+        assert!(error.to_string().contains("forced notice failure"));
+        assert!(
+            store
+                .read(|r| r.coord("item", "a"))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        db.execute_batch("DROP TRIGGER fail_notice").unwrap();
+        assert_eq!(store.coord(with(delete)).await.unwrap(), CoordDone::Done);
+        assert!(
+            store
+                .read(|r| r.coord("item", "a"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(notices().await, 2);
     }
 }

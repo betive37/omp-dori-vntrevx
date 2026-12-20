@@ -63,6 +63,29 @@ pub(crate) const FAILED: &str = "%E2%9A%A0%EF%B8%8F";
 /// A callback's share of Discord's three-second interaction window.
 const CALLBACK_BUDGET: Duration = Duration::from_millis(2_500);
 
+/// Discord subtext describes the live session, not its configured startup selector.
+pub(crate) fn session_footer(session: &crate::host::Snapshot, checks: &Checks) -> Option<String> {
+    let model = session.routed_model()?;
+    let effort = session.thinking.as_deref()?;
+    let role = match session.role {
+        crate::host::Role::Lead => "lead",
+        crate::host::Role::Lane => "lane",
+    };
+    if model.is_empty()
+        || effort.is_empty()
+        || model.contains(['`', '\r', '\n'])
+        || !effort
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    let line = format!("\n-# {role} · `{model}` · {effort}");
+    let line = crate::sys::secrets::mask(&line);
+    text::check(&line, checks).ok()?;
+    Some(line.into_owned())
+}
+
 /// A Discord ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Snowflake(NonZeroU64);

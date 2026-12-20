@@ -255,7 +255,8 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     exact message and records the mark. Failure to react is logged and never causes the message to
     be admitted again. The hourglass stays while the request is worked on. Once its answer is posted
     (every part of it confirmed, wherever it went, a thread included; the parts of a later turn,
-    rule 21, are not the answer and never hold the check mark up), the check mark (U+2705)
+    rule 21, are not the answer and never hold the check mark up or, lost in doubt, take it
+    back, also after a restart), the check mark (U+2705)
     replaces it on that same message: the daemon adds the check mark, then removes its hourglass
     reaction, so the message never shows neither; a 404 on the removal counts as removed. This
     comes after the answer and never holds it or the next answer up. An answer in doubt, abandoned

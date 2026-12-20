@@ -27,6 +27,7 @@ use crate::log;
 use crate::omp::Omp;
 use crate::proto::{JobView, RunView};
 use crate::relay::discord::Rest;
+use crate::store::coord::{CoordDone, CoordWrite};
 use crate::store::{Apply, EventRecord, JobPatch, MemoryWrite, Store, StoreError};
 use crate::sys::{ErrorClass, now_ms};
 use event::{Emit, EventKind, Severity};
@@ -557,6 +558,29 @@ impl Jobs {
         let event = event::hub_post(emit, &self.ctx.config(), now_ms());
         self.ctx.stream.append(vec![event]).await?;
         Ok(())
+    }
+
+    /// [`Jobs::hub_event`] committed in one transaction with a coordination write, and only when
+    /// that write took effect: a stop between the two can neither lose the event nor record it
+    /// again.
+    pub(crate) async fn hub_event_with(
+        &self,
+        emit: Emit,
+        write: CoordWrite,
+    ) -> Result<CoordDone, JobsError> {
+        let notice = event::hub_post(emit, &self.ctx.config(), now_ms());
+        let done = self
+            .ctx
+            .store
+            .coord(CoordWrite::WithNotice {
+                write: Box::new(write),
+                notice: Box::new(notice),
+            })
+            .await?;
+        if done != CoordDone::Moved {
+            self.ctx.stream.wake_after_commit();
+        }
+        Ok(done)
     }
 
     async fn write_memory(

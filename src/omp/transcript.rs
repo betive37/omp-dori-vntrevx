@@ -2,7 +2,8 @@
 //! session file may be resumed exactly and which model OMP will restore from it, and the search for
 //! a delivery marker in a user entry. Session files belong to OMP; the hub only reads them, with
 //! no symlink followed, no FIFO opened, a 64 KiB header (1 MiB for a reopen check), and 2 s for a
-//! reply read from retained request/search offsets or the last 8 MiB. Missing tags resume beyond
+//! reply read from retained request/search offsets or the last 8 MiB; a request with no retained
+//! offset is first looked for in the last 16 KiB. Missing tags resume beyond
 //! searched prefixes; a spent head-search budget leaves complete tail results usable. Marker searches
 //! read the whole file within 10 s. Nothing over 64 MiB is read. Every read here blocks; callers use
 //! the async wrappers, which run on the blocking pool.
@@ -35,6 +36,9 @@ const FILE_LIMIT: u64 = 64 * 1024 * 1024;
 pub(crate) const LEAD_ROLLOVER_BYTES: u64 = 56 * 1024 * 1024;
 /// The initial reply-search window and the longest entry a reply or marker search parses.
 const SEARCH_TAIL: u64 = 8 * 1024 * 1024;
+/// The newest bytes read first for a request tag with no kept position: a new request is almost
+/// always there, and a probe that misses costs no more than this before the usual read.
+const RECENT_PROBE: u64 = 16 * 1024;
 /// The total reply-read budget, including a search outside the tail.
 const SEARCH_BUDGET: Duration = Duration::from_secs(2);
 /// A marker search reads the whole file within this time, or proves nothing.
@@ -1551,6 +1555,26 @@ fn message_entries(
     tags: &[String],
     offsets: &mut ReplyOffsets,
 ) -> Result<Option<Vec<Said>>> {
+    read_entries(path, tags, offsets, false)
+}
+
+/// [`message_entries`] for exact request tags: one with no kept position is first looked for in the
+/// newest [`RECENT_PROBE`] bytes ([`recent_entries`]). A prefix such as the one an assistant lookup
+/// takes has no last occurrence to end at, so it never takes this way.
+fn request_entries(
+    path: &Path,
+    tags: &[String],
+    offsets: &mut ReplyOffsets,
+) -> Result<Option<Vec<Said>>> {
+    read_entries(path, tags, offsets, true)
+}
+
+fn read_entries(
+    path: &Path,
+    tags: &[String],
+    offsets: &mut ReplyOffsets,
+    probe: bool,
+) -> Result<Option<Vec<Said>>> {
     let started = Instant::now();
     let file = match read_only(path) {
         Ok(f) => f,
@@ -1587,6 +1611,15 @@ fn message_entries(
         .min()
         .unwrap_or(tail);
     let mut reader = BufReader::new(file);
+    let recent = info.len().saturating_sub(RECENT_PROBE);
+    // On a miss both the boundary scan and spoken_lines seek to absolute positions.
+    if probe
+        && start < recent
+        && tags.iter().any(|tag| !offsets.tags.contains_key(tag))
+        && let Some(entries) = recent_entries(&mut reader, (recent, info.len()), started, tags)?
+    {
+        return Ok(Some(entries));
+    }
     if start > 0 {
         // Include a line beginning exactly at the offset, even at the tail boundary. If a cached
         // offset moved inside a line, the head search below still covers that entire line.
@@ -1607,6 +1640,24 @@ fn message_entries(
         return Ok(None);
     }
     finish_messages(&mut reader, start, tail, tags, offsets, started).map(Some)
+}
+
+/// The entries of the lines that begin from `start` (above 0) to `end`, the file's length, when that
+/// read completes and every tag is on a request among them. A reply reads forward from the last
+/// request carrying its tag, so these entries give the replies a read from further back gives. A
+/// miss proves nothing: the caller then reads as usual, within the same time.
+fn recent_entries(
+    reader: &mut BufReader<File>,
+    (start, end): (u64, u64),
+    started: Instant,
+    tags: &[String],
+) -> Result<Option<Vec<Said>>> {
+    // The line that ends before `start` is cut; one that begins exactly there is whole.
+    reader.seek(SeekFrom::Start(start - 1))?;
+    let from = start - 1 + reader.by_ref().take(end - start + 1).skip_until(b'\n')? as u64;
+    let scan = message_lines(&mut reader.by_ref().take(end - from), from, started, None)?;
+    let found = |tag: &String| scan.entries.iter().any(|e| e.carries(tag));
+    Ok((scan.complete && tags.iter().all(found)).then_some(scan.entries))
 }
 
 /// The entries from `start` to `end`, the file's length. With a kept stretch that reaches `start`,
@@ -1839,7 +1890,7 @@ pub(crate) fn replies(
         offsets.joined.clear();
         return Ok(Vec::new());
     }
-    let Some(entries) = message_entries(path, tags, offsets)? else {
+    let Some(entries) = request_entries(path, tags, offsets)? else {
         return Ok(vec![Reply::Pending; tags.len()]);
     };
     Ok(replies_from_entries(
