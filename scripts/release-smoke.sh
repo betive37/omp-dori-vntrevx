@@ -14,19 +14,15 @@ mkdir -p "$A"
 "$ossl" genpkey -algorithm ed25519 -out "$W/key.pem"
 key=$("$ossl" pkey -in "$W/key.pem" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')
 version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-binary=target/release/cataly
+SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+export CATALY_RELEASE_KEY="$key" CATALY_COMMIT="$GITHUB_SHA" SOURCE_DATE_EPOCH
 if [[ $target == linux-* ]]; then
-  # Match release.yml, not the runner's dynamically linked development build.
   triple="$(uname -m)-unknown-linux-musl"
-  export CARGO_BUILD_TARGET="$triple"
-  sysroot=$(rustc --print sysroot)
-  export RUSTFLAGS="--remap-path-prefix=$PWD=/cataly --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$sysroot=/rustc -C link-arg=-Wl,-z,pack-relative-relocs"
-  binary="target/$triple/release/cataly"
-fi
-CATALY_RELEASE_KEY="$key" CATALY_COMMIT="$GITHUB_SHA" SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
-  cargo build --locked --release --features voice --config 'profile.release.incremental=false'
-if [[ $target == linux-* ]]; then
-  readelf -d "$binary" | grep -F '(RELR)'
+  bash scripts/build-linux-release.sh "$triple"
+  binary="${CARGO_TARGET_DIR:-target}/$triple/release/cataly"
+else
+  cargo build --locked --release --features voice
+  binary=target/release/cataly
 fi
 cp "$binary" "$A/cataly-$version-$target"
 "$binary" extension > "$A/cataly-$version.ts"

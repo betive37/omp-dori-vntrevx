@@ -115,7 +115,7 @@ jobs:
         run: |
           rustup show active-toolchain || rustup toolchain install
           rustup target add ${{ matrix.triple }}
-          case "${{ matrix.target }}" in linux-*) sudo apt-get install -y musl-tools ;; esac
+          case "${{ matrix.target }}" in linux-*) sudo apt-get install -y musl-tools lld ;; esac
           if [ "$RUNNER_OS" = Windows ]; then
             rustc -vV | tr -d '\r' | grep -qx 'host: x86_64-pc-windows-msvc'
           fi
@@ -153,16 +153,15 @@ jobs:
                   map_path "$rustc_sysroot" /rustc
                   printf '%s\x1f%s' '-C' 'link-arg=/Brepro')
                 export CARGO_ENCODED_RUSTFLAGS
-              else
+              elif [ "$RUNNER_OS" = macOS ]; then
                 export RUSTFLAGS="--remap-path-prefix=$dir=/cataly --remap-path-prefix=$CARGO_HOME_REMAP=/cargo --remap-path-prefix=$rustc_sysroot=/rustc"
-                # Rust's static musl startup supports packed relative relocations.
-                # Keep PIE, but don't map a full ELF relocation per pointer at launch.
-                if [ "$RUNNER_OS" = Linux ]; then
-                  RUSTFLAGS+=" -C link-arg=-Wl,-z,pack-relative-relocs"
-                fi
               fi
-              cargo build --locked --release --features voice --target ${{ matrix.triple }} \
-                --config 'profile.release.incremental=false' )
+              if [ "$RUNNER_OS" = Linux ]; then
+                bash scripts/build-linux-release.sh "${{ matrix.triple }}"
+              else
+                cargo build --locked --release --features voice --target ${{ matrix.triple }} \
+                  --config 'profile.release.incremental=false'
+              fi )
             cp "$dir/target/${{ matrix.triple }}/release/cataly$exe" "$RUNNER_TEMP/cataly-$n$exe"
           done
           cmp "$RUNNER_TEMP/cataly-1$exe" "$RUNNER_TEMP/cataly-2$exe"
