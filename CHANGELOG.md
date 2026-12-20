@@ -16,6 +16,9 @@
 - A timer fires once even if the hub stops right after it fires. Before, a
   one-shot timer could fire again after the restart. A follow-up Cataly
   promised is also announced once when it falls due, however the hub stops.
+- In a long conversation, the hub finds the answer to a new request without
+  rereading up to 8 MiB of the lead's session file. It reads the newest 16 KiB
+  first and falls back to the full read when the request is not there.
 
 ## 0.2.30 (2026-12-19)
 

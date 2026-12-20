@@ -466,6 +466,15 @@ fn result_line(bytes: usize) -> String {
     .to_string()
 }
 
+fn append_bytes(path: &Path, bytes: &[u8]) {
+    fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}
+
 fn append(path: &Path, bytes: &str) {
     fs::OpenOptions::new()
         .append(true)
@@ -708,6 +717,241 @@ fn a_read_with_places_kept_finds_what_a_fresh_read_finds() {
         }
     }
     assert!(took_kept > 2000, "{took_kept} reads had places to take");
+}
+
+/// The reply read without the recent probe, as it was before it: from kept positions or the newest
+/// 8 MiB, then the unread head.
+fn unprobed_replies(
+    path: &Path,
+    tags: &[String],
+    settled: bool,
+    offsets: &mut ReplyOffsets,
+) -> Vec<Reply> {
+    let bounds = AnswerBounds::default();
+    if tags.is_empty() {
+        return replies(path, tags, "[d ", settled, offsets, &bounds).unwrap();
+    }
+    match message_entries(path, tags, offsets).unwrap() {
+        Some(entries) => replies_from_entries(&entries, tags, "[d ", settled, offsets, &bounds),
+        None => vec![Reply::Pending; tags.len()],
+    }
+}
+
+/// Reads `tags` with the probe and without it, each with its own offsets kept as the relay keeps
+/// them, and checks that both give the same replies and keep the same positions. Returns the
+/// replies and, when a tag had no kept position, whether the probe answered alone (a file replaced
+/// since the last read may count as no probe).
+fn probe_agrees(
+    path: &Path,
+    tags: &[String],
+    settled: bool,
+    (probed, plain): (&mut ReplyOffsets, &mut ReplyOffsets),
+    what: &str,
+) -> (Vec<Reply>, Option<bool>) {
+    let len = fs::metadata(path).unwrap().len();
+    let tried = len > RECENT_PROBE && tags.iter().any(|tag| !probed.tags.contains_key(tag));
+    let hit = tried
+        && recent_entries(
+            &mut BufReader::new(File::open(path).unwrap()),
+            (len - RECENT_PROBE, len),
+            Instant::now(),
+            tags,
+        )
+        .unwrap()
+        .is_some();
+    let got = replies(path, tags, "[d ", settled, probed, &AnswerBounds::default()).unwrap();
+    let want = unprobed_replies(path, tags, settled, plain);
+    assert_eq!(got, want, "{what} tags {tags:?}");
+    assert_eq!(probed.tags, plain.tags, "{what}");
+    assert_eq!(probed.joined, plain.joined, "{what}");
+    (got, tried.then_some(hit))
+}
+
+fn request(tag: &str) -> String {
+    user_line(&format!("{tag}{REQUEST_FROM_OWNER}, room r\n> asks")) + "\n"
+}
+
+/// A request found whole in the newest 16 KiB gives what the full read gives, whatever lies across
+/// that edge: results longer than it, a request delivered again, two requests in one entry, a line
+/// cut inside a character, a file cut short, a file replaced under kept offsets.
+#[test]
+fn the_recent_probe_finds_what_the_full_read_finds() {
+    let dir = crate::sys::fs::tests::scratch("replies-probe");
+    let (mut hits, mut misses) = (0, 0);
+    for seed in 0..80 {
+        let path = dir.join(format!("s{seed}.jsonl"));
+        fs::write(&path, "{\"type\":\"session\",\"id\":\"x\"}\n").unwrap();
+        let mut dice = Dice(seed);
+        let mut issued: Vec<String> = Vec::new();
+        let (mut probed, mut plain) = (ReplyOffsets::default(), ReplyOffsets::default());
+        let mut rest: Option<Vec<u8>> = None;
+        for step in 0..60 {
+            if let Some(rest) = rest.take() {
+                append_bytes(&path, &rest);
+            }
+            for _ in 0..=dice.roll(3) {
+                let len = fs::metadata(&path).unwrap().len();
+                match dice.roll(40) {
+                    0..=2 => {
+                        let bytes = RECENT_PROBE - 2048 + dice.roll(4096);
+                        append(
+                            &path,
+                            &(result_line(usize::try_from(bytes).unwrap()) + "\n"),
+                        );
+                    }
+                    3 | 4 if !issued.is_empty() => {
+                        let i = usize::try_from(dice.roll(issued.len() as u64)).unwrap();
+                        append(&path, &request(&issued[i]));
+                    }
+                    5 | 6 => {
+                        let (a, b) = (
+                            format!("[d r{}]", issued.len()),
+                            format!("[d r{}]", issued.len() + 1),
+                        );
+                        issued.extend([a.clone(), b.clone()]);
+                        append(
+                            &path,
+                            &(user_line(&format!(
+                                "{a}{REQUEST_FROM_OWNER}, room r\n> one\n\
+                                 {b}{REQUEST_FROM_OWNER}, room r\n> two"
+                            )) + "\n"),
+                        );
+                    }
+                    7 => {
+                        let tag = format!("[d r{}]", issued.len());
+                        issued.push(tag.clone());
+                        let line = user_line(&format!(
+                            "{tag}{REQUEST_FROM_OWNER}, room r\n> 한국어 ✓ 질문"
+                        )) + "\n";
+                        // After the first byte of a three-byte character.
+                        let cut = line.find('한').unwrap() + 1;
+                        append_bytes(&path, &line.as_bytes()[..cut]);
+                        rest = Some(line.as_bytes()[cut..].to_vec());
+                        break;
+                    }
+                    8 => {
+                        let cut = len - dice.roll(len.min(32 * 1024));
+                        fs::OpenOptions::new()
+                            .write(true)
+                            .open(&path)
+                            .unwrap()
+                            .set_len(cut)
+                            .unwrap();
+                    }
+                    9 => {
+                        let copy = path.with_extension("new");
+                        fs::copy(&path, &copy).unwrap();
+                        append(&copy, &(next_line(&mut dice, &mut issued) + "\n"));
+                        fs::rename(&copy, &path).unwrap();
+                    }
+                    _ => append(&path, &(next_line(&mut dice, &mut issued) + "\n")),
+                }
+            }
+            let tags: Vec<String> = issued.iter().rev().take(4).cloned().collect();
+            let settled = dice.roll(3) == 0;
+            let what = format!("seed {seed} step {step}");
+            let (_, hit) = probe_agrees(&path, &tags, settled, (&mut probed, &mut plain), &what);
+            match hit {
+                Some(true) => hits += 1,
+                Some(false) => misses += 1,
+                None => {}
+            }
+        }
+    }
+    assert!(hits > 1000 && misses > 1000, "{hits} hits, {misses} misses");
+}
+
+/// A request at the edge of the newest 16 KiB counts only if its line begins inside them; lines
+/// over 8 MiB between a request and the end make the probe miss, and the full read still finds it.
+#[test]
+fn the_recent_probe_gives_way_at_its_edge_and_around_lines_over_8_mib() {
+    let dir = crate::sys::fs::tests::scratch("replies-probe-edge");
+    let path = dir.join("s.jsonl");
+    let header = "{\"type\":\"session\",\"id\":\"x\"}\n";
+    let filler = |bytes: u64| {
+        let bare = result_line(0).len() as u64 + 1;
+        result_line(usize::try_from(bytes - bare).unwrap()) + "\n"
+    };
+    let pending = vec![Reply::Pending];
+    // The edge lies `gap` bytes into the line. A damaged line whose rest at the edge reads as a
+    // request is no request.
+    for (damage, gap, reply, hit) in [
+        ("", 0, Reply::Pending, true),
+        ("", 1, Reply::Pending, false),
+        ("invalid", 7, Reply::NotFound, false),
+    ] {
+        let line = format!("{damage}{}", request("[d e]"));
+        let after = RECENT_PROBE - line.len() as u64 + gap;
+        fs::write(
+            &path,
+            format!("{header}{}{line}{}", filler(40_000), filler(after)),
+        )
+        .unwrap();
+        let offsets = (&mut ReplyOffsets::default(), &mut ReplyOffsets::default());
+        let got = probe_agrees(&path, &["[d e]".into()], false, offsets, "edge");
+        assert_eq!(got, (vec![reply], Some(hit)), "{damage:?} {gap}");
+    }
+
+    let outlier = result_line(usize::try_from(SEARCH_TAIL).unwrap() + 1024);
+    fs::write(&path, format!("{header}{}{outlier}\n", request("[d a]"))).unwrap();
+    let (mut probed, mut plain) = (ReplyOffsets::default(), ReplyOffsets::default());
+    let mut read = |tags: &[&str], settled, fresh: bool| {
+        if fresh {
+            (probed, plain) = (ReplyOffsets::default(), ReplyOffsets::default());
+        }
+        let tags: Vec<String> = tags.iter().map(ToString::to_string).collect();
+        probe_agrees(&path, &tags, settled, (&mut probed, &mut plain), "outlier")
+    };
+    let answer = |text: &str, open| Reply::Answer {
+        text: text.into(),
+        more: Vec::new(),
+        open,
+    };
+    assert_eq!(
+        read(&["[d a]"], false, false),
+        (pending.clone(), Some(false))
+    );
+    append(&path, &(assistant_line("first", "stop", false) + "\n"));
+    assert_eq!(
+        read(&["[d a]"], true, false),
+        (vec![answer("first", true)], None)
+    );
+    append(&path, &request("[d b]"));
+    assert_eq!(
+        read(&["[d b]"], false, false),
+        (pending.clone(), Some(true))
+    );
+    // Unfinished, longer than the probe: no line begins in the newest bytes.
+    append(&path, &outlier);
+    assert_eq!(
+        read(&["[d c]"], false, true),
+        (vec![Reply::NotFound], Some(false))
+    );
+    append(
+        &path,
+        &format!("\n{}\n", assistant_line("second", "stop", false)),
+    );
+    assert_eq!(
+        read(&["[d b]"], true, true),
+        (vec![answer("second", true)], Some(false))
+    );
+    append(&path, &request("[d c]"));
+    append(&path, &(assistant_line("third", "stop", false) + "\n"));
+    assert_eq!(
+        read(&["[d a]", "[d b]", "[d c]"], true, true),
+        (
+            vec![
+                answer("first", false),
+                answer("second", false),
+                answer("third", true)
+            ],
+            Some(false)
+        )
+    );
+    assert_eq!(
+        read(&["[d c]"], true, true),
+        (vec![answer("third", true)], Some(true))
+    );
 }
 
 /// What lies between the kept lines is not gone through again: a read takes the lines that spoke
