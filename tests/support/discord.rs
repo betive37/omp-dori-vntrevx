@@ -31,6 +31,14 @@ pub const GUILD: &str = "500000000000000003";
 /// The user who owns the fake application.
 pub const APP_OWNER: &str = "500000000000000004";
 
+/// The stock OMP fixture answers "ok"; its effective effort can vary by version.
+pub fn expected_reply(lead: &Value) -> String {
+    match lead["session"]["thinking"].as_str() {
+        Some(level) => format!("ok\n-# lead · `fake/primary` · {level}"),
+        None => "ok".into(),
+    }
+}
+
 /// The fake's direct-message channel with `user`: its ID with the first digit made 9.
 pub fn dm_channel(user: &str) -> String {
     format!("9{}", user.get(1..).unwrap_or_default())

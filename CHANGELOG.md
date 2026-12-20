@@ -29,6 +29,8 @@
   the update does not go through, and never installs a version you rolled back
   from. It is off by default. Remove the setting before rolling back to 0.2.30
   or earlier.
+- Discord replies and work session updates show the live session's model and
+  reasoning effort in small text when OMP reports both and the footer fits.
 
 ## 0.2.30 (2026-12-19)
 
