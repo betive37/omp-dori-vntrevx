@@ -1612,11 +1612,13 @@ fn read_entries(
         .unwrap_or(tail);
     let mut reader = BufReader::new(file);
     let recent = info.len().saturating_sub(RECENT_PROBE);
-    if probe && start < recent && tags.iter().any(|tag| !offsets.tags.contains_key(tag)) {
-        if let Some(entries) = recent_entries(&mut reader, (recent, info.len()), started, tags)? {
-            return Ok(Some(entries));
-        }
-        reader.rewind()?;
+    // On a miss both the boundary scan and spoken_lines seek to absolute positions.
+    if probe
+        && start < recent
+        && tags.iter().any(|tag| !offsets.tags.contains_key(tag))
+        && let Some(entries) = recent_entries(&mut reader, (recent, info.len()), started, tags)?
+    {
+        return Ok(Some(entries));
     }
     if start > 0 {
         // Include a line beginning exactly at the offset, even at the tail boundary. If a cached
