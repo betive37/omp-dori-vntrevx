@@ -1479,10 +1479,19 @@ impl Session {
             .journal(&current, &r, switch, target.is_some())
             .await?;
         for (index, (kind, fields)) in calls.into_iter().enumerate() {
-            if let Some(target) = target {
-                target.authorize()?;
+            if let Err(e) = inner.before_model_write(index == 0, target) {
+                // A frame can invalidate the readback while the intent commits. No RPC
+                // was attempted yet on the first check, so retire a new intent rather
+                // than blocking all later input. Recovery inherited an earlier hold.
+                if index == 0
+                    && !matches!(switch, Switch::Recover { .. })
+                    && let Some(change) = change.as_ref()
+                {
+                    drop(gate);
+                    inner.complete(change, true).await?;
+                }
+                return Err(e);
             }
-            inner.before_model_write(index == 0, target)?;
             let mut wait = changes::InFlight(Some(inner));
             let result = inner.call(kind, &fields).await;
             wait.0 = None;
@@ -1769,6 +1778,9 @@ impl Inner {
         first: bool,
         target: Option<ChangeTarget<'_>>,
     ) -> Result<(), String> {
+        if let Some(target) = target {
+            target.authorize()?;
+        }
         let mut st = self.lock();
         if first {
             st.idle_for_model(target)?;
@@ -3922,6 +3934,59 @@ mod tests {
             }
         }
         assert_eq!(recovered, 1);
+    }
+
+    #[tokio::test]
+    async fn settlement_before_the_first_model_write_does_not_strand_the_next_turn() {
+        let (store, _writer, _dir) = crate::store::tests::open_temp("settling-fallback");
+        let fake = Fake::start();
+        let settings = Settings {
+            model_store: Some(store),
+            ..Settings::default()
+        };
+        let (session, _) = fake
+            .bind_with_settings(spec("h1", None), settings)
+            .await
+            .unwrap();
+        fake.set(|s| s.model = ("fake".into(), "backup".into()));
+        session
+            .inner
+            .on_frame(&json!({
+                "type": "retry_fallback_applied", "from": "fake/primary",
+                "to": "fake/backup", "reason": "Request failed: temporary error"
+            }))
+            .await;
+        fake.wait_for(&session, |s| s.fresh && s.fallback.is_some())
+            .await;
+        let delivery = || Delivery {
+            expected_session: fake.session_id(),
+            text: "next".into(),
+            timing: Timing::Idle,
+            steer: false,
+            fresh: true,
+        };
+
+        // The journal publishes the hold before yielding to the writer. Deliver
+        // the previous turn's last frame in that gap, without a timing delay.
+        let (first, ()) = tokio::join!(
+            biased;
+            session.deliver(delivery()),
+            async {
+                assert!(session.inner.lock().pending.is_some());
+                session.inner.on_frame(&json!({"type": "session_settled"})).await;
+            }
+        );
+        assert!(matches!(first, DeliverOutcome::NotReady(..)), "{first:?}");
+        assert_eq!(fake.seen("set_model"), Vec::<Value>::new());
+        assert_eq!(fake.seen("prompt"), Vec::<Value>::new());
+
+        session.refresh().await.unwrap();
+        assert!(!session.snapshot().input_blocked);
+        let next = session.deliver(delivery()).await;
+        assert!(matches!(next, DeliverOutcome::Delivered { .. }), "{next:?}");
+        assert_eq!(fake.seen("set_model").len(), 1);
+        assert_eq!(fake.seen("prompt").len(), 1);
+        assert_eq!(session.snapshot().model.as_deref(), Some("fake/primary"));
     }
 
     #[tokio::test]
