@@ -6,6 +6,9 @@
   finishes the rollback at its next start, or holds the start with its work
   retained. Before, the restart tried to save a close the store refuses, and the
   work session stayed in `starting` at every later start.
+- `cataly events --since` and the away digest no longer slow down sharply
+  once more than 2,048 events match and most of the history is older. They
+  start from the oldest matching event instead of reading every older one.
 
 ## 0.2.30 (2026-12-19)
 
