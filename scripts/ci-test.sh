@@ -54,7 +54,14 @@ jq -r 'select(.reason == "compiler-artifact" and .profile.test) | .target
 	if grep -qx lib "$work/all"; then echo --lib; fi
 	grep '^test ' "$work/all" | while read -r _ name src; do
 		case " $long_tests " in *" $name "*) continue ;; esac
-		echo "$(wc -c < "$src") $name"
+		# Count tests/foo.rs and its modules in tests/foo/, but not shared tests/support/.
+		size=$(wc -c < "$src")
+		modules=${src%.rs}
+		if [ -d "$modules" ]; then
+			extra=$(find "$modules" -type f -name '*.rs' -exec cat {} + | wc -c)
+			size=$((size + extra))
+		fi
+		echo "$size $name"
 	done | sort -rn | while read -r _ name; do echo "--test $name"; done | awk '!seen[$0]++'
 	if grep -qx bins "$work/all"; then echo --bins; fi
 	if grep -qx lib "$work/all"; then echo --doc; fi
