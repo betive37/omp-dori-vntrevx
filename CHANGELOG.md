@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A timer fires once even if the hub stops right after it fires. Before, a
+  one-shot timer could fire again after the restart. A follow-up Cataly
+  promised is also announced once when it falls due, however the hub stops.
+
 ## 0.2.30 (2026-12-19)
 
 - `cataly check`, `cataly update`, update notices and the installers no longer

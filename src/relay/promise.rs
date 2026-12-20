@@ -165,20 +165,25 @@ async fn put(store: &Store, kept: &Kept) -> Result<Option<(String, String)>, Str
 }
 
 async fn replace(store: &Store, kind: &str, doc: Doc, next: Option<&Kept>) -> Result<bool, String> {
+    let result = store
+        .coord(swap(kind, doc, next)?)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(result == CoordDone::Done)
+}
+
+/// Replaces `doc` with `next`, or deletes it, only while it reads as it was read.
+fn swap(kind: &str, doc: Doc, next: Option<&Kept>) -> Result<CoordWrite, String> {
     let body = next
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| e.to_string())?;
-    let result = store
-        .coord(CoordWrite::Swap {
-            kind: kind.into(),
-            id: doc.id,
-            old: doc.body,
-            doc: body,
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(result == CoordDone::Done)
+    Ok(CoordWrite::Swap {
+        kind: kind.into(),
+        id: doc.id,
+        old: doc.body,
+        doc: body,
+    })
 }
 
 /// Ends the watches tied to this owner request and the repeating updates in its room.
@@ -485,8 +490,8 @@ async fn check(store: &Store, jobs: &Jobs, now: i64) -> Result<(), String> {
                     replace(store, PROMISE, doc, None).await?;
                     continue;
                 }
-                // Use the same ID if the event is stored but saving the watch's next state
-                // fails. Each repeat period gets its own outbox identity.
+                // Each repeat period gets its own outbox identity. The event commits together with
+                // the watch's next state, and only while the watch reads as it was read.
                 let id = format!("promise:{}:{}:{slot}", a.at_ms, a.id);
                 let event = Emit::new(EventKind::PromiseDue, Severity::Attention, true, &doc.id)
                     .with("answers", origin_id(&a.relay, &a.room, &a.message))
@@ -495,8 +500,10 @@ async fn check(store: &Store, jobs: &Jobs, now: i64) -> Result<(), String> {
                     .with("set", when(a.at_ms))
                     .with("said", one_line(&kept.said, 160))
                     .with("why", &why);
-                jobs.hub_event(event).await.map_err(|e| e.to_string())?;
-                replace(store, PROMISE, doc, again.then_some(&kept)).await?;
+                let write = swap(PROMISE, doc, again.then_some(&kept))?;
+                jobs.hub_event_with(event, write)
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
         }
     }
