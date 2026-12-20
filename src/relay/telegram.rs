@@ -729,7 +729,6 @@ async fn start<T: Runtime>(
         checks: config.outgoing.clone(),
         username,
     });
-    drop(config);
     let round = env.round(relay, &shared, &shutdown);
     let poller = Poller {
         shared: Arc::clone(&shared),
@@ -741,7 +740,8 @@ async fn start<T: Runtime>(
         .serve(
             |stop| poller.run(stop),
             env.config.clone(),
-            |c| c.telegram.clone(),
+            config,
+            |c| &c.telegram,
             &shared,
             shutdown,
         )

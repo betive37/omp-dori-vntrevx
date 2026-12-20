@@ -915,12 +915,12 @@ async fn start<T: Runtime>(
         store: env.store.clone(),
         loopback: settings.api_base.as_ref().is_some_and(Base::is_loopback),
     };
-    drop(config);
     round
         .serve(
             |stop| socket.run(stop),
             env.config.clone(),
-            |c| c.slack.clone(),
+            config,
+            |c| &c.slack,
             &shared,
             shutdown,
         )
@@ -1523,6 +1523,37 @@ mod tests {
             loopback: true,
         };
         (socket, writer, dir)
+    }
+
+    #[tokio::test]
+    async fn reload_during_startup_never_opens_a_disabled_source() {
+        let (socket, writer, _dir) = socket(Base::parse("http://127.0.0.1:9").unwrap());
+        let mut initial = Config::default();
+        initial.slack.owner = Some("U0OWNER".into());
+        let (reload, config) = watch::channel(Arc::new(initial));
+        let started = Arc::clone(&config.borrow());
+        // The owner was removed while the old account was being checked.
+        reload.send_replace(Arc::new(Config::default()));
+        let (_stop, shutdown) = watch::channel(false);
+        let mut opened = false;
+        let end = socket
+            .round
+            .serve(
+                |_| {
+                    opened = true;
+                    std::future::ready(Stop::Shutdown)
+                },
+                config,
+                started,
+                |c| &c.slack,
+                &socket.shared,
+                shutdown,
+            )
+            .await;
+        assert!(!opened, "the old socket must never start");
+        assert!(matches!(end, Stop::Again));
+        drop(socket);
+        writer.join().unwrap().unwrap();
     }
 
     /// Answers apps.connections.open, then accepts its socket without completing the handshake.

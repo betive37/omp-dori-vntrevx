@@ -81,24 +81,27 @@ struct Checked;
 /// preceding string. In the hub's sorted event shape, omit only a literal
 /// run inside the open body string from validation. Keep the number, both
 /// quotes, every escape and all structural bytes for the regular decoder.
-fn checked_item(json: &str) -> serde_json::Result<Option<Checked>> {
-    if json.len() >= 8192
-        && let Some(body) = json.strip_prefix(r#"{"at_ms":"#).and_then(|at| {
-            at.trim_start_matches(|c: char| c == '-' || c.is_ascii_digit())
-                .strip_prefix(r#","body":""#)
-        })
+fn checked_item(wire: &str, prefix: &str) -> serde_json::Result<ItemReply<Checked>> {
+    if wire.len() >= 8192
+        && let Some(body) = wire
+            .strip_prefix(prefix)
+            .and_then(|item| item.strip_prefix(r#"{"at_ms":"#))
+            .and_then(|at| {
+                at.trim_start_matches(|c: char| c == '-' || c.is_ascii_digit())
+                    .strip_prefix(r#","body":""#)
+            })
     {
         let plain = proto::plain_json_bytes(body.as_bytes());
         let mut compact = [0; 512];
-        let len = json.len() - plain;
+        let len = wire.len() - plain;
         if let Some(sample) = compact.get_mut(..len) {
-            let (header, tail) = sample.split_at_mut(json.len() - body.len());
-            header.copy_from_slice(json.as_bytes().split_at(header.len()).0);
+            let (header, tail) = sample.split_at_mut(wire.len() - body.len());
+            header.copy_from_slice(wire.as_bytes().split_at(header.len()).0);
             tail.copy_from_slice(body.as_bytes().split_at(plain).1);
             return serde_json::from_slice(sample);
         }
     }
-    serde_json::from_str(json)
+    serde_json::from_str(wire)
 }
 
 impl<'de> serde::Deserialize<'de> for Checked {
@@ -147,6 +150,27 @@ impl<'de> serde::de::Visitor<'de> for Checked {
         while map.next_entry::<Self, Self>()?.is_some() {}
         Ok(self)
     }
+}
+
+// Count the envelope towards serde's recursion limit on both paths.
+// Extra fields must go through Response, never into the borrowed item.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ItemReply<T> {
+    #[serde(rename = "v")]
+    _v: u32,
+    #[serde(rename = "id")]
+    _id: u64,
+    item: Option<T>,
+}
+
+// Both bounded reads allow one byte past the payload for the newline.
+// Without it, the bytes could be a valid reply followed by more of the same line.
+fn check_reply_length(line: &[u8]) -> Result<(), ClientError> {
+    if line.len() > MAX_LINE && !line.ends_with(b"\n") {
+        return Err(ClientError::Protocol("bad reply: line over 1 MiB".into()));
+    }
+    Ok(())
 }
 
 pub(crate) struct Client {
@@ -219,6 +243,7 @@ impl Client {
         #[cfg(windows)]
         let read = self.wire.read_line(timeout, limit, line);
         let read = read.map_err(read_error)?;
+        check_reply_length(line)?;
         Ok((read != 0).then_some(line))
     }
 
@@ -271,27 +296,33 @@ impl Client {
         }
     }
 
-    // Only borrow the exact Response::item envelope. Parsing the entire interior as
-    // one value rules out trailing fields. All other frames use the regular decoder.
+    // Only borrow the exact Response::item envelope. All other frames use
+    // the regular decoder, including its version and remote error handling.
     fn follow_item<'a>(
         reply: &'a [u8],
-        prefix: &[u8],
+        id: u64,
+        prefix: &str,
         raw_only: bool,
     ) -> Result<Option<FollowItem<'a>>, ClientError> {
-        if let Some(json) = reply
-            .strip_prefix(prefix)
-            .and_then(|rest| rest.strip_suffix(b"}\n"))
-            .and_then(|bytes| str::from_utf8(bytes).ok())
+        if let Ok(wire) = str::from_utf8(reply)
+            && let Some(json) = wire
+                .strip_prefix(prefix)
+                .and_then(|s| s.strip_suffix("}\n"))
         {
             if raw_only {
-                if let Ok(item) = checked_item(json) {
-                    return Ok(item.map(|Checked| FollowItem::Json(json)));
+                if let Ok(frame) = checked_item(wire, prefix) {
+                    return Ok(frame.item.map(|_| FollowItem::Json(json)));
                 }
-            } else if let Ok(item) = serde_json::from_str::<Option<Value>>(json) {
-                return Ok(item.map(|value| FollowItem::Decoded(value, Some(json))));
+            } else if let Ok(frame) = serde_json::from_str::<ItemReply<Value>>(wire) {
+                return Ok(frame
+                    .item
+                    .map(|value| FollowItem::Decoded(value, Some(json))));
             }
         }
         let response = Self::decode_response(reply)?;
+        if response.id != id && response.id != 0 {
+            return Ok(None);
+        }
         if let Some(err) = response.err {
             return Err(ClientError::Remote(err));
         }
@@ -308,14 +339,16 @@ impl Client {
     ) -> Result<(), E> {
         let id = self.send(method, params)?;
         let prefix = format!(r#"{{"v":{},"id":{id},"item":"#, proto::VERSION);
-        let mut deliver =
-            |reply: &[u8]| match Self::follow_item(reply, prefix.as_bytes(), raw_only)? {
-                Some(item) => each(item),
-                None => Ok(true),
-            };
+        let mut deliver = |reply: &[u8]| match Self::follow_item(reply, id, &prefix, raw_only)? {
+            Some(item) => each(item),
+            None => Ok(true),
+        };
         #[cfg(unix)]
         {
-            self.set_read_timeout(None)?;
+            // Only a preceding call (e.g. --since) can have set a read deadline.
+            if id != 1 {
+                self.set_read_timeout(None)?;
+            }
             follow_lines(&mut self.reader, &mut deliver)
         }
         #[cfg(windows)]
@@ -342,9 +375,9 @@ fn follow_lines<E: From<ClientError>>(
     reader: &mut BufReader<impl Read>,
     mut deliver: impl FnMut(&[u8]) -> Result<bool, E>,
 ) -> Result<(), E> {
-    // Idle and short-event streams need no extra storage. Leave the first
-    // split frame buffered so the large-read path picks up its prefix.
-    loop {
+    // Idle and short-event streams need no extra storage. The first split
+    // frame's prefix is already scanned; leave room for at least one new byte.
+    let mut pending = loop {
         let bytes = match reader.fill_buf() {
             Ok([]) => return Ok(()),
             Ok(bytes) => bytes,
@@ -355,16 +388,19 @@ fn follow_lines<E: From<ClientError>>(
         let len = rest.skip_until(b'\n').map_err(read_error)?;
         let line = bytes.split_at(len).0;
         if !line.ends_with(b"\n") {
-            break;
+            break len.min(FOLLOW_BUFFER - 1);
         }
         if !deliver(line)? {
             return Ok(());
         }
         reader.consume(len);
-    }
+    };
 
     let mut buf = vec![0; FOLLOW_BUFFER];
-    let mut pending = 0;
+    buf.split_at_mut(pending)
+        .0
+        .copy_from_slice(reader.buffer().split_at(pending).0);
+    reader.consume(pending);
     loop {
         let (partial, free) = buf.split_at_mut(pending);
         let read = match reader.read(free) {
@@ -403,6 +439,7 @@ fn follow_lines<E: From<ClientError>>(
                 .take(remaining)
                 .read_until(b'\n', &mut buf)
                 .map_err(read_error)?;
+            check_reply_length(&buf)?;
             if !deliver(&buf)? {
                 return Ok(());
             }
@@ -754,6 +791,8 @@ mod tests {
         use crate::proto::EventsParams;
         let replies = concat!(
             "{\"v\":1,\"id\":1,\"item\":null}\n",
+            "{\"v\":1,\"id\":9,\"item\":{\"id\":99}}\n",
+            "{\"v\":1,\"id\":9,\"err\":{\"code\":\"bad\",\"message\":\"stale\"}}\n",
             "{\"v\":1,\"id\":1,\"item\":{\"id\":7},\"extra\":42}\n",
             "{\"item\":{\"id\":8},\"id\":1,\"v\":1}\n",
             "{\"v\":1,\"id\":1,\"item\":{\"id\":9},\"err\":{\"code\":\"bad\",\"message\":\"stop\"}}\n",
@@ -783,6 +822,59 @@ mod tests {
             })
             .unwrap();
             assert_eq!(expected.next(), None);
+        }
+    }
+
+    #[test]
+    fn follow_never_splits_one_oversized_line_into_two_replies() {
+        let mut payload = String::from(r#"{"v":1,"id":1,"item":7}"#);
+        payload.push_str(&" ".repeat(MAX_LINE - payload.len()));
+        let second = r#"{"v":1,"id":1,"item":8}"#;
+        for (tail, expected) in [
+            (String::new(), vec![7]),
+            (format!("\n{second}\n"), vec![7, 8]),
+            (" ".into(), vec![]),
+            (" \n".into(), vec![]),
+            (format!(" {second}\n"), vec![]),
+        ] {
+            let mut reader = BufReader::new(payload.as_bytes().chain(tail.as_bytes()));
+            let mut items = Vec::new();
+            let result = follow_lines(&mut reader, |line| {
+                let item = Client::decode_response(line)?.item.unwrap();
+                items.push(item.as_i64().unwrap());
+                Ok::<_, ClientError>(true)
+            });
+            if expected.is_empty() {
+                assert!(matches!(result, Err(ClientError::Protocol(_))));
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(items, expected, "{tail:?}");
+        }
+    }
+
+    #[test]
+    fn follow_counts_the_envelope_in_the_json_nesting_limit() {
+        let prefix = r#"{"v":1,"id":1,"item":"#;
+        for depth in [125, 126, 127] {
+            let arrays = "[".repeat(depth) + "0" + &"]".repeat(depth);
+            let item = format!(r#"{{"nested":{arrays}}}"#);
+            let line = format!("{prefix}{item}}}\n");
+            let expected = Client::decode_response(line.as_bytes());
+            for raw_only in [false, true] {
+                let got = Client::follow_item(line.as_bytes(), 1, prefix, raw_only);
+                match &expected {
+                    Ok(_) => assert!(matches!(
+                        got,
+                        Ok(Some(FollowItem::Json(raw) | FollowItem::Decoded(_, Some(raw))))
+                            if raw == item
+                    )),
+                    Err(want) => assert!(matches!(
+                        got,
+                        Err(err) if err.to_string() == want.to_string()
+                    )),
+                }
+            }
         }
     }
 
@@ -827,7 +919,11 @@ mod tests {
             ] {
                 let json = format!(r#"{{"at_ms":{at},"body":"{body}{suffix}"#);
                 assert_eq!(
-                    checked_item(&json).is_ok(),
+                    checked_item(
+                        &format!("{{\"v\":1,\"id\":1,\"item\":{json}}}\n"),
+                        r#"{"v":1,"id":1,"item":"#
+                    )
+                    .is_ok(),
                     serde_json::from_str::<Value>(&json).is_ok(),
                     "{at} {suffix:?}"
                 );

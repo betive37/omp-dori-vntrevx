@@ -577,8 +577,7 @@ async fn an_unchanged_panel_image_is_not_read_again() {
     assert_ne!(replaced.banner.digest(), first.banner.digest());
 }
 
-/// A failed room lookup must not evict active artwork. A reload to no panel or no custom
-/// images must release both files even if the room cannot be reached.
+/// A failed lookup keeps active artwork, but not a retired or replaced pair.
 #[tokio::test]
 async fn only_retired_panel_images_leave_the_cache_on_an_unavailable_pass() {
     let (ctx, _stop, dir) = crate::jobs::tests::ctx_with(
@@ -595,7 +594,11 @@ async fn only_retired_panel_images_leave_the_cache_on_an_unavailable_pass() {
     active.ops.thumbnail = Some(thumb);
     let mut disabled = active.clone();
     disabled.ops.destination = None;
-    for retired in [disabled, (*ctx.config()).clone()] {
+    let mut replaced = active.clone();
+    replaced.ops.banner = Some(dir.join("replacement.jpg"));
+    let mut removed = active.clone();
+    removed.ops.thumbnail = None;
+    for retired in [disabled, (*ctx.config()).clone(), replaced, removed] {
         ctx.config_tx.send_replace(Arc::new(active.clone()));
         let media = ctx.ops.media(&active.ops).await;
         assert!(media.banner.file.is_some() && media.thumbnail.file.is_some());

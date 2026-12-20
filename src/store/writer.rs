@@ -109,7 +109,8 @@ fn run(
     mut rx: mpsc::Receiver<Request>,
     latency: &Latency,
 ) -> Result<(), StoreError> {
-    let mut batch = Vec::with_capacity(BATCH);
+    // Most commits contain just one request. Grow to a full batch only on a burst.
+    let mut batch = Vec::new();
     let mut pending = None;
     while let Some(first) = pending.take().or_else(|| rx.blocking_recv()) {
         let mut remaining = BATCH.saturating_sub(first.steps());

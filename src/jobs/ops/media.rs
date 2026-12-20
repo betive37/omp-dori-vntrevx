@@ -78,6 +78,14 @@ impl Stamp {
         };
         Self([one(&settings.banner), one(&settings.thumbnail)])
     }
+
+    /// Compare the configured paths without opening either file or expanding `~`.
+    pub(super) fn matches_paths(&self, settings: &OpsSettings) -> bool {
+        self.0
+            .iter()
+            .map(|file| file.as_ref().map(|(path, _)| path))
+            .eq([settings.banner.as_ref(), settings.thumbnail.as_ref()])
+    }
 }
 
 #[cfg(unix)]

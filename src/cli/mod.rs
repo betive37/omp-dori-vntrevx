@@ -175,7 +175,16 @@ fn run_cli(args: impl Iterator<Item = OsString>) -> ExitCode {
     if parsed.is(&["hub"]) {
         return crate::hub::run(&paths);
     }
-    ExitCode::from(match execute(&parsed, &paths) {
+    // A stream needs only the control socket. Keep the other command handlers
+    // and their stack frames out of the path to its first line.
+    let result = if parsed.is(&["events"]) {
+        Client::connect(&paths.socket)
+            .map_err(Failure::from)
+            .and_then(|mut client| events(&parsed, &mut client, parsed.flag("--json")))
+    } else {
+        execute(&parsed, &paths)
+    };
+    ExitCode::from(match result {
         Ok(()) => exit::OK,
         Err(Failure::Usage(m)) => fail(exit::USAGE, &m),
         Err(Failure::Refused(m)) => fail(exit::FAILED, &m),
@@ -214,6 +223,7 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Failure> {
     serde_json::from_value(value).map_err(|e| Failure::Refused(format!("unexpected reply: {e}")))
 }
 
+#[inline(never)]
 fn execute(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
     let as_json = p.flag("--json");
     if p.is(&["config", "check"]) {
@@ -258,7 +268,6 @@ fn execute(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
     }
     match p.spec.path {
         ["status"] | ["chat", "status"] => status(p, &mut hub, paths, as_json)?,
-        ["events"] => events(p, &mut hub, as_json)?,
         ["job", "run"] => {
             let reply = hub.call(
                 method::JOB_RUN,

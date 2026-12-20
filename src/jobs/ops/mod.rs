@@ -873,6 +873,11 @@ async fn pass(ctx: &Arc<Ctx>, people: &PeopleFn) {
         *ctx.ops.loaded() = None;
         return ctx.ops.trouble(None);
     };
+    // Retire the old pair before waiting for Discord. A room lookup can fail
+    // indefinitely; it must not pin up to 16 MiB of superseded artwork.
+    ctx.ops
+        .loaded()
+        .take_if(|cached| !cached.stamp.matches_paths(&config.ops));
     Box::pin(active_panel(ctx, people, &config, dest, events)).await;
 }
 
@@ -885,14 +890,7 @@ async fn active_panel(
 ) {
     let (rest, channel) = match room(ctx, config, dest).await {
         Ok(Some(r)) => r,
-        unavailable => {
-            // This pass won't reach media(). Only the applied settings retire the cache, not
-            // a temporary failure to reach Discord while the same artwork is still in use.
-            if !Media::configured(&config.ops) {
-                *ctx.ops.loaded() = None;
-            }
-            return ctx.ops.trouble(unavailable.err());
-        }
+        unavailable => return ctx.ops.trouble(unavailable.err()),
     };
     ctx.ops.trouble(None);
     let now = now_ms();

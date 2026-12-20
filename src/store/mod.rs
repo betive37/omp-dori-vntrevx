@@ -33,6 +33,8 @@ use writer::Request;
 const READERS: u16 = 2;
 /// Keep the second reader across bursts, not for the lifetime of the hub.
 const SPARE_IDLE: Duration = Duration::from_secs(5);
+/// Let overlapping short reads share a warm connection before opening another.
+const READER_HANDOFF: Duration = Duration::from_millis(1);
 /// Page cache of the writer's connection, in KiB (DESIGN 7.2: 1 MiB); a reader's is a quarter.
 const CACHE_KIB: i64 = 1024;
 /// How long the writer waits for the write lock while another connection holds it for a moment
@@ -352,6 +354,7 @@ struct ReaderPool {
     path: PathBuf,
     idle: Mutex<IdleReaders>,
     spare_ready: Notify,
+    warm_turn: tokio::sync::Mutex<()>,
     ordinary: Arc<tokio::sync::Semaphore>,
     follower: Arc<tokio::sync::Semaphore>,
     output_cleanup: Arc<tokio::sync::Mutex<()>>,
@@ -420,6 +423,7 @@ impl Store {
             path: db.to_path_buf(),
             idle: Mutex::default(),
             spare_ready: Notify::new(),
+            warm_turn: tokio::sync::Mutex::new(()),
             ordinary: Arc::new(tokio::sync::Semaphore::new(usize::from(READERS))),
             follower: Arc::new(tokio::sync::Semaphore::new(usize::from(READERS))),
             output_cleanup: Arc::default(),
@@ -693,6 +697,12 @@ impl Store {
             .acquire_many_owned(permits)
             .await
             .map_err(|_| StoreError::Io("reader pool closed".into()))?;
+        // This hint can be released on cancellation. The actual permit stays
+        // with the blocking operation. Followers never queue for this turn.
+        let _turn = match follower {
+            None => self.readers.prefer_warm().await,
+            Some(_) => None,
+        };
         tokio::task::spawn_blocking(move || {
             let reads = pool.take()?;
             let result = f(&reads);
@@ -780,6 +790,27 @@ impl Store {
 }
 
 impl ReaderPool {
+    /// Idle polls tend to arrive together. Give the current read a chance to
+    /// finish instead of immediately paying for a second schema and page cache.
+    /// A cached spare or a longer read still permits ordinary reads in parallel.
+    async fn prefer_warm(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        if let Ok(turn) = self.warm_turn.try_lock() {
+            return Some(turn);
+        }
+        if self
+            .idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .spare
+            .is_some()
+        {
+            return None;
+        }
+        tokio::time::timeout(READER_HANDOFF, self.warm_turn.lock())
+            .await
+            .ok()
+    }
+
     fn take(&self) -> Result<Reads, StoreError> {
         {
             let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1055,6 +1086,32 @@ pub(crate) mod tests {
         let next = pool.take().unwrap();
         assert_eq!(marker(&hot), 101);
         assert_ne!(marker(&next), 102);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overlapping_short_reads_reuse_the_connection_before_opening_another() {
+        use futures_util::FutureExt as _;
+
+        let (store, _writer, _dir) = open_temp("reader-handoff");
+        let (started, ready) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        let first = store.read(move |r| {
+            r.0.pragma_update(None, "busy_timeout", 101)?;
+            started.send(()).unwrap();
+            wait.blocking_recv().unwrap();
+            Ok(())
+        });
+        tokio::pin!(first);
+        assert!(first.as_mut().now_or_never().is_none());
+        ready.await.unwrap();
+        let next = store.read(|r| {
+            r.0.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u32>(0))
+        });
+        tokio::pin!(next);
+        assert!(next.as_mut().now_or_never().is_none());
+        release.send(()).unwrap();
+        first.await.unwrap();
+        assert_eq!(next.await.unwrap(), 101);
     }
 
     #[tokio::test]
