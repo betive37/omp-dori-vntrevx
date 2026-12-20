@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Discord replies and work session updates show the live session's model and
+  reasoning effort in small text when OMP reports both and the footer fits.
+
 ## 0.2.30 (2026-12-19)
 
 - `cataly check`, `cataly update`, update notices and the installers no longer

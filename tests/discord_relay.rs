@@ -5166,6 +5166,7 @@ fn answers_and_later_turns_mask_secrets_in_the_outbox_and_retries() {
     let answer = format!("the answer: {token}; token: 3");
     let later = format!("the background result: {token}; token: 3");
     let mut hub = background_hub(&fake, &answer, Some(&later));
+    hub.fixture("omp", "clamp", Some("high"));
     hub.start();
     ready(&hub);
     // Refuse the first attempt of each turn, then accept its retry from the durable outbox.
@@ -5185,10 +5186,14 @@ fn answers_and_later_turns_mask_secrets_in_the_outbox_and_retries() {
 
     let answer = "the answer: [masked]; token: 3";
     let later = "the background result: [masked]; token: 3";
-    assert_eq!(contents(&fake, CH), [answer, later]);
+    let posted = [answer, later].map(|text| format!("{text}\n-# lead · `fake/primary` · high"));
+    assert_eq!(contents(&fake, CH), posted);
     assert_eq!(creates.len(), 4);
-    for (create, expected) in creates.iter().zip([answer, answer, later, later]) {
-        assert_eq!(create.body["content"], expected);
+    for (create, expected) in creates
+        .iter()
+        .zip(posted.iter().flat_map(|text| [text, text]))
+    {
+        assert_eq!(create.body["content"], expected.as_str());
         assert!(!create.body.to_string().contains(&token));
     }
     assert_eq!(creates[0].body["nonce"], creates[1].body["nonce"]);

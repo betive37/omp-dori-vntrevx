@@ -1001,6 +1001,30 @@ impl<T: Runtime> Core<T> {
         result
     }
 
+    // Decorate only the outgoing copy. Retry matching and recall use the original text.
+    fn discord_footers(&self, target: &str, parts: &mut [PartRow]) {
+        let session = if target == inbox::LEAD {
+            self.lead.snapshot()
+        } else {
+            self.lanes.snapshot(target)
+        };
+        let Some(session) = session else { return };
+        let Some(footer) = super::discord::session_footer(&session, &self.config.borrow().outgoing)
+        else {
+            return;
+        };
+        let units = super::text::utf16_len(&footer);
+        for turn in parts.chunk_by_mut(|a, b| a.turn == b.turn) {
+            // File captions are separate posts. Never split a stored part or add a nonce.
+            if let Some(last) = turn.iter_mut().rfind(|p| p.files.is_none())
+                && last.state == "pending"
+                && super::text::utf16_len(&last.text) + units <= super::text::DISCORD_LIMIT
+            {
+                last.text.push_str(&footer);
+            }
+        }
+    }
+
     async fn post_delivery(
         self: &Arc<Self>,
         h: &HandoffRow,
@@ -1009,7 +1033,7 @@ impl<T: Runtime> Core<T> {
         moved: &mut Option<RoomMove>,
         delivery: &mut Delivery,
     ) -> Result<bool, String> {
-        let parts = self.parts_of(&h.room, source).await?;
+        let mut parts = self.parts_of(&h.room, source).await?;
         if !parts.iter().any(|p| p.state == "pending") {
             return Ok(true);
         }
@@ -1031,6 +1055,9 @@ impl<T: Runtime> Core<T> {
         let target = delivery.target.insert(target);
         let mut in_doubt = unresolved(&parts);
         let control = h.target == SUPERKIT_TARGET;
+        if self.name == super::discord::intake::NAME && !control && h.target != STOP_TARGET {
+            self.discord_footers(&h.target, &mut parts);
+        }
         for part in parts.iter().filter(|p| p.state == "pending") {
             // The hub's stop waits for this try and the store of its outcome.
             let _try = self.tries.read().await;

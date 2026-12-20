@@ -2657,9 +2657,9 @@ fn a_turn_without_a_report_posts_its_last_words_once() {
     open(
         &hub,
         "t-2",
-        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
+        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work, "model": "fake/primary:low" }),
     );
-    let first = "Read ~/notes.txt; the tests come next.";
+    let first = "Read ~/notes.txt; the tests come next.\n-# lane · `fake/primary` · low";
     hub.until(WAIT, || {
         thread_posts(&fake).iter().any(|p| p == first).then_some(())
     });
@@ -2706,7 +2706,7 @@ fn a_turn_without_a_report_posts_its_last_words_once() {
     hub.until(WAIT, || {
         thread_posts(&fake)
             .iter()
-            .any(|p| p == "Docs updated.")
+            .any(|p| p == "Docs updated.\n-# lane · `fake/primary` · low")
             .then_some(())
     });
     hub.until(WAIT, || {
@@ -2714,10 +2714,13 @@ fn a_turn_without_a_report_posts_its_last_words_once() {
         (reports[0]["relay"] == "posted").then_some(())
     });
     let all = thread_posts(&fake);
-    assert!(!all.iter().any(|p| p == "The tests pass."), "{all:?}");
+    assert!(
+        !all.iter().any(|p| p.starts_with("The tests pass.")),
+        "{all:?}"
+    );
     assert_eq!(
         all.iter()
-            .filter(|p| *p == "작업 세션 소식: tests pass")
+            .filter(|p| *p == "작업 세션 소식: tests pass\n-# lane · `fake/primary` · low")
             .count(),
         1,
         "{all:?}"

@@ -283,6 +283,15 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
+    fn thread_footer(&self, key: &str, text: &mut String) {
+        if let Some(session) = self.snapshot(key)
+            && let Some(footer) =
+                crate::relay::discord::session_footer(&session, &self.cfg().outgoing)
+        {
+            text.push_str(&footer);
+        }
+    }
+
     /// Posts a stored message to its thread at most once.
     async fn relay(&self, rec: &Record, row: &ReportRow, needs: Option<Needs>, uploads: &[String]) {
         let set = |relay: String| LaneWrite::Relay {
@@ -308,10 +317,11 @@ impl<R: Runtime> Lanes<R> {
             (Language::English, Some(Needs::Lead)) => ("Work session update", "[needs: cataly] "),
         };
         let (files, left_out) = attach::load(uploads, language);
-        let text = format!(
+        let mut text = format!(
             "{head}: {mark}{}{left_out}",
             evidence::thread_lines(&row.text)
         );
+        self.thread_footer(&rec.key, &mut text);
         let seed = format!("lane-report:{}:{}", row.key, row.number);
         let outcome = self.env.threads.post(thread, &text, &seed, &files).await;
         let relay = match &outcome {
@@ -369,7 +379,8 @@ impl<R: Runtime> Lanes<R> {
             self.emit(to_cataly(key, &turn.words).with("turn", "ended"));
             return;
         }
-        let text = crate::sys::secrets::mask(&turn.words);
+        let mut text = crate::sys::secrets::mask(&turn.words).into_owned();
+        self.thread_footer(key, &mut text);
         let seed = format!("lane-turn:{key}:{}:{until}", rec.run_id);
         if let Posted::Rejected(why) | Posted::Uncertain(why) =
             self.env.threads.post(thread, &text, &seed, &[]).await
