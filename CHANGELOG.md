@@ -13,6 +13,9 @@
   done, the restart adds the done mark even when a later background turn
   failed to post. A request that joined that answer is also settled as answered
   instead of abandoned. Nothing is posted again.
+- A timer fires once even if the hub stops right after it fires. Before, a
+  one-shot timer could fire again after the restart. A follow-up Cataly
+  promised is also announced once when it falls due, however the hub stops.
 
 ## 0.2.30 (2026-12-19)
 

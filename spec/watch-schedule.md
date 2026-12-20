@@ -317,9 +317,9 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
      text says the note is one the lead left itself, not the owner's word. It wakes a sleeping lead.
      A one-shot timer is then removed; a cron timer moves to its first occurrence after now.
 75d. Timers are kept in the store and survive restarts of the lead's OMP process and of the daemon. The event is
-     recorded before the timer is removed or moved on, so a stop in between repeats the event after the restart
-     and never loses it. A timer that came due while the daemon was down fires once at start, saying how late it
-     is; a cron timer's missed occurrences in between are not replayed.
+     recorded in the same transaction that removes the timer or moves it on, so a stop never loses the event
+     nor repeats it after the restart. A timer that came due while the daemon was down fires once at start,
+     saying how late it is; a cron timer's missed occurrences in between are not replayed.
 75e. The lead's tool offers set, list (kind, schedule, next time, times fired, message and the note's first 500
      characters with its length when longer) and cancel. The event of a timer naming a message also names its
      occurrence (`<name>-<set time>#<n>`, so a timer set again under the same name has its own), which the lead
@@ -329,8 +329,7 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
      other is refused. When the
      message's retention cannot be restarted, the timer does not fire and is tried again a minute later; a
      message gone meanwhile (a relay reset) is named as gone in the event instead of offered for an answer.
-     A failed event is tried again a minute later; a fired one-shot timer whose record could not be removed
-     fires no more, stays listed and cancellable, and its removal is tried again a minute later. An event the
+     A failed event, with the removal or move it commits with, is tried again a minute later. An event the
      lead's inbox did not take is offered again, under its once-only identity, after 1, 2 and 4 s. With no timer
      kept the timer task waits for a new one, not for a clock.
 75f. A timer naming an owner message can be cancelled without a reason only after a confirmed follow-up in
@@ -373,8 +372,9 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
        such session after an hour and nothing posted, the lead is told once; the watch goes on for 24 hours.
 75i. A promise that comes due with no follow-up becomes an urgent `promise.due` event for the lead naming the
      owner message, when the promise was made, its sentence and what passed; it wakes a sleeping lead. A time or
-     an end of work is then removed; a repeat goes on (75h). The promises are checked every five seconds; a write
-     made from a check is refused if the record changed since it was read, and a damaged record is dropped.
+     an end of work is then removed; a repeat goes on (75h), in the same transaction as the event. The promises
+     are checked every five seconds; a write made from a check, with its event, is refused if the record changed
+     since it was read, and a damaged record is dropped.
      The lead's tool `promise.end` (an owner message) ends the watch of what its answers to that message
      promised and of the repeat in its room.
 75j. With `[cataly] promise_jev` and an explicitly passed `TYPESAFE_API_KEY`, TypeSafe System One

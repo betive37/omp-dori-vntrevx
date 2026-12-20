@@ -7,9 +7,9 @@
 //! A timer may name the owner's message it answers: while the timer lasts, that hand-off is kept
 //! past its usual retention, so Cataly can still post a follow-up to it when the timer fires.
 //!
-//! The event is recorded before the timer is consumed or moved on, so a stop in between fires it
-//! again after the restart rather than losing it. A timer due while the hub was down fires once on
-//! start, saying how late it is; a cron timer then continues from its next occurrence after now.
+//! The event is recorded in the same transaction that consumes the timer or moves it on, so a stop
+//! neither loses a fire nor repeats it. A timer due while the hub was down fires once on start,
+//! saying how late it is; a cron timer then continues from its next occurrence after now.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -81,12 +81,8 @@ struct Entry {
     timer: Timer,
     schedule: Option<(Cron, TimeZone)>,
     version: i64,
-    /// A fire, or the removal of a fired one-shot timer, that failed is not tried again before
-    /// this.
+    /// A fire that failed is not tried again before this.
     retry_ms: i64,
-    /// A one-shot timer that fired but whose record could not be removed yet: it fires no more,
-    /// its removal is tried again, and it stays listed and cancellable meanwhile.
-    spent: bool,
 }
 
 #[derive(Default)]
@@ -116,6 +112,29 @@ fn next_of(schedule: &(Cron, TimeZone), after_ms: i64) -> Option<i64> {
         .0
         .next_after(&schedule.1, after)
         .map(Timestamp::as_millisecond)
+}
+
+/// `timer` as it is after one more fire, and the write that removes it (`next: None`) or, while
+/// it is still at `version`, moves it on to `next`.
+fn moved_on(timer: &Timer, version: i64, next: Option<i64>) -> Result<(Timer, CoordWrite), String> {
+    let mut moved = timer.clone();
+    moved.fired = moved.fired.saturating_add(1);
+    let Some(next) = next else {
+        let write = CoordWrite::Delete {
+            kind: TIMER.into(),
+            id: timer.name.clone(),
+        };
+        return Ok((moved, write));
+    };
+    moved.due_ms = next;
+    let doc = serde_json::to_string(&moved).map_err(|e| e.to_string())?;
+    let write = CoordWrite::Put {
+        kind: TIMER.into(),
+        id: timer.name.clone(),
+        doc,
+        expect: Some(version),
+    };
+    Ok((moved, write))
 }
 
 /// A span such as `2d3h`, `1h30m` or `45s`, the config's duration format.
@@ -301,7 +320,6 @@ impl Timers {
                             schedule,
                             version: doc.version,
                             retry_ms: 0,
-                            spent: false,
                         },
                     );
                 }
@@ -397,7 +415,6 @@ impl Timers {
                 schedule,
                 version,
                 retry_ms: 0,
-                spent: false,
             },
         );
         drop(state);
@@ -412,7 +429,6 @@ impl Timers {
     pub(crate) async fn cancel(&self, name: &str, reason: Option<&str>) -> Result<String, String> {
         let mut state = self.loaded().await?;
         if let Some(entry) = state.timers.get(name)
-            && !entry.spent
             && let Some(reference) = entry.timer.message.clone()
             && let Some((relay, room, message)) = super::owner::cited(&reference)
         {
@@ -493,13 +509,9 @@ impl Timers {
                 }
                 _ => out.push_str("once"),
             }
-            if e.spent {
-                out.push_str(", fired; its record is being removed");
-            } else {
-                let _ = write!(out, ", next {}", when(t.due_ms));
-                if t.due_ms > now {
-                    let _ = write!(out, " (in {})", span(t.due_ms - now));
-                }
+            let _ = write!(out, ", next {}", when(t.due_ms));
+            if t.due_ms > now {
+                let _ = write!(out, " (in {})", span(t.due_ms - now));
             }
             let _ = write!(out, ", fired {} time(s)", t.fired);
             if let Some(message) = &t.message {
@@ -517,8 +529,8 @@ impl Timers {
         Ok(out.trim_end().to_string())
     }
 
-    /// Fires every timer due at `now` and retries the removal of spent ones; returns how long to
-    /// sleep until the next is due, at most [`SLEEP_MAX`], or `None` when no timer is kept.
+    /// Fires every timer due at `now`; returns how long to sleep until the next is due, at most
+    /// [`SLEEP_MAX`], or `None` when no timer is kept.
     async fn fire_due(&self, now: i64) -> Option<Duration> {
         let started = now_ms();
         let mut state = match self.loaded().await {
@@ -553,30 +565,6 @@ impl Timers {
             })
     }
 
-    /// Removes a fired one-shot timer's record: `false` once it is gone, `true` (kept, spent, tried
-    /// again a minute later) when the removal failed.
-    async fn remove_spent(&self, entry: &mut Entry, now: i64) -> bool {
-        let removed = self
-            .store
-            .coord(CoordWrite::Delete {
-                kind: TIMER.into(),
-                id: entry.timer.name.clone(),
-            })
-            .await;
-        match removed {
-            Ok(_) => false,
-            Err(e) => {
-                log::warn(
-                    "fired timer not removed; tried again in a minute",
-                    &[("timer", &entry.timer.name), ("error", &e)],
-                );
-                entry.spent = true;
-                entry.retry_ms = now + RETRY_MS;
-                true
-            }
-        }
-    }
-
     /// Restarts the retention of the message `timer` answers: `true` while that message can still
     /// be answered, `false` when it names none or the message is gone, `Err` when the store failed.
     async fn keep_message(&self, timer: &Timer) -> Result<bool, String> {
@@ -596,13 +584,9 @@ impl Timers {
         }
     }
 
-    /// Fires one due timer: the event first, then the timer moves on to its next occurrence (kept,
-    /// `true`) or is removed (`false`). A failed event is tried again a minute later; a spent timer
-    /// only has its removal tried again.
+    /// Fires one due timer: the event commits together with the timer's move to its next occurrence
+    /// (kept, `true`) or its removal (`false`). A fire that failed is tried again a minute later.
     async fn fire(&self, entry: &mut Entry, now: i64) -> bool {
-        if entry.spent {
-            return self.remove_spent(entry, now).await;
-        }
         let timer = &entry.timer;
         // The message it answers is kept answerable from now, as it was while the timer waited:
         // before the event, so a timer whose message could not be kept fires a minute later
@@ -660,49 +644,45 @@ impl Timers {
                 },
             );
         emit.body = Some(timer.text.clone());
-        if let Err(e) = self.jobs.hub_event(emit).await {
-            log::warn(
-                "timer not fired; tried again in a minute",
-                &[("timer", &timer.name), ("error", &e)],
-            );
-            entry.retry_ms = now + RETRY_MS;
-            return true;
-        }
-        let name = timer.name.clone();
-        entry.timer.fired = entry.timer.fired.saturating_add(1);
-        entry.retry_ms = 0;
-        let Some(next) = next else {
-            return self.remove_spent(entry, now).await;
+        let fired = match moved_on(timer, entry.version, next) {
+            Ok((moved, write)) => self
+                .jobs
+                .hub_event_with(emit, write)
+                .await
+                .map(|done| (moved, done))
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e),
         };
-        entry.timer.due_ms = next;
-        let doc = match serde_json::to_string(&entry.timer) {
-            Ok(doc) => doc,
+        let (moved, done) = match fired {
+            Ok(done) => done,
             Err(e) => {
-                log::warn("timer not kept", &[("timer", &name), ("error", &e)]);
+                log::warn(
+                    "timer not fired; tried again in a minute",
+                    &[("timer", &timer.name), ("error", &e)],
+                );
+                entry.retry_ms = now + RETRY_MS;
                 return true;
             }
         };
-        match self
-            .store
-            .coord(CoordWrite::Put {
-                kind: TIMER.into(),
-                id: name.clone(),
-                doc,
-                expect: Some(entry.version),
-            })
-            .await
-        {
-            Ok(CoordDone::Saved(version)) => entry.version = version,
-            Ok(_) => log::warn(
-                "timer changed in the store meanwhile; this run keeps its own",
-                &[("timer", &name)],
-            ),
-            Err(e) => log::warn(
-                "timer's next time not kept; it fires again after a restart",
-                &[("timer", &name), ("error", &e)],
-            ),
+        #[cfg(debug_assertions)]
+        crate::sys::fault::point("timer_after_fire");
+        match done {
+            CoordDone::Saved(version) => {
+                entry.timer = moved;
+                entry.version = version;
+                entry.retry_ms = 0;
+                true
+            }
+            CoordDone::Done => false,
+            CoordDone::Moved => {
+                // Nothing fired: the stored timer is no longer the one this run read.
+                log::warn(
+                    "timer changed in the store meanwhile; not fired by this run",
+                    &[("timer", &moved.name)],
+                );
+                false
+            }
         }
-        true
     }
 
     /// Fires timers as they come due until the hub stops.

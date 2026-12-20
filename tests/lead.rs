@@ -540,6 +540,59 @@ fn request_id_sends_commit_before_the_write() {
     assert!(hub.stop().success());
 }
 
+/// How many `timer.fired` events the hub recorded, and how many timers it still keeps.
+fn timer_rows(hub: &TestHub) -> (i64, i64) {
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let count = |sql: &str| db.query_row(sql, [], |r| r.get(0)).unwrap();
+    (
+        count("SELECT COUNT(*) FROM events WHERE kind = 'timer.fired'"),
+        count("SELECT COUNT(*) FROM coord WHERE kind = 'timer'"),
+    )
+}
+
+/// A one-shot timer's event and the removal of its record commit together: a hub that stops the
+/// moment the timer fired does not fire it again after the restart.
+#[test]
+fn a_timer_that_fired_before_a_crash_does_not_fire_again() {
+    let mut hub = TestHub::new("");
+    let omp = hub.install_fake("omp");
+    hub.fixture("omp", "rpc", Some(""));
+    hub.fixture("omp", "turns", Some(""));
+    let work = hub.root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    hub.write_config(&format!(
+        "[omp]\npath = \"{}\"\n[cataly]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
+        omp.display(),
+        work.display()
+    ));
+    hub.env
+        .push(("CATALY_FAULT".into(), PathBuf::from("timer_after_fire")));
+    hub.start();
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    let (said, error) = lead.tool(&serde_json::json!({ "op": "timer.set", "name": "once",
+        "text": "check once", "at": "1s" }));
+    assert!(!error, "{said}");
+    assert!(
+        !hub.wait_exit(Duration::from_secs(20)).success(),
+        "the hub stops where the timer fired"
+    );
+    drop(lead);
+    assert_eq!(timer_rows(&hub).0, 1);
+    hub.env.retain(|(key, _)| key != "CATALY_FAULT");
+    hub.start();
+    live(&hub, &Value::Null);
+    // A timer still kept fires on the restored hub's first pass and is then removed.
+    hub.until(Duration::from_secs(20), || {
+        (timer_rows(&hub).1 == 0).then_some(())
+    });
+    assert_eq!(timer_rows(&hub), (1, 0), "fired once");
+    assert!(hub.stop().success());
+}
+
 /// The hub works from the real location of its state directory. On macOS `/tmp` and `/var/folders`
 /// sit behind a symlink into `/private`; a transcript path recorded through that symlink differs
 /// from its real location, the exact-resume check refused it, and the lead started a fresh session
