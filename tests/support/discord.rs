@@ -31,11 +31,11 @@ pub const GUILD: &str = "500000000000000003";
 /// The user who owns the fake application.
 pub const APP_OWNER: &str = "500000000000000004";
 
-/// The stock OMP fixture answers "ok"; its effective effort can vary by version.
-pub fn expected_reply(lead: &Value) -> String {
+/// The stock OMP fixture uses fake/primary; the effective effort can vary by version.
+pub fn expected_reply(lead: &Value, text: &str) -> String {
     match lead["session"]["thinking"].as_str() {
-        Some(level) => format!("ok\n-# lead · `fake/primary` · {level}"),
-        None => "ok".into(),
+        Some(level) => format!("{text}\n-# lead · `fake/primary` · {level}"),
+        None => text.into(),
     }
 }
 

@@ -117,7 +117,7 @@ fn configuring_chat_drains_three_waiting_discord_messages() {
     let status = settled(&hub);
     assert_eq!(status["counts"]["owed_settled"], 3, "{status}");
     let chat = hub.json(&["chat", "status", "--json"]);
-    assert_eq!(answers[0].body["content"], expected_reply(&chat));
+    assert_eq!(answers[0].body["content"], expected_reply(&chat, "ok"));
     let file = chat["session"]["session_file"].as_str().unwrap();
     let transcript = std::fs::read_to_string(file).unwrap();
     for text in texts {
@@ -157,7 +157,7 @@ fn discord_requests_against_stock_omp() {
     assert_eq!(hub.json(&["chat", "status", "--json"])["notes"], 1);
     let mut id = 800_000_000_000_000_100u64;
     let wakes = 40;
-    let expected = expected_reply(&hub.json(&["chat", "status", "--json"]));
+    let expected = expected_reply(&hub.json(&["chat", "status", "--json"]), "ok");
     for n in 0..wakes {
         id += 1;
         fake.say(FakeDiscord::message(CH, id, OWNER, &format!("hello {n}")));
@@ -448,7 +448,7 @@ fn ask_tool_answered_from_discord() {
             .find(|c| reference(c) == Some(source.to_string()))
     });
     let lead = hub.json(&["chat", "status", "--json"]);
-    assert_eq!(answer.body["content"], expected_reply(&lead));
+    assert_eq!(answer.body["content"], expected_reply(&lead, "ok"));
     assert!(
         lead["session"]["dialogs"].as_array().unwrap().is_empty(),
         "{lead}"

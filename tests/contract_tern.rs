@@ -766,7 +766,7 @@ fn tern_dialogs_in_stock_omp() {
     let lead = settled(&hub);
     assert_eq!(
         answer.body["content"],
-        support::discord::expected_reply(&lead)
+        support::discord::expected_reply(&lead, "ok")
     );
     assert!(
         model
