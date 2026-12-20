@@ -26,6 +26,8 @@ const MAX_CONNECTIONS: usize = 64;
 const IDLE: Duration = Duration::from_secs(60);
 /// A follower that does not take a line within this time is dropped.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Keep reusable bodies through short scheduling delays, not a blocked socket.
+const BODY_REUSE_GRACE: Duration = Duration::from_millis(8);
 /// Combine only frames already in hand, never wait for another event to fill a write.
 const FOLLOW_WRITE_BYTES: usize = 8 * 1024;
 
@@ -151,14 +153,35 @@ pub(super) async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> Line {
 }
 
 async fn send<W: AsyncWrite + Unpin>(writer: &mut W, response: &Response) -> bool {
-    send_lines(writer, response.to_line().as_bytes()).await
+    send_lines(writer, response.to_line().as_bytes(), None).await
 }
 
-async fn send_lines(writer: &mut (impl AsyncWrite + Unpin), mut lines: &[u8]) -> bool {
-    let mut deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
+async fn send_lines(
+    writer: &mut (impl AsyncWrite + Unpin),
+    mut lines: &[u8],
+    spare: Option<&mut Vec<String>>,
+) -> bool {
+    let start = tokio::time::Instant::now();
+    let mut deadline = start + WRITE_TIMEOUT;
+    let mut spare = spare.filter(|bodies| !bodies.is_empty());
     loop {
-        let Ok(Ok(n)) = tokio::time::timeout_at(deadline, writer.write(lines)).await else {
-            return false;
+        let wake = if spare.is_some() {
+            start + BODY_REUSE_GRACE
+        } else {
+            deadline
+        };
+        let n = match tokio::time::timeout_at(wake, writer.write(lines)).await {
+            Ok(Ok(n)) => n,
+            Err(_) => {
+                let Some(bodies) = spare.take() else {
+                    return false;
+                };
+                // Only the encoded bytes still matter. A cancelled write consumed
+                // nothing; keep the unsent suffix and the original line deadline.
+                bodies.clear();
+                continue;
+            }
+            Ok(Err(_)) => return false,
         };
         if n == 0 {
             return false;
@@ -554,13 +577,13 @@ async fn emit(
         }
         lines.push(b'\n');
         if (flush_first && i == 0) || lines.len() >= FOLLOW_WRITE_BYTES {
-            if !send_lines(writer, lines).await {
+            if !send_lines(writer, lines, Some(&mut buffers.bodies)).await {
                 return false;
             }
             lines.clear();
         }
     }
-    let sent = lines.is_empty() || send_lines(writer, lines).await;
+    let sent = lines.is_empty() || send_lines(writer, lines, Some(&mut buffers.bodies)).await;
     // An unusually large escaped frame must not set the allocation for
     // the rest of a long replay.
     if lines.capacity() as u64 > crate::jobs::event::BODY_INLINE_MAX {
@@ -726,6 +749,33 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_stalled_follow_write_releases_bodies_and_resumes_at_the_unsent_byte() {
+        use tokio::io::AsyncReadExt;
+
+        let event = EventRecord {
+            body: Some("한\n".repeat(4096)),
+            ..follow_event(8)
+        };
+        let expected = Response::item(7, serde_json::to_value(&event).unwrap()).to_line();
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        let mut buffers = ReplayBuffers::default();
+        let mut received = Vec::new();
+        let send = async {
+            let sent = emit(&mut writer, &mut buffers, 7, [event], true).await;
+            drop(writer);
+            sent
+        };
+        let drain = async {
+            tokio::time::sleep(WRITE_TIMEOUT / 2).await;
+            reader.read_to_end(&mut received).await.unwrap();
+        };
+        let (completed, ()) = tokio::join!(send, drain);
+        assert!(completed);
+        assert_eq!(received, expected.as_bytes());
+        assert_eq!(buffers.bodies, Vec::<String>::new());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_stalled_follower_does_not_wait_for_a_queued_read_after_timeout() {
         let readers = Semaphore::new(0);
         let (mut writer, _reader) = tokio::io::duplex(1);
@@ -747,7 +797,13 @@ mod tests {
 
         let (mut writer, mut reader) = tokio::io::duplex(1);
         let start = tokio::time::Instant::now();
-        let events = vec![follow_event(1), follow_event(2)];
+        let events = vec![
+            EventRecord {
+                body: Some("x".repeat(60 * 1024)),
+                ..follow_event(1)
+            },
+            follow_event(2),
+        ];
         let send =
             async move { emit(&mut writer, &mut ReplayBuffers::default(), 7, events, true).await };
         let stall = async {
