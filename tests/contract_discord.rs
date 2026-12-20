@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use support::contract::{enabled, installed_omp};
-use support::discord::{FakeDiscord, Gw};
+use support::discord::{FakeDiscord, Gw, expected_reply};
 use support::model::{FakeModel, models_yml};
 use support::{TestHub, toml_path};
 
@@ -114,10 +114,10 @@ fn configuring_chat_drains_three_waiting_discord_messages() {
     assert!(hub.cli(&["config", "reload"]).status.success());
     let answers = fake.wait_creates(1, WAIT);
     assert_eq!(reference(&answers[0]), Some((first + 2).to_string()));
-    assert_eq!(answers[0].body["content"], "ok");
     let status = settled(&hub);
     assert_eq!(status["counts"]["owed_settled"], 3, "{status}");
     let chat = hub.json(&["chat", "status", "--json"]);
+    assert_eq!(answers[0].body["content"], expected_reply(&chat));
     let file = chat["session"]["session_file"].as_str().unwrap();
     let transcript = std::fs::read_to_string(file).unwrap();
     for text in texts {
@@ -157,12 +157,13 @@ fn discord_requests_against_stock_omp() {
     assert_eq!(hub.json(&["chat", "status", "--json"])["notes"], 1);
     let mut id = 800_000_000_000_000_100u64;
     let wakes = 40;
+    let expected = expected_reply(&hub.json(&["chat", "status", "--json"]));
     for n in 0..wakes {
         id += 1;
         fake.say(FakeDiscord::message(CH, id, OWNER, &format!("hello {n}")));
         let created = fake.wait_creates(n + 1, WAIT);
         assert_eq!(reference(&created[n]), Some(id.to_string()));
-        assert_eq!(created[n].body["content"], "ok");
+        assert_eq!(created[n].body["content"], expected);
         settled(&hub);
         if n == 0 {
             let inbox = hub.json(&["chat", "inbox", "--json"]);
@@ -446,8 +447,8 @@ fn ask_tool_answered_from_discord() {
             .into_iter()
             .find(|c| reference(c) == Some(source.to_string()))
     });
-    assert_eq!(answer.body["content"], "ok");
     let lead = hub.json(&["chat", "status", "--json"]);
+    assert_eq!(answer.body["content"], expected_reply(&lead));
     assert!(
         lead["session"]["dialogs"].as_array().unwrap().is_empty(),
         "{lead}"

@@ -1,8 +1,11 @@
 //! The release notice (IR-21, IR-22; req. 36-39; owner decision 12): once a day the hub reads
 //! GitHub's latest stable release and tells the owner, once per version, when it is newer than this
-//! binary. It never downloads, installs or restarts anything by itself; `cataly update` does that
-//! when the owner runs it or asks the lead, whose `update.install` starts it (`hub::updater`). A
-//! version the owner rolled back from is never announced again. With the check off
+//! binary. Without `[update] auto` it never downloads, installs or restarts anything; `cataly
+//! update` does that when the owner runs it or asks the lead, whose `update.install` starts it
+//! (`hub::updater`).
+//! With `[update] auto` on, each check that finds such a release starts that same update and the
+//! notice says so. A busy lane defers the attempt to the next check. A rollback or a failed
+//! switch leaves that version for manual installation only. With the check off
 //! no request is made. The notice, and the message after the hub first runs an updated or rolled
 //! back version, go to `[update] destinations`, else to the owner's home room through the normal
 //! outgoing path; they are never work for the lead.
@@ -38,6 +41,11 @@ const LOOK: Duration = Duration::from_secs(30);
 /// The sessions the hub brought back at start; `None` while it is still bringing them back. A
 /// lead still recovering is said as such, never as final.
 pub(crate) type ResumedView = Arc<dyn Fn() -> Option<Resumed> + Send + Sync>;
+/// Starts `cataly update` for this release version (`hub::updater::auto`); an error says why not.
+pub(crate) type AutoStart = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+/// The start of the update log's first line for an update `[update] auto` started; the version
+/// follows.
+pub(crate) const AUTO_HEAD: &str = "update started by [update] auto for ";
 
 /// How long the message after an update waits for the sessions to come back.
 const RESUME_WAIT: Duration = Duration::from_mins(1);
@@ -61,6 +69,7 @@ pub(crate) async fn run(
     jobs: Jobs,
     layout: Option<Layout>,
     resumed: ResumedView,
+    auto: AutoStart,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let started = Instant::now();
@@ -70,6 +79,7 @@ pub(crate) async fn run(
     let mut memory = load(&jobs).await?;
     let mut watched = BTreeSet::new();
     let mut pending = None;
+    let mut initial = None;
     if let Some(previous) = changed(&mut memory, layout.as_ref()) {
         // Unsaved when the hub stops meanwhile, so the next start says it.
         let Some(sessions) = settle(&jobs, &resumed, &mut watched, RESUME_WAIT, &mut stop).await
@@ -78,18 +88,12 @@ pub(crate) async fn run(
         };
         let config = Arc::clone(&jobs.ctx().config.borrow());
         let text = sessions_text(config.hub.language, sessions.as_ref(), false);
-        if let Some(event) = updated(&previous, &text, &config) {
-            jobs.ctx()
-                .stream
-                .append(vec![event])
-                .await
-                .map_err(|e| e.to_string())?;
-        }
+        initial = updated(&previous, &text, &config);
         if !sessions.as_ref().is_some_and(Resumed::settled) {
             pending = Some(previous);
         }
     }
-    save(&jobs, memory).await?;
+    save_notice(&jobs, memory, initial).await?;
     if pending.is_some() {
         let Some(sessions) = settle(&jobs, &resumed, &mut watched, FINAL_WAIT, &mut stop).await
         else {
@@ -104,8 +108,16 @@ pub(crate) async fn run(
             .map_err(|e| e.to_string())?;
     }
     let silenced_file = layout.map(|l| l.silenced());
+    let mut seen_bytes = None;
     loop {
-        post_outcome(&jobs, &mut outcome_log).await?;
+        // This handle is append-only. A new attempt replaces the path, not the open file.
+        if let Some(file) = &outcome_log {
+            let bytes = file.metadata().ok().map(|m| m.len());
+            if bytes.is_none() || bytes != seen_bytes {
+                post_outcome(&jobs, &mut outcome_log).await?;
+                seen_bytes = bytes;
+            }
+        }
         let config = Arc::clone(&jobs.ctx().config.borrow());
         let mut memory = load(&jobs).await?;
         let last = memory
@@ -132,75 +144,110 @@ pub(crate) async fn run(
         }
         memory.transition(SUBJECT, "last_check_ms", &now_ms().to_string());
         let api = config.update.api()?;
+        drop(config);
         let fetched = tokio::select! {
             r = release::fetch_release(&api, None) => r,
             _ = stop.changed() => return Ok(()),
         };
-        let notice = match fetched {
-            Ok(Some(latest)) => notice(
-                &mut memory,
-                &latest,
-                silenced(silenced_file.as_ref()).as_ref(),
-                &config,
-            ),
-            Ok(None) => None,
-            Err(e) => {
-                log::warn("release check failed", &[("error", &e)]);
-                None
+        // A reload can revoke consent or change the source during the HTTP request.
+        let config = jobs.ctx().config();
+        if !config.update.check || config.update.api()? != api {
+            continue;
+        }
+        let latest = match fetched {
+            Ok(Some(latest)) if !manual_only(&memory, &latest.version) => latest,
+            other => {
+                if let Err(e) = other {
+                    log::warn("release check failed", &[("error", &e)]);
+                }
+                save_notice(&jobs, memory, None).await?;
+                continue;
             }
         };
-        if let Some(notice) = notice {
-            jobs.ctx()
-                .stream
-                .append(vec![notice])
-                .await
-                .map_err(|e| e.to_string())?;
+        let silenced = silenced(silenced_file.as_ref());
+        let event = notice(&mut memory, &latest, silenced.as_ref(), &config);
+        save_notice(&jobs, memory, event).await?;
+        if let Some(version) = install(&latest, silenced.as_ref(), &config) {
+            start_auto(&jobs, &config, &stop, &auto, &version).await;
         }
-        save(&jobs, memory).await?;
+    }
+}
+
+async fn start_auto(
+    jobs: &Jobs,
+    checked: &Config,
+    stop: &watch::Receiver<bool>,
+    auto: &AutoStart,
+    version: &str,
+) {
+    // Keep the permission through the synchronous start, not across any await.
+    let start = {
+        let applied = jobs.ctx().config.borrow();
+        if *stop.borrow()
+            || !applied.update.check
+            || !applied.update.auto
+            || applied.update.api_base != checked.update.api_base
+        {
+            return;
+        }
+        auto(version)
+    };
+    if let Err(e) = start {
+        report_auto(jobs, version, &e).await;
+    }
+}
+
+/// Refusal to start and failure before stopping the hub use the same route as the notice.
+pub(crate) async fn report_auto(jobs: &Jobs, latest: &str, result: &str) {
+    let config = jobs.ctx().config();
+    let kind = EventKind::UpdateAuto;
+    let emit = Emit::new(kind, Severity::Warning, false, "hub")
+        .with("latest", latest)
+        .with("result", result);
+    let event = post(emit, &kind.owner_wording(config.hub.language), &config);
+    if let Err(e) = jobs.ctx().stream.append(vec![event]).await {
+        log::warn("automatic update result not recorded", &[("error", &e)]);
     }
 }
 
 /// Send the old updater's failure through the existing post-update route and notice memory.
 async fn post_outcome(jobs: &Jobs, log: &mut Option<std::fs::File>) -> Result<(), String> {
-    let Some((message, result)) = log.as_mut().and_then(stopped_outcome) else {
+    let Some((emit, key)) = log.as_mut().and_then(stopped_outcome) else {
         return Ok(());
     };
     let mut memory = load(jobs).await?;
-    if memory.transition(HUB, "outcome", &format!("{message}\n{result}")) {
-        let config = Arc::clone(&jobs.ctx().config.borrow());
-        let kind = EventKind::OwnerOp;
-        let emit = Emit::new(kind, Severity::Warning, false, "hub")
-            .with("op", "update.install")
-            .with("message", message)
-            .with("result", result);
-        jobs.ctx()
-            .stream
-            .append(vec![post(
-                emit,
-                &kind.owner_wording(config.hub.language),
-                &config,
-            )])
-            .await
-            .map_err(|e| e.to_string())?;
-        save(jobs, memory).await?;
+    // A failed switch has already interrupted the sessions. Do not repeat it every day.
+    if emit.kind == EventKind::UpdateAuto
+        && let Some((_, version)) = emit.values.iter().find(|(name, _)| *name == "latest")
+    {
+        memory.transition(version, "manual_only", "yes");
     }
+    let notice = memory.transition(HUB, "outcome", &key).then(|| {
+        let config = jobs.ctx().config();
+        let kind = emit.kind;
+        post(emit, &kind.owner_wording(config.hub.language), &config)
+    });
+    save_notice(jobs, memory, notice).await?;
     *log = None;
     Ok(())
 }
 
-/// A switch-back or attention outcome from the previous hub's owner-requested update. Read only
+/// A switch-back or attention outcome from the previous hub's owner-requested or `[update] auto`
+/// update, as the event to post and its memory key. Read only
 /// the header and a bounded tail, never a package manager's entire download log. These are the
 /// existing CLI outcome prefixes (`cli::install::Say`), in either language; a partial last line
 /// is not an outcome yet. The normal release-task tick also catches a result appended after start.
-fn stopped_outcome(file: &mut std::fs::File) -> Option<(String, String)> {
+fn stopped_outcome(file: &mut std::fs::File) -> Option<(Emit, String)> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     file.seek(SeekFrom::Start(0)).ok()?;
     let mut head = [0; 1024];
     let count = file.read(&mut head).ok()?;
     let head = String::from_utf8_lossy(head.get(..count)?);
-    let (message, _) = head
-        .strip_prefix("update started on the owner's message ")?
-        .split_once(": ")?;
+    let (owner, started) = match head.strip_prefix("update started on the owner's message ") {
+        Some(rest) => (true, rest),
+        None => (false, head.strip_prefix(AUTO_HEAD)?),
+    };
+    let (message, _) = started.split_once(": ")?;
     let len = file.metadata().ok()?.len();
     file.seek(SeekFrom::Start(len.saturating_sub(64 * 1024)))
         .ok()?;
@@ -213,7 +260,17 @@ fn stopped_outcome(file: &mut std::fs::File) -> Option<(String, String)> {
         outcome,
         "switched back" | "needs attention" | "되돌림" | "확인 필요"
     )
-    .then(|| (message.to_string(), result.to_string()))
+    .then(|| {
+        let emit = if owner {
+            Emit::new(EventKind::OwnerOp, Severity::Warning, false, "hub")
+                .with("op", "update.install")
+                .with("message", message)
+        } else {
+            Emit::new(EventKind::UpdateAuto, Severity::Warning, false, "hub")
+                .with("latest", message)
+        };
+        (emit.with("result", result), format!("{message}\n{result}"))
+    })
 }
 
 async fn load(jobs: &Jobs) -> Result<Memory, String> {
@@ -226,16 +283,26 @@ async fn load(jobs: &Jobs) -> Result<Memory, String> {
     Ok(Memory::new(JOB, false, rows))
 }
 
-async fn save(jobs: &Jobs, memory: Memory) -> Result<(), String> {
+/// Persist the once-only decision with its notice, before waking the router.
+async fn save_notice(jobs: &Jobs, memory: Memory, notice: Option<NewEvent>) -> Result<(), String> {
+    let memory = memory.into_writes();
+    if memory.is_empty() && notice.is_none() {
+        return Ok(());
+    }
     jobs.ctx()
-        .store
+        .stream
         .apply(Apply {
-            memory: memory.into_writes(),
+            memory,
+            events: notice.into_iter().collect(),
             ..Apply::default()
         })
         .await
         .map(drop)
         .map_err(|e| e.to_string())
+}
+
+fn manual_only(memory: &Memory, version: &Version) -> bool {
+    memory.get(&version.to_string(), "manual_only").is_some()
 }
 
 /// The version the owner rolled back from, if any.
@@ -256,6 +323,12 @@ fn changed(memory: &mut Memory, layout: Option<&Layout>) -> Option<String> {
         let l = layout.filter(|l| l.current_version().as_deref() == Some(latest))?;
         Some(crate::sys::install::role(l, "previous")?.version)
     })?;
+    // Package-manager downgrades do not pass through `cataly rollback`.
+    if let (Some(old), Some(current)) = (Version::parse(&previous), Version::parse(latest))
+        && old > current
+    {
+        memory.transition(&previous, "manual_only", "yes");
+    }
     (previous != latest).then_some(previous)
 }
 
@@ -554,6 +627,21 @@ fn not_running(korean: bool, resumed: &Resumed) -> String {
     }
 }
 
+/// This binary's version when `latest` is a newer stable release, not the silenced one.
+fn newer(latest: &Release, silenced: Option<&Version>) -> Option<Version> {
+    let installed = Version::parse(release::VERSION)?;
+    let version = &latest.version;
+    (version.stable() && *version > installed && silenced != Some(version)).then_some(installed)
+}
+
+/// With `[update] auto`, the version to install now: every check while `latest` is [`newer`], so
+/// an update held by a busy lane or failed is tried again at the next check.
+fn install(latest: &Release, silenced: Option<&Version>, config: &Config) -> Option<String> {
+    newer(latest, silenced)
+        .filter(|_| config.update.auto)
+        .map(|_| latest.version.to_string())
+}
+
 /// The notice for `latest`, once per version, never for a silenced one or an older one (IR req. 37).
 fn notice(
     memory: &mut Memory,
@@ -561,11 +649,8 @@ fn notice(
     silenced: Option<&Version>,
     config: &Config,
 ) -> Option<NewEvent> {
-    let installed = Version::parse(release::VERSION)?;
+    let installed = newer(latest, silenced)?;
     let version = &latest.version;
-    if !version.stable() || *version <= installed || silenced == Some(version) {
-        return None;
-    }
     let template = config
         .update
         .template(config.hub.language)
@@ -878,11 +963,218 @@ mod tests {
         let (ctx, _stop, _dir) = crate::jobs::tests::ctx_with(&cfg, "update-off");
         let jobs = Jobs { ctx };
         let (stop_tx, stop_rx) = watch::channel(false);
-        let task = tokio::spawn(run(jobs, None, Arc::new(|| None), stop_rx));
+        let task = tokio::spawn(run(jobs, None, Arc::new(|| None), no_auto(), stop_rx));
         let accepted = tokio::time::timeout(Duration::from_millis(2500), listener.accept()).await;
         assert!(accepted.is_err(), "a request was made");
         stop_tx.send(true).unwrap();
         task.await.unwrap().unwrap();
+    }
+
+    fn no_auto() -> AutoStart {
+        Arc::new(|latest| panic!("no automatic update was expected, got {latest}"))
+    }
+
+    /// Off, a newer release is only announced. On, the notice says it installs (once) and every
+    /// check while the release is newer installs it, so a held update is tried again. A version the
+    /// owner rolled back from, an older one and a prerelease are never installed.
+    #[test]
+    fn auto_installs_newer_releases_but_never_a_rolled_back_one() {
+        let off = config::parse("[hub]\nlanguage = \"en\"\n").unwrap();
+        let on = config::parse(
+            "[hub]\nlanguage = \"en\"\n[update]\nauto = true\ntemplate = \"say update: {latest}\"\n",
+        )
+        .unwrap();
+        let latest = release("v99.0.0");
+        let mut memory = Memory::new(JOB, false, Vec::new());
+        let only = notice(&mut memory, &latest, None, &off).unwrap();
+        assert!(
+            only.text
+                .starts_with("A new version is out, Master. Say \"update\"")
+        );
+        assert_eq!(install(&latest, None, &off), None, "off installs nothing");
+        let mut memory = Memory::new(JOB, false, Vec::new());
+        let line = notice(&mut memory, &latest, None, &on).unwrap();
+        assert!(
+            line.text
+                .starts_with("A new version is out, Master. Installing it now;"),
+            "{}",
+            line.text
+        );
+        assert_eq!(install(&latest, None, &on).as_deref(), Some("99.0.0"));
+        assert!(
+            notice(&mut memory, &latest, None, &on).is_none(),
+            "one line"
+        );
+        assert_eq!(
+            install(&latest, None, &on).as_deref(),
+            Some("99.0.0"),
+            "retry"
+        );
+        let rolled_back = Version::parse("99.0.0").unwrap();
+        assert_eq!(install(&latest, Some(&rolled_back), &on), None);
+        let mut memory = Memory::new(JOB, false, Vec::new());
+        assert!(notice(&mut memory, &latest, Some(&rolled_back), &on).is_none());
+        for other in ["v0.0.1", "v99.0.0-rc.1"] {
+            assert_eq!(install(&release(other), None, &on), None, "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_starts_the_update_once_for_a_found_release() {
+        auto_check(false).await;
+    }
+
+    #[tokio::test]
+    async fn disabling_auto_during_the_check_only_announces_the_release() {
+        auto_check(true).await;
+    }
+
+    async fn auto_check(disable_during_fetch: bool) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let assets: Vec<_> = [
+            release::SUMS.to_string(),
+            release::SIGNATURE.to_string(),
+            release::binary_asset("99.0.0"),
+            release::extension_asset("99.0.0"),
+        ]
+        .into_iter()
+        .map(
+            |name| serde_json::json!({ "name": name, "browser_download_url": "https://x.invalid" }),
+        )
+        .collect();
+        let body = serde_json::json!([{ "tag_name": "v99.0.0", "assets": assets }]).to_string();
+        let cfg = format!(
+            "{DISCORD}[update]\nauto = true\nfirst_after = \"1s\"\napi_base = \"http://127.0.0.1:{port}\"\n"
+        );
+        let (ctx, _stop, _dir) = crate::jobs::tests::ctx_with(&cfg, "update-auto");
+        let config_tx = ctx.config_tx.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (mut request, mut buf) = (Vec::new(), [0; 1024]);
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0, "the request ended early");
+                request.extend_from_slice(&buf[..n]);
+            }
+            if disable_during_fetch {
+                let changed = cfg.replace("auto = true", "auto = false");
+                config_tx.send_replace(Arc::new(config::parse(&changed).unwrap()));
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let auto: AutoStart = Arc::new(move |latest| {
+            started_tx.send(latest.to_string()).unwrap();
+            Ok(())
+        });
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let jobs = Jobs {
+            ctx: Arc::clone(&ctx),
+        };
+        let task = tokio::spawn(run(jobs.clone(), None, Arc::new(|| None), auto, stop_rx));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            if disable_during_fetch {
+                while load(&jobs).await.unwrap().get(SUBJECT, "announced") != Some("99.0.0") {
+                    tokio::task::yield_now().await;
+                }
+            } else {
+                assert_eq!(started.recv().await.as_deref(), Some("99.0.0"));
+            }
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+        stop_tx.send(true).unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            started.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected),
+            "started once"
+        );
+        let events = ctx.store.read(|r| r.events_after(0, 100)).await.unwrap();
+        let lines: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "update.available")
+            .collect();
+        assert_eq!(lines.len(), 1, "{events:?}");
+        assert!(
+            lines[0].text.contains("바로 설치합니다") != disable_during_fetch,
+            "{}",
+            lines[0].text
+        );
+    }
+
+    #[tokio::test]
+    async fn automatic_updates_retry_busy_sessions_but_not_failed_switches_or_downgrades() {
+        let (ctx, _stop, _dir) = crate::jobs::tests::ctx_with(
+            "[destinations.phone]\nkind = \"command\"\nargv = [\"true\"]\n\
+             [update]\nauto = true\ndestinations = [\"phone\"]\n",
+            "update-auto-hold",
+        );
+        let jobs = crate::jobs::tests::jobs_of(&ctx);
+        let busy: AutoStart = Arc::new(|_| Err("busy: a voice call is under way".into()));
+        start_auto(&jobs, &ctx.config(), &ctx.shutdown, &busy, "99.0.0").await;
+        let target = release("v99.0.0").version;
+        assert!(!manual_only(&load(&jobs).await.unwrap(), &target));
+        std::fs::write(
+            &ctx.update_log,
+            format!(
+                "{AUTO_HEAD}99.0.0: cataly update --tag v99.0.0\ncataly: switched back: failed\n"
+            ),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let mut log = Some(std::fs::File::open(&ctx.update_log).unwrap());
+            post_outcome(&jobs, &mut log).await.unwrap();
+            assert!(manual_only(&load(&jobs).await.unwrap(), &target));
+        }
+        let events = ctx.store.read(|r| r.events_after(0, 10)).await.unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| e.kind == "update.auto"));
+        let pending = ctx.store.read(|r| r.waiting_deliveries(10)).await.unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(pending.iter().all(|d| d.destination == "phone"));
+
+        let mut memory = load(&jobs).await.unwrap();
+        memory.transition(HUB, "version", "98.0.0");
+        assert_eq!(changed(&mut memory, None).as_deref(), Some("98.0.0"));
+        assert!(manual_only(&memory, &release("v98.0.0").version));
+        assert!(!manual_only(&memory, &release("v100.0.0").version));
+    }
+
+    /// A switch-back after an `auto` update is told as that update, not as an owner's request.
+    #[test]
+    fn an_auto_updates_switch_back_is_told_as_the_auto_update() {
+        let dir = crate::sys::fs::tests::scratch("update-auto-outcome");
+        let path = dir.join("update.log");
+        std::fs::write(
+            &path,
+            format!(
+                "{AUTO_HEAD}99.0.0: cataly update\ncataly: switched back: the new hub did not start\n"
+            ),
+        )
+        .unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let (emit, key) = stopped_outcome(&mut file).unwrap();
+        assert_eq!(emit.kind, EventKind::UpdateAuto);
+        assert_eq!(
+            emit.values,
+            [
+                ("latest", "99.0.0".to_string()),
+                (
+                    "result",
+                    "switched back: the new hub did not start".to_string()
+                )
+            ]
+        );
+        assert_eq!(key, "99.0.0\nswitched back: the new hub did not start");
     }
 
     /// An update can finish only after its replacement hub answers. Even without a version
@@ -923,6 +1215,7 @@ mod tests {
                     },
                     None,
                     Arc::new(|| Some(Resumed::default())),
+                    no_auto(),
                     rx,
                 ));
                 for _ in 0..100 {
@@ -1006,6 +1299,7 @@ mod tests {
             },
             None,
             view,
+            no_auto(),
             stop_rx,
         ));
         // The paused clock may advance thousands of times during a real SQLite write.
@@ -1110,6 +1404,7 @@ mod tests {
                     },
                     None,
                     view,
+                    no_auto(),
                     stop_rx,
                 ));
                 // The paused clock jumps ahead while the job waits on the store's real I/O, so a

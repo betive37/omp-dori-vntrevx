@@ -2657,9 +2657,9 @@ fn a_turn_without_a_report_posts_its_last_words_once() {
     open(
         &hub,
         "t-2",
-        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
+        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work, "model": "fake/primary:low" }),
     );
-    let first = "Read ~/notes.txt; the tests come next.";
+    let first = "Read ~/notes.txt; the tests come next.\n-# lane · `fake/primary` · low";
     hub.until(WAIT, || {
         thread_posts(&fake).iter().any(|p| p == first).then_some(())
     });
@@ -2706,7 +2706,7 @@ fn a_turn_without_a_report_posts_its_last_words_once() {
     hub.until(WAIT, || {
         thread_posts(&fake)
             .iter()
-            .any(|p| p == "Docs updated.")
+            .any(|p| p == "Docs updated.\n-# lane · `fake/primary` · low")
             .then_some(())
     });
     hub.until(WAIT, || {
@@ -2714,15 +2714,50 @@ fn a_turn_without_a_report_posts_its_last_words_once() {
         (reports[0]["relay"] == "posted").then_some(())
     });
     let all = thread_posts(&fake);
-    assert!(!all.iter().any(|p| p == "The tests pass."), "{all:?}");
+    assert!(
+        !all.iter().any(|p| p.starts_with("The tests pass.")),
+        "{all:?}"
+    );
     assert_eq!(
         all.iter()
-            .filter(|p| *p == "작업 세션 소식: tests pass")
+            .filter(|p| *p == "작업 세션 소식: tests pass\n-# lane · `fake/primary` · low")
             .count(),
         1,
         "{all:?}"
     );
     assert_eq!(all.iter().filter(|p| *p == first).count(), 1, "{all:?}");
+    hub.stop();
+}
+
+/// Filling the thread message must not create a second post just for model metadata.
+#[test]
+fn a_full_lane_report_stays_one_post_without_a_footer() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) = thread_lane(&fake);
+    open(
+        &hub,
+        "t-2",
+        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work, "model": "fake/primary:low" }),
+    );
+    let rec = record(&hub, "t-2");
+    let (mut bridge, _) = hello(&hub, &rec);
+    let prefix = "작업 세션 소식: ";
+    let text = "가".repeat(2000 - prefix.encode_utf16().count());
+    let reply = bridge.lane_tool(
+        "r1",
+        &rec["session_id"],
+        json!({ "op": "report", "text": text }),
+    );
+    assert_eq!(reply["error"], false, "{reply}");
+    hub.until(WAIT, || {
+        let reports = lane(&hub, "reports", &json!({ "key": "t-2" })).unwrap();
+        (reports[0]["relay"] == "posted").then_some(())
+    });
+    let reports: Vec<_> = thread_posts(&fake)
+        .into_iter()
+        .filter(|p| p.starts_with(prefix) || p.starts_with('가') || p.starts_with("-# lane"))
+        .collect();
+    assert_eq!(reports, [format!("{prefix}{text}")]);
     hub.stop();
 }
 

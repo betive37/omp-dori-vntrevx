@@ -584,9 +584,17 @@ pub(crate) async fn fetch_release(
             .await
             .map_err(|why| format!("GitHub: {why}"))?;
         match response.status {
-            200..=299 => parsed
-                .await
-                .map_err(|e| format!("release reader failed: {e}"))?,
+            200..=299 => {
+                let found = parsed
+                    .await
+                    .map_err(|e| format!("release reader failed: {e}"))??;
+                if let (Some(requested), Some(release)) = (tag, &found)
+                    && requested != release.tag
+                {
+                    return Err(format!("expected {requested}, got {}", release.tag));
+                }
+                Ok(found)
+            }
             404 => Ok(None),
             429 => {
                 let wait = response.retry_after().map_or(1, |d| d.as_secs());
@@ -941,6 +949,20 @@ mod tests {
         let found = fetch_release(&api, Some(tag)).await.unwrap().unwrap();
         assert_eq!(found.tag, tag);
         assert!(fetch_release(&api, Some(tag)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_exact_update_rejects_a_different_complete_release() {
+        let body = entry("v1.2.4", false, false, &full("1.2.4")).to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (api, _) = http::tests::canned(vec![response]).await;
+        assert!(matches!(
+            fetch_release(&api, Some("v1.2.3")).await,
+            Err(e) if e == "expected v1.2.3, got v1.2.4"
+        ));
     }
 
     #[tokio::test]

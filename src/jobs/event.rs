@@ -569,6 +569,13 @@ event_kinds! {
         &["latest", "sessions"],
         "After the update to {latest}: {sessions}",
     ),
+    /// An update requested by `[update] auto` did not install.
+    (
+        UpdateAuto,
+        "update.auto",
+        &["latest", "result"],
+        "The automatic update to {latest} did not install: {result}",
+    ),
     /// The lead ran an owner-bound op on the owner's message, or it ended later (plan §7).
     (
         OwnerOp,
@@ -621,6 +628,8 @@ impl EventKind {
         match (self, language) {
             (Self::OwnerOp, Language::Korean) => Template::parse(OWNER_OP_KOREAN, self)
                 .unwrap_or_else(|_| Template(vec![Part::Text(OWNER_OP_KOREAN.into())])),
+            (Self::UpdateAuto, Language::Korean) => Template::parse(UPDATE_AUTO_KOREAN, self)
+                .unwrap_or_else(|_| Template(vec![Part::Text(UPDATE_AUTO_KOREAN.into())])),
             _ => self.default_wording(),
         }
     }
@@ -628,6 +637,8 @@ impl EventKind {
 
 /// [`EventKind::OwnerOp`] for an owner whose language is Korean.
 const OWNER_OP_KOREAN: &str = "주인님 메시지 {message}에 따른 {op}: {result}";
+/// [`EventKind::UpdateAuto`] for an owner whose language is Korean.
+const UPDATE_AUTO_KOREAN: &str = "{latest} 자동 업데이트가 설치되지 않았습니다: {result}";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Part {

@@ -452,7 +452,7 @@ pub(super) async fn call(hub: &Hub, name: &str, params: Value) -> Result<String,
 /// order and runs again in place.
 async fn restart(hub: &Arc<Hub>, word: Word, follow_up: Option<&str>) -> Result<String, String> {
     hub.ending
-        .take(format!("a hub restart (asked in {})", word.tag()))?;
+        .take(format!("a hub restart (asked in {})", word.tag()), false)?;
     if let Err(e) = once(&hub.store, &word, "hub.restart").await {
         hub.ending.clear();
         return Err(e);
@@ -801,19 +801,28 @@ async fn child(argv: &[String]) -> Result<String, String> {
     }
 }
 
-/// The one waiting op that ends the hub, by what it is; a second is refused.
+/// The one waiting op that ends the hub: its description and whether it is unattended.
 #[derive(Default)]
-pub(crate) struct Ending(Mutex<Option<String>>);
+pub(crate) struct Ending(Mutex<Option<(String, bool)>>);
 
 impl Ending {
     /// Claims the slot for `what`, or says which op holds it.
-    pub(crate) fn take(&self, what: String) -> Result<(), String> {
+    pub(crate) fn take(&self, what: String, automatic: bool) -> Result<(), String> {
         let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(held) = &*slot {
+        if let Some((held, _)) = &*slot {
             return Err(format!("{held} is already under way; it runs once"));
         }
-        *slot = Some(what);
+        *slot = Some((what, automatic));
         Ok(())
+    }
+
+    #[cfg(feature = "voice")]
+    pub(super) fn automatic(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|(_, automatic)| *automatic)
     }
 
     /// Frees the slot once the op ended without ending the hub.
