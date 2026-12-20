@@ -569,12 +569,12 @@ event_kinds! {
         &["latest", "sessions"],
         "After the update to {latest}: {sessions}",
     ),
-    /// An update `[update] auto` started did not install; the next daily check tries again.
+    /// An update requested by `[update] auto` did not install.
     (
         UpdateAuto,
         "update.auto",
         &["latest", "result"],
-        "The automatic update to {latest} did not install; the next daily check tries again: {result}",
+        "The automatic update to {latest} did not install: {result}",
     ),
     /// The lead ran an owner-bound op on the owner's message, or it ended later (plan §7).
     (
@@ -638,8 +638,7 @@ impl EventKind {
 /// [`EventKind::OwnerOp`] for an owner whose language is Korean.
 const OWNER_OP_KOREAN: &str = "주인님 메시지 {message}에 따른 {op}: {result}";
 /// [`EventKind::UpdateAuto`] for an owner whose language is Korean.
-const UPDATE_AUTO_KOREAN: &str =
-    "{latest} 자동 업데이트가 설치되지 않았습니다. 다음 일일 확인 때 다시 시도합니다: {result}";
+const UPDATE_AUTO_KOREAN: &str = "{latest} 자동 업데이트가 설치되지 않았습니다: {result}";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Part {

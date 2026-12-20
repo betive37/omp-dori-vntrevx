@@ -1213,11 +1213,12 @@ hub on the new version; see the README). A build without a compiled-in release k
 release's signature with the public key in `CATALY_RELEASE_KEY` (64 hex digits). An update you ask
 Cataly for gets the hub's own value, so set it where the hub runs (for a service, in
 `secrets/service.env`).
-With `auto = true`, a check that finds such a release starts that same `cataly update` itself,
+With `auto = true`, a check that finds such a release starts `cataly update --tag` for that exact release,
 with the same signature check and the same wait of up to a minute for busy sessions, and the
-notice says it is installing instead (your `template` is not used for it). An update that does not
-go through, for example because a session stayed busy, is told to you and tried again at the next
-daily check. A version you rolled back from is never installed on its own. Remove `auto` before
+notice says it is installing instead (your `template` is not used for it). A busy session or voice
+call defers installation to the next daily check. If an update switches back or needs manual
+attention, that version is not retried automatically. The same applies after a downgrade.
+You can still request an update manually. Remove `auto` before
 rolling back to 0.2.30 or earlier, which rejects it as an unknown setting.
 After the hub first runs a different version than its previous run, it says once that it was
 updated (or rolled back) and which sessions it resumed; an ordinary restart says nothing. Both go

@@ -20,9 +20,7 @@ use serde_json::Value;
 use super::Hub;
 use super::owner::{self, CHILD_ENV};
 use crate::config::Language;
-use crate::jobs::event::{Emit, EventKind, Severity};
-use crate::jobs::update::AUTO_HEAD;
-use crate::log;
+use crate::jobs::update::{AUTO_HEAD, report_auto};
 use crate::sys::command::{self, Exit, KILL_GRACE, Output, PASS_ENV, Spec};
 use crate::sys::install::Layout;
 use crate::sys::release::RELEASE_KEY_ENV;
@@ -37,7 +35,7 @@ const LOG_TAIL: u64 = 4096;
 /// Accepts the update on the owner's word and starts it once the reply is posted.
 pub(crate) async fn install(hub: &Arc<Hub>, input: &Value) -> Result<String, String> {
     let word = owner::word(&hub.store, input).await?;
-    let (log, service) = claim(hub, format!("an update (asked in {})", word.tag()))?;
+    let (log, service) = claim(hub, format!("an update (asked in {})", word.tag()), false)?;
     owner::record(hub, "update.install", &word, "accepted", false).await;
     let said = format!(
         "update accepted on the owner's message {}. End this turn now: once your reply is posted \
@@ -55,7 +53,7 @@ pub(crate) async fn install(hub: &Arc<Hub>, input: &Value) -> Result<String, Str
                 word.tag(),
                 word.text
             );
-            run(&head, &log, service).await
+            run(&head, &log, service, None).await
         } else {
             Ended::NoReply
         };
@@ -68,29 +66,29 @@ pub(crate) async fn install(hub: &Arc<Hub>, input: &Value) -> Result<String, Str
 
 /// `[update] auto` (the release task): starts the same `cataly update` for `latest` on no owner
 /// message, at once, since no reply is owed. An update that ends while this hub still runs (held
-/// by a busy lane, a failure) is told to the owner as [`EventKind::UpdateAuto`].
+/// by a busy lane, a failure) is told to the owner through the configured update route.
 pub(crate) fn auto(hub: &Arc<Hub>, latest: &str) -> Result<(), String> {
-    let (log, service) = claim(hub, format!("an automatic update to {latest}"))?;
-    let head = format!("{AUTO_HEAD}{latest}: cataly update\n");
+    #[cfg(feature = "voice")]
+    if hub.voice.wind_down().is_some() {
+        return Err("busy: a voice call is under way".into());
+    }
+    let (log, service) = claim(hub, format!("an automatic update to {latest}"), true)?;
+    // Pin the checked release. A second "latest" lookup could select a rolled-back version.
+    let tag = format!("v{latest}");
+    let head = format!("{AUTO_HEAD}{latest}: cataly update --tag {tag}\n");
     let (hub, latest) = (Arc::clone(hub), latest.to_string());
     crate::sys::spawn_detached(async move {
-        let ended = run(&head, &log, service).await;
+        let ended = run(&head, &log, service, Some(&tag)).await;
         hub.ending.clear();
         let result = ended.words(hub.config().hub.language);
-        let emit = Emit::new(EventKind::UpdateAuto, Severity::Warning, false, "hub")
-            .with("latest", latest)
-            .with("result", result)
-            .for_owner();
-        if let Err(e) = hub.jobs.hub_event(emit).await {
-            log::warn("automatic update result not recorded", &[("error", &e)]);
-        }
+        report_auto(&hub.jobs, &latest, &result).await;
     });
     Ok(())
 }
 
 /// Refuses a second update or hub-ending op, claims the hub's ending, and gives the update's log
 /// and whether it runs as a unit of its own.
-fn claim(hub: &Hub, what: String) -> Result<(std::path::PathBuf, bool), String> {
+fn claim(hub: &Hub, what: String, automatic: bool) -> Result<(std::path::PathBuf, bool), String> {
     let layout = Layout::of_running().ok();
     if layout
         .as_ref()
@@ -98,7 +96,7 @@ fn claim(hub: &Hub, what: String) -> Result<(std::path::PathBuf, bool), String> 
     {
         return Err("an update or install is already running; it runs once".into());
     }
-    hub.ending.take(what)?;
+    hub.ending.take(what, automatic)?;
     // A Cataly user service stops the hub's own processes with it: the update gets a unit of its
     // own there. The marker, not the environment, says the hub is that service.
     let service =
@@ -164,7 +162,7 @@ impl Ended {
 
 /// Runs the update to its end after the log's first line `head`, and says how it ended; reached
 /// only while this hub still runs.
-async fn run(head: &str, log: &Path, service: bool) -> Ended {
+async fn run(head: &str, log: &Path, service: bool, tag: Option<&str>) -> Ended {
     #[cfg(unix)]
     let executable = crate::sys::install::running_exe();
     #[cfg(windows)]
@@ -178,9 +176,9 @@ async fn run(head: &str, log: &Path, service: bool) -> Ended {
     }
     let env = update_env(|k| std::env::var_os(k));
     let ended = if service {
-        systemd(&exe, log, &env).await
+        systemd(&exe, log, &env, tag).await
     } else {
-        plain(&exe, log, &env).await
+        plain(&exe, log, &env, tag).await
     };
     match ended {
         Ok(code) => Ended::KeptRunning(code, last_line(log)),
@@ -200,8 +198,18 @@ fn update_env(var: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, OsSt
         .collect()
 }
 
+fn update_args(tag: Option<&str>) -> impl Iterator<Item = &str> {
+    std::iter::once("update").chain(tag.into_iter().flat_map(|tag| ["--tag", tag]))
+}
+
 /// `systemd-run` for a unit of its own that appends to the log; `--wait` ends with its status.
-fn systemd_argv(exe: &Path, log: &Path, at_ms: i64, env: &[(&str, OsString)]) -> Vec<String> {
+fn systemd_argv(
+    exe: &Path,
+    log: &Path,
+    at_ms: i64,
+    env: &[(&str, OsString)],
+    tag: Option<&str>,
+) -> Vec<String> {
     let mut argv: Vec<String> = ["systemd-run", "--user", "--wait", "--collect", "--quiet"]
         .map(String::from)
         .into();
@@ -215,13 +223,18 @@ fn systemd_argv(exe: &Path, log: &Path, at_ms: i64, env: &[(&str, OsString)]) ->
         argv.push(format!("--setenv={name}={}", value.to_string_lossy()));
     }
     argv.push(exe.display().to_string());
-    argv.push("update".into());
+    argv.extend(update_args(tag).map(String::from));
     argv
 }
 
 /// The update as a transient user unit. Stopping the hub ends this `systemd-run`, not the unit.
-async fn systemd(exe: &Path, log: &Path, env: &[(&str, OsString)]) -> Result<i32, Ended> {
-    let argv = systemd_argv(exe, log, now_ms(), env);
+async fn systemd(
+    exe: &Path,
+    log: &Path,
+    env: &[(&str, OsString)],
+    tag: Option<&str>,
+) -> Result<i32, Ended> {
+    let argv = systemd_argv(exe, log, now_ms(), env, tag);
     let values: Vec<(&str, String)> = env
         .iter()
         .filter(|(name, _)| CHILD_ENV.contains(name))
@@ -257,7 +270,12 @@ async fn systemd(exe: &Path, log: &Path, env: &[(&str, OsString)]) -> Result<i32
 }
 
 /// The update in a process group of its own, so the hub's end does not end it.
-async fn plain(exe: &Path, log: &Path, env: &[(&str, OsString)]) -> Result<i32, Ended> {
+async fn plain(
+    exe: &Path,
+    log: &Path,
+    env: &[(&str, OsString)],
+    tag: Option<&str>,
+) -> Result<i32, Ended> {
     let open = || {
         std::fs::OpenOptions::new()
             .append(true)
@@ -265,7 +283,7 @@ async fn plain(exe: &Path, log: &Path, env: &[(&str, OsString)]) -> Result<i32, 
             .map_err(|e| Ended::NotStarted(format!("{}: {e}", log.display())))
     };
     let mut c = tokio::process::Command::new(exe);
-    c.arg("update")
+    c.args(update_args(tag))
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
@@ -323,6 +341,7 @@ mod tests {
             Path::new("/s/logs/update.log"),
             7,
             &env,
+            None,
         );
         assert_eq!(
             argv,
@@ -340,6 +359,18 @@ mod tests {
                 "update",
             ]
         );
+    }
+
+    #[test]
+    fn an_automatic_update_installs_only_the_checked_release() {
+        let argv = systemd_argv(
+            Path::new("/opt/cataly"),
+            Path::new("/s/u.log"),
+            7,
+            &[],
+            Some("v1.2.3"),
+        );
+        assert!(argv.ends_with(&["update".into(), "--tag".into(), "v1.2.3".into()]));
     }
 
     #[test]
@@ -361,14 +392,26 @@ mod tests {
         let names: Vec<&str> = env.iter().map(|(k, _)| *k).collect();
         assert_eq!(names, ["PATH", "XDG_STATE_HOME", RELEASE_KEY_ENV]);
         assert_eq!(env[2].1, key);
-        let argv = systemd_argv(Path::new("/opt/cataly"), Path::new("/s/u.log"), 7, &env);
+        let argv = systemd_argv(
+            Path::new("/opt/cataly"),
+            Path::new("/s/u.log"),
+            7,
+            &env,
+            None,
+        );
         let setenv = format!("--setenv={RELEASE_KEY_ENV}={key}");
         assert_eq!(argv.iter().filter(|a| **a == setenv).count(), 1);
         assert!(!argv.iter().any(|a| a.contains("OPENAI_API_KEY")));
 
         let env = update_env(with(&[("PATH", "/bin")]));
         assert_eq!(env, [("PATH", OsString::from("/bin"))]);
-        let argv = systemd_argv(Path::new("/opt/cataly"), Path::new("/s/u.log"), 7, &env);
+        let argv = systemd_argv(
+            Path::new("/opt/cataly"),
+            Path::new("/s/u.log"),
+            7,
+            &env,
+            None,
+        );
         assert!(!argv.iter().any(|a| a.contains(RELEASE_KEY_ENV)));
     }
 
