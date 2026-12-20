@@ -1291,13 +1291,16 @@ fn spawn_release_tasks(
 ) {
     let jobs = hub.jobs.clone();
     let stop = shutdown.clone();
+    let view = Arc::clone(hub);
+    let resumed: crate::jobs::update::ResumedView = Arc::new(move || view.resumed());
     let hub = Arc::clone(hub);
-    let resumed: crate::jobs::update::ResumedView = Arc::new(move || hub.resumed());
+    let auto: crate::jobs::update::AutoStart = Arc::new(move |latest| updater::auto(&hub, latest));
     supervisor.spawn("update", move || {
         crate::jobs::update::run(
             jobs.clone(),
             layout.clone(),
             Arc::clone(&resumed),
+            Arc::clone(&auto),
             stop.clone(),
         )
     });

@@ -13,6 +13,13 @@ const KOREAN: &str = "새로운 버전이 나왔습니다, 주인님! \"업데�
 /// The default notice in English.
 const ENGLISH: &str = "A new version is out, Master. Say \"update\" and I will install it.\n\
                        {current} -> {latest} {url}";
+/// The notice with `[update] auto` on, in Korean and English: the update starts with it.
+const AUTO_KOREAN: &str = "새로운 버전이 나와 바로 설치합니다, 주인님. \
+                           바쁜 세션이 있으면 다음 일일 확인 때 다시 시도합니다.\n\
+                           {current} -> {latest} {url}";
+const AUTO_ENGLISH: &str = "A new version is out, Master. Installing it now; \
+                            if sessions are busy, the next daily check tries again.\n\
+                            {current} -> {latest} {url}";
 /// After the hub first runs a newer version, in Korean and English; `{previous}`, `{latest}` and
 /// `{sessions}` (the sessions resumed, a sentence or nothing).
 const UPDATED_KOREAN: &str = "{latest} 버전으로 업데이트했습니다. 주인님, 감사합니다!\n\
@@ -29,6 +36,8 @@ const ROLLED_BACK_ENGLISH: &str = "Rolled back to {latest}.\n{previous} -> {late
 pub(crate) struct UpdateSettings {
     /// The daily check for a newer stable release; off means no request is ever made (IR req. 38).
     pub(crate) check: bool,
+    /// Install a newer stable release when the check finds it, instead of only announcing it.
+    pub(crate) auto: bool,
     /// Loopback-only test override of GitHub's API.
     pub(crate) api_base: Option<Base>,
     /// The first check after the hub starts (IR req. 36: 10 minutes).
@@ -45,6 +54,7 @@ impl Default for UpdateSettings {
     fn default() -> Self {
         Self {
             check: true,
+            auto: false,
             api_base: None,
             first_after: Duration::from_mins(10),
             template: None,
@@ -63,12 +73,16 @@ impl UpdateSettings {
         }
     }
 
-    /// The notice wording: the owner's, else the default in the owner's language.
+    /// The notice wording: with `auto` the default saying it installs, else the owner's, else the
+    /// default, in the owner's language.
     pub(crate) fn template(&self, language: Language) -> Result<Template, String> {
-        let text = self.template.as_deref().unwrap_or(match language {
-            Language::Korean => KOREAN,
-            Language::English => ENGLISH,
-        });
+        let text = match (self.auto, self.template.as_deref(), language) {
+            (true, _, Language::Korean) => AUTO_KOREAN,
+            (true, _, Language::English) => AUTO_ENGLISH,
+            (false, Some(own), _) => own,
+            (false, None, Language::Korean) => KOREAN,
+            (false, None, Language::English) => ENGLISH,
+        };
         Template::parse(text, EventKind::UpdateAvailable)
     }
 
@@ -97,6 +111,7 @@ pub(super) fn parse(
 ) {
     if let Some(mut u) = root.table(errors, "update") {
         update.check = u.bool(errors, "check").unwrap_or(true);
+        update.auto = u.bool(errors, "auto").unwrap_or(false);
         if let Some(base) = u.string(errors, "api_base") {
             match Base::parse(base) {
                 Ok(b) if b.is_loopback() => update.api_base = Some(b),
@@ -154,6 +169,14 @@ mod tests {
     fn update_settings() {
         let c = config::parse("").unwrap();
         assert!(c.update.check);
+        assert!(!c.update.auto, "auto is opt-in");
+        assert!(
+            config::parse("[update]\nauto = true\n")
+                .unwrap()
+                .update
+                .auto
+        );
+        assert!(config::parse("[update]\nauto = \"yes\"\n").is_err());
         assert_eq!(c.update.first_after.as_secs(), 600);
         let c = config::parse(
             "[update]\ncheck = false\nfirst_after = \"2s\"\napi_base = \"http://127.0.0.1:9\"\n",
