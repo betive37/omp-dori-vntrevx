@@ -20,6 +20,11 @@ const SINCE_TIME: &str = "WHERE at_ms >= ?1 ORDER BY id LIMIT ?2";
 // IDs from the covering time index, then fetch the limited page in stream order.
 const SPARSE_TIME: &str = "WHERE id IN (SELECT id FROM events WHERE at_ms >= ?1 \
      ORDER BY +id LIMIT ?2) ORDER BY id";
+// The oldest matching ID comes from the covering time index (unary + again, so SQLite scans
+// matching entries rather than walking the table). Every match has an ID at or above it, so
+// reapplying the time filter from there selects exactly the matches, in any clock order.
+const SEEK_TIME: &str = "WHERE id >= (SELECT MIN(+id) FROM events INDEXED BY events_at \
+     WHERE at_ms >= ?1) AND at_ms >= ?1 ORDER BY id LIMIT ?2";
 
 // The states are disjoint. Merge the two ordered partial indexes with one page limit,
 // rather than walking past every settled destination in the primary key.
@@ -216,8 +221,10 @@ impl Reads {
         event_batch(stmt.query([after])?, budget, first)
     }
 
-    /// Stream by ID if there are few old rows to skip, the head is dense, or the result is
-    /// too large to sort cheaply. Neither plan assumes timestamps increase with ID.
+    /// Stream by ID if there are few old rows to skip or the head is dense. Sort IDs if the
+    /// result is small. A large result is scanned by ID if matches are dense an eighth of the
+    /// way into the IDs, else read from its oldest matching ID. No plan assumes timestamps
+    /// increase with ID; the probe picks only the cost, never which rows match.
     fn since_time<T>(
         &self,
         at_ms: i64,
@@ -230,11 +237,19 @@ impl Reads {
              WHEN NOT EXISTS(SELECT 1 FROM events WHERE at_ms < ?1 LIMIT 1 OFFSET 127) THEN 1 \
              WHEN (SELECT sum(at_ms >= ?1) FROM \
              (SELECT at_ms FROM events ORDER BY id LIMIT 8)) >= 4 THEN 1 \
-             ELSE EXISTS(SELECT 1 FROM events WHERE at_ms >= ?1 LIMIT 1 OFFSET 2048) END",
+             WHEN NOT EXISTS(SELECT 1 FROM events WHERE at_ms >= ?1 LIMIT 1 OFFSET 2048) THEN 0 \
+             WHEN (SELECT sum(at_ms >= ?1) FROM (SELECT at_ms FROM events WHERE id >= \
+             (SELECT MIN(id) FROM events) + ((SELECT MAX(id) FROM events) - \
+             (SELECT MIN(id) FROM events)) / 8 ORDER BY id LIMIT 8)) >= 4 THEN 1 \
+             ELSE 2 END",
         )?;
         // Keep the probe row active so the selected query sees the same snapshot.
         probe.query_row([at_ms], |row| {
-            read(if row.get(0)? { SINCE_TIME } else { SPARSE_TIME })
+            read(match row.get::<_, i64>(0)? {
+                0 => SPARSE_TIME,
+                1 => SINCE_TIME,
+                _ => SEEK_TIME,
+            })
         })
     }
 
@@ -538,8 +553,147 @@ impl Reads {
 
 #[cfg(test)]
 mod event_tests {
-    use super::{Connection, Reads};
-    use crate::store::{StoreError, schema};
+    use super::{Connection, Reads, SEEK_TIME, SINCE_TIME, SPARSE_TIME};
+    use crate::store::{EventRecord, StoreError, schema};
+    use rusqlite::params;
+
+    /// `n` events with holes between IDs. The newest `matching` have tied, unordered times
+    /// from 10 to 12; the rest have times below 10, also out of order.
+    fn late(n: i64, matching: i64) -> Vec<(i64, i64)> {
+        (1..=n)
+            .map(|i| {
+                (
+                    3 * i + i / 7,
+                    if i > n - matching { 10 + i % 3 } else { i % 5 },
+                )
+            })
+            .collect()
+    }
+
+    fn insert(db: &mut Connection, rows: &[(i64, i64)]) -> Result<(), StoreError> {
+        let tx = db.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO events (id, at_ms, job, subject, kind, severity, text, body, urgent, dry)
+                 VALUES (?1, ?2, 'j', 'j', 'run.done', 'info', 'event '||?1, 'body '||?1, 0, ?1 % 2)",
+            )?;
+            for &(id, at_ms) in rows {
+                stmt.execute(params![id, at_ms])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every stored event in ID order, as a page reads it.
+    fn ordered(reads: &Reads) -> Result<Vec<EventRecord>, StoreError> {
+        let mut all = reads.events_after(i64::MIN, u32::MAX)?;
+        for event in &mut all {
+            event.fields = None;
+        }
+        Ok(all)
+    }
+
+    #[test]
+    fn every_since_plan_matches_an_ordered_reference() -> Result<(), StoreError> {
+        let dir = crate::sys::fs::tests::scratch("since-plans");
+        let mut early = late(8192, 2049);
+        // One isolated early ID with the newest clock defeats the sample, not the result.
+        early[19].1 = 100;
+        let mut eighth = late(8192, 0);
+        for row in &mut eighth[1000..] {
+            row.1 = 10 + row.0 % 3;
+        }
+        // Expected plan at 10: 2,048 matches still sort; the 2,049th seeks unless the IDs an
+        // eighth of the way in already match.
+        let fixtures = [
+            (late(8192, 2047), SPARSE_TIME),
+            (late(8192, 2048), SPARSE_TIME),
+            (late(8192, 2049), SEEK_TIME),
+            (late(8192, 2050), SEEK_TIME),
+            (early, SEEK_TIME),
+            (eighth, SINCE_TIME),
+        ];
+        for (rows, plan) in fixtures {
+            let mut db = Connection::open_in_memory()?;
+            schema::migrate(&mut db, &dir.join("backup"))?;
+            insert(&mut db, &rows)?;
+            let reads = Reads(db);
+            assert_eq!(reads.since_time(10, |s| Ok(s.to_owned()))?, plan);
+            let all = ordered(&reads)?;
+            // 13 and 101 match nothing; 0 matches everything.
+            for since in [0, 10, 11, 12, 13, 100, 101] {
+                let matches = all.iter().filter(|e| e.at_ms >= since);
+                for limit in [0, 1, 20, 2049] {
+                    let expected = matches.clone().take(limit as usize);
+                    // The probe chooses only the cost: each selection returns the same rows.
+                    for selection in [SINCE_TIME, SPARSE_TIME, SEEK_TIME] {
+                        let (page, more) =
+                            reads.selected_page(selection, Some(since), limit, |_| true)?;
+                        assert!(page.iter().eq(expected.clone()), "{selection} at {since}");
+                        assert_eq!(more, None);
+                    }
+                    let (page, more) = reads.event_page(None, Some(since), limit, |_| true)?;
+                    assert!(page.iter().eq(expected.clone()));
+                    assert_eq!(more, None);
+                    let summaries = reads.event_summaries_since(since, limit)?;
+                    assert!(
+                        summaries
+                            .iter()
+                            .map(|e| (e.at_ms, &e.kind, &e.severity, &e.text))
+                            .eq(expected.map(|e| (e.at_ms, &e.kind, &e.severity, &e.text)))
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_seek_keeps_its_snapshot_across_a_prune_and_resumes_after_the_cut() -> Result<(), StoreError>
+    {
+        let dir = crate::sys::fs::tests::scratch("since-seek-snapshot");
+        let path = dir.join("cataly.db");
+        let mut writer = Connection::open(&path)?;
+        writer.pragma_update(None, "journal_mode", "WAL")?;
+        schema::migrate(&mut writer, &dir.join("backup"))?;
+        insert(&mut writer, &late(4096, 2049))?;
+        let reads = Reads(Connection::open(&path)?);
+        assert_eq!(reads.since_time(10, |s| Ok(s.to_owned()))?, SEEK_TIME);
+        let before = ordered(&reads)?;
+        let matches: Vec<_> = before.iter().filter(|e| e.at_ms >= 10).collect();
+        let pruned = matches[1].id;
+        let mut seen = 0;
+        let (page, more) = reads.event_page(None, Some(10), 20, |_| {
+            if seen == 0 {
+                writer
+                    .execute("DELETE FROM events WHERE id = ?1", [pruned])
+                    .unwrap();
+                writer
+                    .execute_batch(
+                        "INSERT INTO events (id, at_ms, job, subject, kind, severity, text, urgent, dry)
+                         VALUES (100000, 11, 'j', 'j', 'run.done', 'info', 'new', 0, 0)",
+                    )
+                    .unwrap();
+            }
+            seen += 1;
+            seen <= 3
+        })?;
+        // The page still holds the pruned row and stops at the first event that did not fit.
+        assert!(page.iter().eq(matches[..3].iter().copied()));
+        assert_eq!(more, Some(matches[2].id));
+        // An explicit ID supersedes the time filter, so the next page resumes by ID alone.
+        let (next, _) = reads.event_page(more, Some(10), 1, |_| true)?;
+        let after = before.iter().find(|e| e.id > matches[2].id).map(|e| e.id);
+        assert_eq!(next.first().map(|e| e.id), after);
+        // A fresh read sees the prune and the newer row.
+        let now = ordered(&reads)?;
+        let (fresh, _) = reads.event_page(None, Some(10), 2049, |_| true)?;
+        assert!(fresh.iter().eq(now.iter().filter(|e| e.at_ms >= 10)));
+        assert!(fresh.iter().all(|e| e.id != pruned));
+        assert_eq!(fresh.last().map(|e| e.id), Some(100_000));
+        Ok(())
+    }
 
     #[test]
     fn since_pages_and_digests_limit_in_id_order() -> Result<(), StoreError> {

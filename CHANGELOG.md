@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `cataly events --since` and the away digest no longer slow down sharply
+  once more than 2,048 events match and most of the history is older. They
+  start from the oldest matching event instead of reading every older one.
+
 ## 0.2.30 (2026-12-19)
 
 - `cataly check`, `cataly update`, update notices and the installers no longer
