@@ -5,6 +5,7 @@ CMAKE_POLICY_VERSION_MINIMUM = "3.5"
 # The store uses none of these parts of the bundled SQLite (full-text search, R-trees, SOUNDEX, the
 # `dbstat` table and STAT4 statistics, which only `ANALYZE` fills): building without them makes
 # the binary about 0.5 MB smaller. libsqlite3-sys passes `-U` flags to the compiler after its own.
+# The writer and readers use private caches over WAL and never load external extensions.
 # Start each connection with eight pages and a smaller lookaside arena. Both can fall
 # back to ordinary allocations; the writer and reader cache limits are unchanged.
-LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_SOUNDEX -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_STAT4 -DSQLITE_DEFAULT_PCACHE_INITSZ=8 -DSQLITE_DEFAULT_LOOKASIDE=640,40"
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_SOUNDEX -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_STAT4 -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_DEFAULT_PCACHE_INITSZ=8 -DSQLITE_DEFAULT_LOOKASIDE=640,40"

@@ -171,6 +171,6 @@ opt-level = "z"
 # Cargo 1.100 does not inherit the top-level strip setting in this package override.
 strip = "symbols"
 
-# Size-optimize the bundled SQLite C code without changing its features or durability settings.
+# Use -Oz on Clang; cc keeps -Os on GCC and /O1 on MSVC.
 [profile.release.package.libsqlite3-sys]
-opt-level = "s"
+opt-level = "z"

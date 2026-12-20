@@ -29,31 +29,18 @@ type Json = Record<string, unknown>;
 /** The published setting handles are optional on older stock hosts. Capture their session
  * scope from an OMP lifecycle hook, not from a later socket callback with no session scope. */
 async function keywordSettings(ctx: Ctx): Promise<((id: string) => boolean) | undefined> {
-	try {
-		const [{ lookup }, { findScopedSettings }] = await Promise.all([
-			import("@oh-my-pi/pi-coding-agent/config/registry"),
-			import("@oh-my-pi/pi-coding-agent/config/settings"),
-		]);
-		const scope = findScopedSettings(ctx.cwd);
-		if (scope) return id => safe(() => lookup(`magicKeywords.${id}`)?.get(scope)) === true;
-	} catch { /* No settings proof; ordinary work and extension commands still work. */ }
+	const [registry, settings] = await Promise.all([
+		import("@oh-my-pi/pi-coding-agent/config/registry"),
+		import("@oh-my-pi/pi-coding-agent/config/settings"),
+	]).catch(() => []);
+	const scope = safe(() => settings?.findScopedSettings(ctx.cwd));
+	if (scope) return id => safe(() => registry?.lookup(`magicKeywords.${id}`)?.get(scope)) === true;
 }
 
 /** One stream connection. A rejected frame closes the wire and returns false. */
 export interface Wire { write(line: string): void | false; flush?(): Promise<void>; close(): void }
 
 export interface Deps { env: Record<string, string | undefined>; connect: typeof unixConnect; uid(): number }
-
-/** The same bounded UTF-8 framing for a Unix socket or a Windows native pipe helper. */
-function lineReader(onLine: (line: string) => void, close: () => void): (chunk: Uint8Array) => void {
-	const utf8 = new TextDecoder(); let buf = ""; // Streaming keeps a split character until its last byte.
-	return chunk => {
-		buf += utf8.decode(chunk, { stream: true });
-		if (buf.length > LINE_MAX * 2) return close();
-		const lines = buf.split("\n"); buf = lines.pop()!;
-		for (const line of lines) if (line.trim()) onLine(line);
-	};
-}
 
 /** Keep every short write's UTF-8 suffix ahead of later frames. Bound a stalled peer to
  * one in-flight line plus the offline budget; overflow closes rather than splicing frames. */
@@ -70,7 +57,14 @@ function frameWriter(writeBytes: (bytes: Buffer) => number, onLine: (line: strin
 		}
 		drained?.resolve(); drained = undefined;
 	};
-	return { close, drain, read: lineReader(line => { if (!closed) onLine(line); }, close),
+	const utf8 = new TextDecoder(); let buf = ""; // Streaming keeps a split character until its last byte.
+	return { close, drain,
+		read(chunk: Uint8Array) {
+			buf += utf8.decode(chunk, { stream: true });
+			if (buf.length > LINE_MAX * 2) return close();
+			const lines = buf.split("\n"); buf = lines.pop()!;
+			for (const line of lines) if (!closed && line.trim()) onLine(line);
+		},
 		get closed() { return closed; }, flush: () => out.length ? (drained ??= Promise.withResolvers<void>()).promise : Promise.resolve(),
 		write(line: string): void | false {
 			if (closed) return false;
@@ -164,26 +158,6 @@ function upstreamOf(model: Model | undefined): string | undefined {
 }
 
 const lastThinking = (ctx: Ctx) => safe(() => ctx.sessionManager.getEntries().findLast(entry => entry.type === "thinking_level_change"));
-
-/** Reuse the first block. When joining, keep only the preview plus one unit to detect truncation.
- * Final answers skip leading empty blocks; general previews keep every separator. */
-function previewParts(parts: Json[], final: boolean): string {
-	let first: string | undefined, blocks: string[] | undefined, length = 0;
-	for (const b of parts) {
-		if (b?.type !== "text" || typeof b.text !== "string" || (final && b.phase === "commentary")) continue;
-		if (first === undefined) {
-			if (final && !b.text) continue;
-			first = b.text;
-			length = first.length;
-		} else {
-			const next = b.text.slice(0, TEXT_CUT - length);
-			(blocks ??= [first]).push(next);
-			length += 1 + next.length;
-		}
-		if (length > TEXT_CUT) break;
-	}
-	return blocks?.join("\n") ?? first ?? "";
-}
 
 /** Agent registry IDs of this realm's accepted sessions and subagents, with the session the hub knows. */
 const owners = new Map<string, string>();
@@ -626,8 +600,7 @@ export class Bridge {
 		const out = c.mode === "steer" && idle ? { refused: "no running turn to steer" } : { sent: true };
 		if (c.mode !== "steer") await this.pi.sendMessage({ customType: DELIVERY, content: text, display: true, details: { delivery: id } }, { triggerTurn: true, deliverAs: "followUp" });
 		else if (!idle) await this.pi.sendUserMessage(text, { deliverAs: "steer" });
-		this.delivered.set(id, { key, out });
-		if (this.delivered.size > IDS_KEPT) this.delivered.delete(this.delivered.keys().next().value ?? "");
+		if (this.delivered.set(id, { key, out }).size > IDS_KEPT) this.delivered.delete(this.delivered.keys().next().value ?? "");
 		return out;
 	}
 
@@ -692,7 +665,15 @@ export class Bridge {
 			? nonblank.test(content)
 			: !parts.some(b => b?.type === "toolCall" || b?.type === "tool_use" || b?.type === "toolUse")
 				&& parts.some(b => b?.type === "text" && b.phase !== "commentary" && typeof b.text === "string" && nonblank.test(b.text)));
-		const prefix = typeof content === "string" ? content : previewParts(parts, Boolean(final_answer));
+		// Keep one unit beyond the cut, charging one newline between blocks. Only answers omit leading empty blocks.
+		let room = TEXT_CUT + 1, first: string | undefined, blocks: string[] | undefined;
+		for (const b of parts) {
+			if (b?.type !== "text" || typeof b.text !== "string" || (final_answer && (b.phase === "commentary" || (!b.text && !first)))) continue;
+			if (first === undefined) first = b.text;
+			else (blocks ??= [first]).push(b.text.length > room ? b.text.slice(0, room) : b.text);
+			if ((room -= b.text.length + 1) < 0) break;
+		}
+		const prefix = typeof content === "string" ? content : blocks?.join("\n") ?? first ?? "";
 		// Each UTF-16 unit costs at most three UTF-8 bytes. Only longer previews need a scalar-safe cut.
 		// The encoder's scratch bytes are never read; only its count of whole input units is used.
 		const read = prefix.length * 3 <= TEXT_CUT ? prefix.length
@@ -708,13 +689,10 @@ export class Bridge {
 		if (!this.main(ctx)) return;
 		const call = String(e.toolCallId ?? ""), job = ((result as Json | undefined)?.details as Json | undefined)?.async as Json | undefined;
 		if (kind === "tool_job_end" && (!this.jobs.has(call) || !job || job.state === "running")) return;
-		if (job?.state === "running") {
-			this.jobs.add(call);
-			if (this.jobs.size > JOBS_KEPT) this.jobs.delete(this.jobs.values().next().value ?? "");
-		} else this.jobs.delete(call);
-		const fields = kind === "tool_execution_start" ? { tool: String(e.toolName ?? ""), cwd: ctx.cwd }
-			: { tool: e.toolName, error, job: job?.jobId, state: job?.state };
-		this.event(kind, { call, ...fields });
+		if (job?.state !== "running") this.jobs.delete(call);
+		else if (this.jobs.add(call).size > JOBS_KEPT) this.jobs.delete(this.jobs.values().next().value ?? "");
+		this.event(kind, kind === "tool_execution_start" ? { call, tool: String(e.toolName ?? ""), cwd: ctx.cwd }
+			: { call, tool: e.toolName, error, job: job?.jobId, state: job?.state });
 	}
 
 	/** Forward the hub's tool call; the hub owns its validation and effects. Without its answer in time, or when the turn

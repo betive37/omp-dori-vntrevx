@@ -498,15 +498,15 @@ fn fields_card(
     form: &Form,
     mut text: String,
 ) -> Option<(Kind, String, Vec<String>, Option<usize>)> {
-    let hidden = form
-        .fields
-        .iter()
-        .filter(|f| f.kind == FieldKind::Hidden)
-        .map(|f| (f.name.clone(), Value::String(f.value.clone())))
-        .collect();
     let editable = form.editable();
     if editable.is_empty() {
         return None;
+    }
+    let mut hidden = serde_json::Map::new();
+    for field in &form.fields {
+        if field.kind == FieldKind::Hidden {
+            hidden.insert(field.name.clone(), Value::String(field.value.clone()));
+        }
     }
     let _ = write!(text, "\n{}", neutral(&form.text));
     if let [field] = editable[..] {

@@ -1278,24 +1278,19 @@ pub(crate) async fn set_images(
     let mut set = serde_json::Map::new();
     let mut done = Vec::new();
     for is_app in [false, true] {
-        let group: Vec<&Image<'_>> = images
-            .iter()
-            .filter(|i| (i.field == APP_ICON) == is_app)
-            .collect();
-        let Some(first) = group.first() else {
+        let group = images.iter().filter(|i| (i.field == APP_ICON) == is_app);
+        let Some(first) = group.clone().next() else {
             continue;
         };
-        let body: serde_json::Map<String, Value> = group
-            .iter()
-            .map(|i| {
-                let data = format!(
-                    "data:{};base64,{}",
-                    i.mime,
-                    crate::sys::base64::encode(i.bytes)
-                );
-                (i.field.to_string(), Value::String(data))
-            })
-            .collect();
+        let mut body = serde_json::Map::new();
+        for image in group.clone() {
+            let data = format!(
+                "data:{};base64,{}",
+                image.mime,
+                crate::sys::base64::encode(image.bytes)
+            );
+            body.insert(image.field.into(), Value::String(data));
+        }
         let answer = if is_app {
             rest.set_application(Value::Object(body)).await
         } else {
@@ -1314,7 +1309,7 @@ pub(crate) async fn set_images(
                 });
             }
         }
-        done.extend(group.iter().map(|i| i.field));
+        done.extend(group.map(|i| i.field));
     }
     record_images(state_dir, me, images, &set, &done, chosen).map_err(Stopped::Record)
 }

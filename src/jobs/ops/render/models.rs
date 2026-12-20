@@ -85,11 +85,11 @@ fn select_row(custom_id: &str, placeholder: &str, options: &[Value]) -> Value {
 }
 
 fn message(content: &str, components: &[Value]) -> Map<String, Value> {
-    Map::from_iter([
-        ("content".into(), json!(content)),
-        ("components".into(), json!(components)),
-        ("allowed_mentions".into(), json!({"parse": []})),
-    ])
+    let mut data = Map::new();
+    data.insert("content".into(), content.into());
+    data.insert("components".into(), json!(components));
+    data.insert("allowed_mentions".into(), json!({"parse": []}));
+    data
 }
 
 /// One page of live sessions as Discord message data. Page numbers in button IDs are zero-based.

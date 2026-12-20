@@ -910,16 +910,20 @@ impl Link {
         timeout: Duration,
         workspace: Option<&super::WorkspaceIdentity>,
     ) -> Result<Finished, String> {
-        let env: HashMap<&str, &str> = env.iter().copied().collect();
-        let mut params = serde_json::Map::from_iter([
-            ("argv".into(), json!(argv)),
-            ("cwd".into(), json!(cwd)),
-            ("env".into(), json!(env)),
-            (
-                "timeout_ms".into(),
-                json!(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
-            ),
-        ]);
+        let mut vars = serde_json::Map::new();
+        for &(key, value) in env {
+            vars.insert(key.into(), value.into());
+        }
+        let mut params = serde_json::Map::new();
+        params.insert("argv".into(), json!(argv));
+        params.insert("cwd".into(), json!(cwd));
+        params.insert("env".into(), Value::Object(vars));
+        params.insert(
+            "timeout_ms".into(),
+            u64::try_from(timeout.as_millis())
+                .unwrap_or(u64::MAX)
+                .into(),
+        );
         if let Some(identity) = workspace {
             if !self.hello.empty_workspace {
                 return Err("worker does not support empty workspaces".into());
