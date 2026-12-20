@@ -2729,6 +2729,38 @@ fn a_turn_without_a_report_posts_its_last_words_once() {
     hub.stop();
 }
 
+/// Filling the thread message must not create a second post just for model metadata.
+#[test]
+fn a_full_lane_report_stays_one_post_without_a_footer() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) = thread_lane(&fake);
+    open(
+        &hub,
+        "t-2",
+        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work, "model": "fake/primary:low" }),
+    );
+    let rec = record(&hub, "t-2");
+    let (mut bridge, _) = hello(&hub, &rec);
+    let prefix = "작업 세션 소식: ";
+    let text = "가".repeat(2000 - prefix.encode_utf16().count());
+    let reply = bridge.lane_tool(
+        "r1",
+        &rec["session_id"],
+        json!({ "op": "report", "text": text }),
+    );
+    assert_eq!(reply["error"], false, "{reply}");
+    hub.until(WAIT, || {
+        let reports = lane(&hub, "reports", &json!({ "key": "t-2" })).unwrap();
+        (reports[0]["relay"] == "posted").then_some(())
+    });
+    let reports: Vec<_> = thread_posts(&fake)
+        .into_iter()
+        .filter(|p| p.starts_with(prefix) || p.starts_with('가') || p.starts_with("-# lane"))
+        .collect();
+    assert_eq!(reports, [format!("{prefix}{text}")]);
+    hub.stop();
+}
+
 /// A progress report 0.2.10 held back until the thread was quiet, still unposted at an update,
 /// posts once when the hub starts again. A newer report preserves its needs and is not reposted.
 #[test]

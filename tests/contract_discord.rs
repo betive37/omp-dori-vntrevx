@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use support::contract::{enabled, installed_omp};
-use support::discord::{FakeDiscord, Gw};
+use support::discord::{FakeDiscord, Gw, expected_reply};
 use support::model::{FakeModel, models_yml};
 use support::{TestHub, toml_path};
 
@@ -70,13 +70,6 @@ fn settled(hub: &TestHub) -> Value {
             panic!("not settled within {WAIT:?}: lead {lead}\ndiscord {discord}\ninbox {inbox}");
         }
         std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn expected_reply(lead: &Value) -> String {
-    match lead["session"]["thinking"].as_str() {
-        Some(level) => format!("ok\n-# lead · `fake/primary` · {level}"),
-        None => "ok".into(),
     }
 }
 

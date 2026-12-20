@@ -763,7 +763,11 @@ fn tern_dialogs_in_stock_omp() {
             c.body["message_reference"]["message_id"].as_str() == Some(&source.to_string())
         })
     });
-    assert_eq!(answer.body["content"], "ok");
+    let lead = settled(&hub);
+    assert_eq!(
+        answer.body["content"],
+        support::discord::expected_reply(&lead)
+    );
     assert!(
         model
             .bodies()
@@ -771,7 +775,6 @@ fn tern_dialogs_in_stock_omp() {
             .any(|b| b.to_string().contains("The user answered (at Discord)")),
         "the tool call did not end with the Discord answer"
     );
-    let lead = settled(&hub);
     assert!(
         lead["session"]["dialogs"].as_array().unwrap().is_empty(),
         "{lead}"

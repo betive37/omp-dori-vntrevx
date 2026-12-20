@@ -1,5 +1,6 @@
 //! Report delivery, turn-end posting, proof settlement and the pass over open work sessions.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -283,12 +284,27 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    fn thread_footer(&self, key: &str, text: &mut String) {
-        if let Some(session) = self.snapshot(key)
-            && let Some(footer) =
-                crate::relay::discord::session_footer(&session, &self.cfg().outgoing)
-        {
-            text.push_str(&footer);
+    fn thread_footer(&self, key: &str, text: &mut Cow<'_, str>) {
+        use crate::relay::text::{DISCORD_LIMIT, render_tables, utf16_len};
+
+        // A footer must not turn a single post into two or move its attachments.
+        if text.len() > 3 * DISCORD_LIMIT {
+            return;
+        }
+        let Some(session) = self.snapshot(key) else {
+            return;
+        };
+        let Some(footer) = crate::relay::discord::session_footer(&session, &self.cfg().outgoing)
+        else {
+            return;
+        };
+        let units = if text.contains('|') {
+            utf16_len(&render_tables(text.trim_start()))
+        } else {
+            utf16_len(text)
+        };
+        if units + utf16_len(&footer) <= DISCORD_LIMIT {
+            text.to_mut().push_str(&footer);
         }
     }
 
@@ -317,10 +333,10 @@ impl<R: Runtime> Lanes<R> {
             (Language::English, Some(Needs::Lead)) => ("Work session update", "[needs: cataly] "),
         };
         let (files, left_out) = attach::load(uploads, language);
-        let mut text = format!(
+        let mut text = Cow::Owned(format!(
             "{head}: {mark}{}{left_out}",
             evidence::thread_lines(&row.text)
-        );
+        ));
         self.thread_footer(&rec.key, &mut text);
         let seed = format!("lane-report:{}:{}", row.key, row.number);
         let outcome = self.env.threads.post(thread, &text, &seed, &files).await;
@@ -379,7 +395,7 @@ impl<R: Runtime> Lanes<R> {
             self.emit(to_cataly(key, &turn.words).with("turn", "ended"));
             return;
         }
-        let mut text = crate::sys::secrets::mask(&turn.words).into_owned();
+        let mut text = crate::sys::secrets::mask(&turn.words);
         self.thread_footer(key, &mut text);
         let seed = format!("lane-turn:{key}:{}:{until}", rec.run_id);
         if let Posted::Rejected(why) | Posted::Uncertain(why) =

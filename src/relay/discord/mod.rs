@@ -74,7 +74,9 @@ pub(crate) fn session_footer(session: &crate::host::Snapshot, checks: &Checks) -
     if model.is_empty()
         || effort.is_empty()
         || model.contains(['`', '\r', '\n'])
-        || effort.contains(['\r', '\n'])
+        || !effort
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     {
         return None;
     }
