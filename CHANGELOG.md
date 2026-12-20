@@ -19,6 +19,12 @@
 - In a long conversation, the hub finds the answer to a new request without
   rereading up to 8 MiB of the lead's session file. It reads the newest 16 KiB
   first and falls back to the full read when the request is not there.
+- Set `auto = true` under `[update]` to install a newer stable release when the
+  daily check finds it, through the same `cataly update` you would ask for. It
+  waits for busy sessions the same way, tries again at the next daily check if
+  the update does not go through, and never installs a version you rolled back
+  from. It is off by default. Remove the setting before rolling back to 0.2.30
+  or earlier.
 
 ## 0.2.30 (2026-12-19)
 
