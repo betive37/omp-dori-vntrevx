@@ -218,7 +218,7 @@ impl<R: Runtime> Lanes<R> {
                     .stopping
                     .load(std::sync::atomic::Ordering::Acquire)
             {
-                let detail = match self.start_queued(&q.key).await {
+                let detail = match Box::pin(self.start_queued(&q.key)).await {
                     Ok(v) => format!(
                         "started on {}: {}",
                         q.worker().unwrap_or_default(),

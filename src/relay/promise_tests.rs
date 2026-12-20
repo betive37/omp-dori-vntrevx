@@ -803,6 +803,32 @@ async fn repeats_end_on_a_real_stop_or_two_missed_periods() {
 }
 
 #[tokio::test]
+async fn an_idle_poll_picks_up_the_first_answer_then_its_watch_and_expired_stop_marks() {
+    let (store, jobs, _dir, _stop) = held("promise-poll");
+    let poll = |before| store.read(move |r| r.promise_poll(PAGE, END, before));
+    assert_eq!(poll(0).await.unwrap(), (Vec::new(), false));
+    post(&store, "13", "thread", "I'll report in 30 minutes.", true).await;
+    let (mut answers, _) = poll(0).await.unwrap();
+    let answer = answers.pop().unwrap();
+    assert_eq!(answer.text.as_deref(), Some("I'll report in 30 minutes."));
+    classify(&store, note(answer, false), None, Language::English)
+        .await
+        .unwrap();
+    assert_eq!(poll(0).await.unwrap(), (Vec::new(), true));
+
+    end(&store, "discord:channel/13").await.unwrap();
+    let marks = store.read(|r| r.coord_all(END)).await.unwrap();
+    let oldest = marks.iter().map(|doc| doc.at_ms).min().unwrap();
+    let newest = marks.iter().map(|doc| doc.at_ms).max().unwrap();
+    assert_eq!(poll(oldest).await.unwrap(), (Vec::new(), false));
+    assert_eq!(poll(oldest + 1).await.unwrap(), (Vec::new(), true));
+    check(&store, &jobs, newest + WATCH_MS * 2 + 1)
+        .await
+        .unwrap();
+    assert_eq!(store.read(|r| r.coord_all(END)).await.unwrap(), Vec::new());
+}
+
+#[tokio::test]
 async fn end_records_a_barrier_even_before_any_watch_exists() {
     let (store, _, _dir, _stop) = held("promise-end-pending");
     post(&store, "13", "thread", "I'll report in 30 minutes.", true).await;

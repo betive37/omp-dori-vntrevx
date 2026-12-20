@@ -41,17 +41,20 @@ pub(crate) enum Selection<'a> {
 
 impl Selection<'_> {
     pub(crate) fn resolve_fields(self) -> Map<String, Value> {
-        match self {
-            Self::Resolve { selector, thinking } => Map::from_iter([
-                ("selector".into(), json!(selector)),
-                ("thinking".into(), json!(thinking)),
-            ]),
-            Self::Change { selector, exact } => Map::from_iter([
-                ("selector".into(), json!(selector)),
-                ("change".into(), json!(true)),
-                ("exact".into(), json!(exact)),
-            ]),
-        }
+        let mut fields = Map::new();
+        let selector = match self {
+            Self::Resolve { selector, thinking } => {
+                fields.insert("thinking".into(), json!(thinking));
+                selector
+            }
+            Self::Change { selector, exact } => {
+                fields.insert("change".into(), Value::Bool(true));
+                fields.insert("exact".into(), Value::Bool(exact));
+                selector
+            }
+        };
+        fields.insert("selector".into(), selector.into());
+        fields
     }
 
     pub(crate) fn check_bridge(self, supports_change_proof: bool) -> Result<(), String> {

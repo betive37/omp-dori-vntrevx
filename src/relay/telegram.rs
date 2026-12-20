@@ -627,11 +627,8 @@ fn owner_wrote(m: &Value, owner: i64) -> bool {
     !is_bot && sender == Some(owner)
 }
 
-fn gate(m: &Value, edit: bool, settings: &TelegramSettings) -> Gate {
-    let Some(owner) = settings.owner else {
-        return Gate::Drop;
-    };
-    if !owner_wrote(m, owner) {
+fn gate(m: &Value, edit: bool, scope: &Scope) -> Gate {
+    if !owner_wrote(m, scope.owner) {
         return Gate::Drop;
     }
     // A live location's refresh is an edit with a location and no words.
@@ -646,10 +643,10 @@ fn gate(m: &Value, edit: bool, settings: &TelegramSettings) -> Gate {
     let chat_id = chat.and_then(|c| c.get("id")).and_then(Value::as_i64);
     let kind = chat.and_then(|c| c.get("type")).and_then(Value::as_str);
     match (kind, chat_id) {
-        (Some("private"), Some(id)) if id == owner => Gate::Owner(id.to_string(), None),
-        (Some("group" | "supergroup"), Some(id)) if Some(id) == settings.group => {
+        (Some("private"), Some(id)) if id == scope.owner => Gate::Owner(id.to_string(), None),
+        (Some("group" | "supergroup"), Some(id)) if Some(id) == scope.group => {
             let topic = topic_of(m);
-            if settings.topic.is_some() && topic.unwrap_or(1) != settings.topic.unwrap_or(1) {
+            if scope.topic.is_some() && topic.unwrap_or(1) != scope.topic.unwrap_or(1) {
                 return Gate::Drop;
             }
             match topic {
@@ -697,8 +694,7 @@ async fn start<T: Runtime>(
     config: Arc<Config>,
     shutdown: watch::Receiver<bool>,
 ) -> Stop {
-    let settings = config.telegram.clone();
-    let Some(scope) = Scope::of(&settings) else {
+    let Some(scope) = Scope::of(&config.telegram) else {
         return Stop::Fatal("no owner configured".into());
     };
     shared.set(|h| h.owner = Some(scope.owner.to_string()));
@@ -719,7 +715,7 @@ async fn start<T: Runtime>(
         Ok(s) => s,
         Err(stop) => return stop,
     };
-    if settings.profile {
+    if config.telegram.profile {
         profile(&api).await;
     }
     shared.set(|h| {
@@ -728,15 +724,13 @@ async fn start<T: Runtime>(
         h.state = "connecting".into();
     });
     let relay = Arc::new(TelegramRelay {
-        api: Arc::clone(&api),
+        api,
         scope,
         checks: config.outgoing.clone(),
         username,
     });
     let round = env.round(relay, &shared, &shutdown);
     let poller = Poller {
-        api,
-        settings: settings.clone(),
         shared: Arc::clone(&shared),
         round: Arc::clone(&round),
         store: env.store.clone(),
@@ -746,7 +740,8 @@ async fn start<T: Runtime>(
         .serve(
             |stop| poller.run(stop),
             env.config.clone(),
-            |c| c.telegram.clone(),
+            config,
+            |c| &c.telegram,
             &shared,
             shutdown,
         )
@@ -884,8 +879,6 @@ enum Updated {
 
 /// The long-poll loop.
 struct Poller<T: Runtime> {
-    api: Arc<Api>,
-    settings: TelegramSettings,
     shared: Arc<Shared>,
     round: Arc<Round<TelegramRelay, T>>,
     store: crate::store::Store,
@@ -908,8 +901,9 @@ impl<T: Runtime> Poller<T> {
             if let (Some(offset), Some(map)) = (self.state.offset(now_ms()), body.as_object_mut()) {
                 map.insert("offset".into(), json!(offset));
             }
+            let api = &self.round.pipeline.relay.api;
             let polled = tokio::select! {
-                r = self.api.call("getUpdates", &body, Kind::Read, Policy::poll(POLL_WAIT)) => r,
+                r = api.call("getUpdates", &body, Kind::Read, Policy::poll(POLL_WAIT)) => r,
                 _ = shutdown.changed() => return Stop::Shutdown,
             };
             let read_at = Instant::now();
@@ -1075,7 +1069,7 @@ impl<T: Runtime> Poller<T> {
         if guard.contains(&identity) {
             return Updated::Admitted(identity);
         }
-        let Gate::Owner(room, parent) = gate(m, edit, &self.settings) else {
+        let Gate::Owner(room, parent) = gate(m, edit, &self.round.pipeline.relay.scope) else {
             return Updated::Dropped;
         };
         if let Some(date) = m.get("date").and_then(Value::as_i64) {
@@ -1176,7 +1170,7 @@ mod tests {
 
     #[test]
     fn gate_takes_the_owner_in_scope_only() {
-        let s = settings();
+        let mut s = Scope::of(&settings()).unwrap();
         let dm = json!({"id": 7, "type": "private"});
         assert_eq!(
             gate(&msg(&dm, 7, &json!({})), false, &s),
@@ -1194,6 +1188,9 @@ mod tests {
         // General is topic 1, and a reply's thread ID there is a reply root, not a topic.
         let general_reply = json!({"message_thread_id": 5, "reply_to_message": {"message_id": 5}});
         assert_eq!(gate(&msg(&forum, 7, &general_reply), false, &s), Gate::Drop);
+        // A listed chat is a send destination, not another intake group.
+        s.chats.push(-200);
+        assert!(s.check(-200, None).is_ok());
         let other = json!({"id": -200, "type": "supergroup"});
         assert_eq!(gate(&msg(&other, 7, &json!({})), false, &s), Gate::Drop);
         // A live-location refresh is dropped; a text edit is not.
@@ -1331,7 +1328,8 @@ mod tests {
             "from": {"id": 7, "is_bot": false},
             "sticker": {"file_id": "sticker-id", "file_size": 123, "emoji": "👍"}
         });
-        assert_eq!(gate(&m, false, &settings()), Gate::Owner("7".into(), None));
+        let scope = Scope::of(&settings()).unwrap();
+        assert_eq!(gate(&m, false, &scope), Gate::Owner("7".into(), None));
         let i = normalise(&json!({"kind": "new", "message": m}), &row, 7).unwrap();
         assert_eq!(i.text, "");
         assert!(!i.plain);

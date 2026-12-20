@@ -115,7 +115,7 @@ mod tests {
                 let mut at = 0;
                 let mut all = Vec::new();
                 loop {
-                    let batch = r.follow_batch(at, FollowPage::Steady)?;
+                    let batch = r.follow_batch(at, FollowPage::Steady(Vec::new()))?;
                     for row in batch.events {
                         assert!(row.id > at);
                         at = row.id;
@@ -147,7 +147,7 @@ mod tests {
         let cursor = page.through.unwrap();
         assert_eq!(page.events.last().unwrap().id, cursor);
         let rest = store
-            .read(move |r| r.follow_batch(cursor, FollowPage::FirstLookahead))
+            .read(move |r| r.follow_batch(cursor, FollowPage::FirstLookahead(Vec::new())))
             .await
             .unwrap();
         let mut received = vec![first.await.unwrap()];
@@ -180,13 +180,46 @@ mod tests {
             .await
             .unwrap();
         assert!(page.full && page.events.is_empty());
+        assert_eq!(first.await.unwrap(), records[0]);
         let cursor = page.through.unwrap();
         let rest = store
-            .read(move |r| r.follow_batch(cursor, FollowPage::FirstLookahead))
+            .read(move |r| r.follow_batch(cursor, FollowPage::FirstLookahead(Vec::new())))
             .await
             .unwrap();
-        assert_eq!(first.await.unwrap(), records[0]);
         assert_eq!(rest.events, records[1..]);
+    }
+
+    #[tokio::test]
+    async fn reused_follow_bodies_do_not_leak_old_bytes_into_mixed_pages() {
+        let (store, _writer, _dir) = open_temp("stream-mixed");
+        let bodies = [
+            Some("한글".repeat(9_900)),
+            None,
+            Some("short".to_owned()),
+            Some("x".repeat(63 * 1024)),
+            Some(String::new()),
+        ];
+        let records = store
+            .append_events(
+                bodies
+                    .into_iter()
+                    .map(|body| {
+                        let mut row = event("j", "run.done", &[]);
+                        row.body = body;
+                        row
+                    })
+                    .collect(),
+            )
+            .await
+            .unwrap();
+        let page = store
+            .read(|r| {
+                let spare = vec!["old".repeat(20_480), "old".repeat(20_000)];
+                r.follow_batch(0, FollowPage::Steady(spare))
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.events, records);
     }
 
     #[tokio::test]

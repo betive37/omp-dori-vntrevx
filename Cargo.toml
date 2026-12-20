@@ -28,7 +28,7 @@ print_stdout = "deny"
 
 [package]
 name = "cataly"
-version = "0.2.30"
+version = "0.2.31"
 description = "Cataly hub, CLI and job engine"
 edition.workspace = true
 rust-version.workspace = true
@@ -125,7 +125,7 @@ strip = "symbols"
 # real-time voice codecs, cryptography primitives and SQLite at their own settings.
 [profile.release.package]
 bytes.opt-level = "z"
-# Optimize the voice adapter for size without changing Opus, WebRTC or crypto.
+# Size-optimize the voice adapter and WebRTC transport, not Opus or crypto.
 cataly-voice.opt-level = "s"
 data-encoding.opt-level = "z"
 flate2.opt-level = "z"
@@ -148,10 +148,12 @@ rustix.opt-level = "z"
 rustls.opt-level = "z"
 rustls-pki-types.opt-level = "z"
 rustls-webpki.opt-level = "z"
+sctp-proto.opt-level = "z"
 serde.opt-level = "z"
 serde_core.opt-level = "z"
 serde_json.opt-level = "z"
 socket2.opt-level = "z"
+str0m.opt-level = "s"
 sysctl.opt-level = "z"
 tokio.opt-level = "z"
 tokio-rustls.opt-level = "z"
@@ -169,6 +171,6 @@ opt-level = "z"
 # Cargo 1.100 does not inherit the top-level strip setting in this package override.
 strip = "symbols"
 
-# Size-optimize the bundled SQLite C code without changing its features or durability settings.
+# Use -Oz on Clang; cc keeps -Os on GCC and /O1 on MSVC.
 [profile.release.package.libsqlite3-sys]
-opt-level = "s"
+opt-level = "z"

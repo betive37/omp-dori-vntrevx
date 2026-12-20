@@ -150,6 +150,14 @@ impl Hosted {
     }
 
     pub(crate) fn send(&self, key: &str, text: &str) -> usize {
+        // A child tool result reaches the model before the parent turn finishes.
+        // Start a new witness turn, not a steer into the previous tool exchange.
+        self.hub.until(WAIT, || {
+            let status = self.lane("status", &json!({"key": key}));
+            let lane = &status[0];
+            (lane["live"] == true && lane["state"] == "running" && lane["agent"] == "idle")
+                .then_some(())
+        });
         let before = self.model.bodies().len();
         self.lane("send", &json!({"key": key, "text": text}));
         before

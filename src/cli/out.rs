@@ -1,6 +1,6 @@
 //! The CLI's only writers to stdout and stderr. A closed pipe is not an error worth reporting.
 
-use std::io::Write;
+use std::io::{ErrorKind, IoSlice, Write};
 
 /// Writes text to stdout as it is.
 pub(crate) fn text(s: &str) {
@@ -60,8 +60,17 @@ pub(super) fn wizard_link(url: &str) {
 
 /// Writes and flushes one line, reporting failures to the caller.
 pub(super) fn write_line(out: &mut impl Write, s: &str) -> std::io::Result<()> {
-    out.write_all(s.as_bytes())?;
-    out.write_all(b"\n")?;
+    // Include the delimiter in the same system call even for lines too large
+    // for stdout's line buffer. A short write may stop before the newline.
+    let mut parts = &mut [IoSlice::new(s.as_bytes()), IoSlice::new(b"\n")][..];
+    while !parts.is_empty() {
+        match out.write_vectored(parts) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(n) => IoSlice::advance_slices(&mut parts, n),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
     out.flush()
 }
 
@@ -80,4 +89,37 @@ pub(crate) fn error_line(s: &str) {
     let mut err = std::io::stderr().lock();
     let _ = err.write_all(s.as_bytes());
     let _ = err.write_all(b"\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_and_short_writes_preserve_the_entire_line() {
+        #[derive(Default)]
+        struct Short {
+            interrupted: bool,
+            flushed: Vec<u8>,
+            pending: Vec<u8>,
+        }
+        impl Write for Short {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if !std::mem::replace(&mut self.interrupted, true) {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                let n = bytes.len().min(2);
+                self.pending.extend_from_slice(bytes.split_at(n).0);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushed.append(&mut self.pending);
+                Ok(())
+            }
+        }
+        let mut out = Short::default();
+        write_line(&mut out, "가나").unwrap();
+        write_line(&mut out, "").unwrap();
+        assert_eq!(out.flushed, "가나\n\n".as_bytes());
+    }
 }

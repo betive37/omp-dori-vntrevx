@@ -826,7 +826,8 @@ impl<R: Runtime> Lead<R> {
                     waking = self.wants_wake().await;
                     if waking || self.wants_autostart() {
                         *self.restarts() = Restarts::default();
-                        match self.launch(false, false, None).await {
+                        // Keep both automatic launch paths out of the resident task's frame.
+                        match Box::pin(self.launch(false, false, None)).await {
                             Ok(view) => {
                                 if waking {
                                     let session = view.session.and_then(|s| s.session_id);
@@ -1683,7 +1684,7 @@ impl<R: Runtime> Lead<R> {
             );
             return;
         }
-        match self.launch(false, false, Some((&id, &file))).await {
+        match Box::pin(self.launch(false, false, Some((&id, &file)))).await {
             Ok(_) => log::info("lead restarted", &[("session", &id)]),
             Err(reason) => {
                 log::warn("lead restart failed", &[("reason", &reason)]);

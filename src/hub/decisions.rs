@@ -1111,9 +1111,6 @@ impl Decisions {
     /// and brings messages that are not up to date up to date, at most once a minute after a
     /// failure.
     async fn pass(&self) {
-        if self.config().decisions.is_none() {
-            return;
-        }
         let open = match self.all().await {
             Ok((open, _)) => open,
             Err(e) => return self.trouble(Some(e)),
@@ -1240,7 +1237,9 @@ impl Decisions {
             if *stop.borrow() {
                 return Ok(());
             }
-            self.pass().await;
+            if self.config().decisions.is_some() {
+                Box::pin(self.pass()).await;
+            }
             tokio::select! {
                 () = tokio::time::sleep(EVERY) => {}
                 _ = stop.changed() => return Ok(()),

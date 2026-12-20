@@ -306,8 +306,7 @@ fn run(sign_in: bool) -> Result<(), Failure> {
             "Could not verify the OMP connection. Choose Install / Update to repair Cataly. {why}"
         ))
     })?;
-    let words = ["setup".to_string()];
-    let Invocation::Run(parsed) = parse(&words).map_err(Failure::Usage)? else {
+    let Invocation::Run(parsed) = parse(vec!["setup".to_string()]).map_err(Failure::Usage)? else {
         return Err(Failure::Usage("Invalid Windows setup request.".into()));
     };
     let input = setup::Terminal::wizard();

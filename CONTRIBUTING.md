@@ -99,9 +99,10 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
   resolved once per extended run by the `targets` job. Both contract jobs verify the
   executable against the release's `SHA256SUMS.txt` before running it.
 - `release smoke (<target>)`, on pushes to `main` and dispatches, plus Windows and Apple Silicon
-  on extended pull requests: the release binary built
-  with a throwaway key and installed from a signed local folder via the platform installer,
-  then `cataly version` and `cataly health`. On Apple Silicon this is a required step of
+  on extended pull requests and Linux on `release/` pull requests: the release binary built
+  with a throwaway key and installed from a signed local folder via the platform installer.
+  Linux checks both static musl builds, including packed relative relocations on x64.
+  Unix checks `cataly version`, hub status and health. On Apple Silicon this is a required step of
   `release build (darwin-arm64)` rather than a sixth macOS job. Release builds wait for
   `cargo deny` to finish so the longer builds and contracts can queue first.
 

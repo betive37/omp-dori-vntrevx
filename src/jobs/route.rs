@@ -4,6 +4,7 @@
 //! Only a direct Discord post has proof: its bot, endpoint, nonce and resolved channel must still
 //! match. A missing or legacy receipt, including an ops-panel handoff, never authorizes a replay.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -108,10 +109,6 @@ async fn deliver_waiting(ctx: &Arc<Ctx>) -> Result<(), JobsError> {
         let task_ctx = Arc::clone(ctx);
         crate::sys::spawn_detached(async move {
             let _slot = slot;
-            let event = match &event {
-                Either::Left(event) => event,
-                Either::Right(event) => event.as_ref(),
-            };
             let send = attempt(&task_ctx, &config, &destination, target, event);
             tokio::pin!(send);
             let (state, detail) = if pending.uncertain {
@@ -264,11 +261,22 @@ async fn attempt(
     config: &Config,
     name: &str,
     target: Target,
-    event: &EventRecord,
+    record: Either<EventRecord, Arc<EventRecord>>,
 ) -> (Delivery, Option<String>) {
+    let event = match &record {
+        Either::Left(event) => event,
+        Either::Right(event) => event.as_ref(),
+    };
     let result = match target {
         Target::Panel => {
-            ctx.ops.take(event.clone());
+            let owned = match record {
+                Either::Left(event) => Ok(event),
+                Either::Right(event) => Arc::try_unwrap(event),
+            };
+            match owned {
+                Ok(event) => ctx.ops.take(Cow::Owned(event)),
+                Err(event) => ctx.ops.take(Cow::Borrowed(&event)),
+            }
             return (Delivery::Sent, Some("to the ops panel".into()));
         }
         Target::Command(argv) => run_command(&argv, event).await.map(|()| None),
@@ -751,12 +759,14 @@ mod tests {
         };
         let cfg = format!(
             "[destinations.left]\nkind = \"command\"\nargv = {}\n\
-             [destinations.right]\nkind = \"command\"\nargv = {}\n",
+             [destinations.right]\nkind = \"command\"\nargv = {}\n\
+             [destinations.cataly-ops]\nkind = \"discord\"\nchannel = \"100000000000000012\"\n",
             argv("left"),
             argv("right"),
         );
         let (ctx, _stop, _dir) = ctx_with(&cfg, "route-fanout");
-        let mut first = event("first-job", "run.done", &["left", "right"]);
+        let mut first = event("first-job", "run.done", &["cataly-ops", "left", "right"]);
+        first.severity = "warning";
         first.body = Some("first output\n".into());
         let mut second = event("second-job", "run.done", &["left", "right"]);
         second.body = Some("second output\n".into());
@@ -781,7 +791,15 @@ mod tests {
             };
             let id = record.id;
             let rows = ctx.store.read(move |r| r.deliveries(id)).await.unwrap();
-            assert_eq!(rows.len(), names.len());
+            let panel = record.job == "first-job";
+            assert_eq!(rows.len(), names.len() + usize::from(panel));
+            if panel {
+                assert!(rows.iter().any(|(d, state, detail)| {
+                    d == "cataly-ops"
+                        && state == "sent"
+                        && detail.as_deref() == Some("to the ops panel")
+                }));
+            }
             for &name in names {
                 assert!(
                     rows.iter()

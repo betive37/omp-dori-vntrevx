@@ -91,58 +91,66 @@ impl Supervisor {
         // An async block capturing a future and awaiting it reserves space for
         // both the capture and the suspended future in every long-lived task.
         let factory: Factory = Box::new(move || Box::pin(factory().map_err(|e| e.to_string())));
-        let inner = Arc::clone(&self.0);
-        tokio::spawn(async move { supervise(&inner, name, factory).await });
+        tokio::spawn(supervise(Arc::clone(&self.0), name, factory));
     }
 }
 
 /// A [`Supervisor::spawn`] factory with its future and error types erased.
 type Factory = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send>;
 
-async fn supervise(inner: &Inner, name: &'static str, factory: Factory) {
-    let policy = inner.policy;
+async fn supervise(inner: Arc<Inner>, name: &'static str, factory: Factory) {
     let mut shutdown = inner.shutdown.clone();
-    let mut recent: VecDeque<Instant> = VecDeque::new();
-    let mut backoff = Backoff::new(policy.first_backoff, policy.max_backoff);
-    loop {
-        let started = Instant::now();
-        let ended = tokio::spawn(factory()).await;
-        if *shutdown.borrow() {
-            return;
-        }
-        match ended {
-            Ok(Ok(())) => log::warn("task ended", &[("task", &name)]),
-            Ok(Err(e)) => log::warn("task failed", &[("task", &name), ("error", &e)]),
-            Err(join) if join.is_panic() => {
-                inner.panics.fetch_add(1, Ordering::Relaxed);
-                log::error("task panicked", &[("task", &name)]);
-            }
-            Err(_) => log::warn("task cancelled", &[("task", &name)]),
-        }
-        let now = Instant::now();
-        while recent
-            .front()
-            .is_some_and(|t| now.duration_since(*t) >= policy.window)
-        {
-            recent.pop_front();
-        }
-        recent.push_back(now);
-        if recent.len() > policy.max_restarts {
-            log::error(
-                "task keeps failing; the hub exits so it is restarted",
-                &[("task", &name)],
-            );
-            let _ = inner.exit.send(Some(EXIT_RESTARTS));
-            return;
-        }
-        backoff.reset_after(started.elapsed(), policy.max_backoff);
-        let wait = backoff.next_delay();
-        inner.restarts.fetch_add(1, Ordering::Relaxed);
-        tokio::select! {
-            () = tokio::time::sleep(wait) => {}
-            _ = shutdown.changed() => return,
-        }
+    let mut started = Instant::now();
+    let mut ended = tokio::spawn(factory()).await;
+    if *shutdown.borrow() {
+        return;
     }
+    // Healthy tasks never need restart history or a backoff timer.
+    Box::pin(async move {
+        let policy = &inner.policy;
+        let mut recent: VecDeque<Instant> = VecDeque::new();
+        let mut backoff = Backoff::new(policy.first_backoff, policy.max_backoff);
+        loop {
+            match ended {
+                Ok(Ok(())) => log::warn("task ended", &[("task", &name)]),
+                Ok(Err(e)) => log::warn("task failed", &[("task", &name), ("error", &e)]),
+                Err(join) if join.is_panic() => {
+                    inner.panics.fetch_add(1, Ordering::Relaxed);
+                    log::error("task panicked", &[("task", &name)]);
+                }
+                Err(_) => log::warn("task cancelled", &[("task", &name)]),
+            }
+            let now = Instant::now();
+            while recent
+                .front()
+                .is_some_and(|t| now.duration_since(*t) >= policy.window)
+            {
+                recent.pop_front();
+            }
+            recent.push_back(now);
+            if recent.len() > policy.max_restarts {
+                log::error(
+                    "task keeps failing; the hub exits so it is restarted",
+                    &[("task", &name)],
+                );
+                let _ = inner.exit.send(Some(EXIT_RESTARTS));
+                return;
+            }
+            backoff.reset_after(started.elapsed(), policy.max_backoff);
+            let wait = backoff.next_delay();
+            inner.restarts.fetch_add(1, Ordering::Relaxed);
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                _ = shutdown.changed() => return,
+            }
+            started = Instant::now();
+            ended = tokio::spawn(factory()).await;
+            if *shutdown.borrow() {
+                return;
+            }
+        }
+    })
+    .await;
 }
 
 #[cfg(test)]

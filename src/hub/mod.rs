@@ -1394,6 +1394,7 @@ async fn maintenance(store: Store, mut stop: watch::Receiver<bool>) -> Result<()
                 true
             }
             _ = cleanup.tick() => false,
+            () = store.retire_spare_reader() => continue,
         };
         let counts = store
             .cleanup_outputs(now_ms())

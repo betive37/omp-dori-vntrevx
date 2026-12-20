@@ -166,15 +166,20 @@ impl Fake {
         &self,
         spec: StartSpec,
     ) -> Result<(Arc<Session>, Started), StartError> {
+        self.bind_with_settings(spec, Settings::default()).await
+    }
+
+    pub(crate) async fn bind_with_settings(
+        &self,
+        spec: StartSpec,
+        settings: Settings,
+    ) -> Result<(Arc<Session>, Started), StartError> {
         let (reader, writer) = self.hub.lock().unwrap().take().expect("bound once");
         let (tx, rx) = mpsc::channel(4096);
         let rpc = Rpc::connect(reader, writer, Duration::from_secs(5), Some(tx))
             .await
             .unwrap();
-        let links = Arc::new(Links::default());
-        bridge(&links, &spec.handle, Arc::clone(&self.state));
-        let mut settings = Settings::default();
-        settings.links = links;
+        bridge(&settings.links, &spec.handle, Arc::clone(&self.state));
         Session::bind(rpc, rx, super::headless::Proc::Fake, spec, settings).await
     }
 

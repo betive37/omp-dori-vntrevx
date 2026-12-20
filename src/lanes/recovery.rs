@@ -139,7 +139,7 @@ impl<R: Runtime> Lanes<R> {
         let mut had_work = false;
         for row in rows {
             had_work |= row.state == State::Running.name() || row.state == State::Starting.name();
-            self.recover_one(&row.key).await;
+            Box::pin(self.recover_one(&row.key)).await;
             let (this, key) = (Arc::clone(self), row.key.clone());
             crate::sys::spawn_detached(async move { this.unposted_progress(&key).await });
         }

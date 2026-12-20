@@ -773,18 +773,25 @@ fn welcome(key: &str, hello: &Hello, lane: Option<&(String, String)>) -> Value {
     } else {
         legacy
     };
-    let guidance = if sub {
-        SUB_GUIDANCE
-    } else if !hello.managed_superkit {
-        if lane.is_some() {
-            include_str!("../../assets/lane.md")
-        } else {
-            include_str!("../../assets/lead.md")
+    // Unmanaged sessions get a prefix of the same static text, without the skill.
+    let guidance = match (sub, lane.is_some(), hello.managed_superkit) {
+        (true, _, _) => SUB_GUIDANCE,
+        (_, true, true) => LANE_GUIDANCE,
+        (_, false, true) => LEAD_GUIDANCE,
+        (_, true, false) => {
+            const {
+                LANE_GUIDANCE
+                    .split_at(include_str!("../../assets/lane.md").len())
+                    .0
+            }
         }
-    } else if lane.is_some() {
-        LANE_GUIDANCE
-    } else {
-        LEAD_GUIDANCE
+        (_, false, false) => {
+            const {
+                LEAD_GUIDANCE
+                    .split_at(include_str!("../../assets/lead.md").len())
+                    .0
+            }
+        }
     };
     let guidance = if hello.renamed_tools || sub {
         Cow::Borrowed(guidance)
@@ -1390,11 +1397,13 @@ mod tests {
                 .map(str::to_string)
         };
         let lead = guidance(None).unwrap();
+        assert_eq!(lead, include_str!("../../assets/lead.md"));
         assert!(
             lead.contains("Address the owner as \"주인님\" in Korean and \"Master\" in English.")
         );
         let lane = ("a".to_string(), "pin".to_string());
         let lane = guidance(Some(&lane)).unwrap();
+        assert_eq!(lane, include_str!("../../assets/lane.md"));
         assert!(lane.contains("Address him as \"주인님\" in Korean and \"Master\" in English."));
     }
 

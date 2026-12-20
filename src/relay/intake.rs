@@ -256,26 +256,23 @@ where
             shared.set(|h| h.state = "starting".into());
             // An unconfigured relay waits for reload without keeping the whole
             // connection attempt's state in its supervisor.
-            match Box::pin(attempt(config)).await {
+            let (reason, retry) = match Box::pin(attempt(config)).await {
                 Stop::Shutdown => return Ok(()),
                 Stop::Again => continue,
-                Stop::Fatal(reason) | Stop::Retry(reason)
-                    if reported.as_deref() == Some(reason.as_str()) =>
-                {
-                    shared.set(|h| h.state = "stopped".into());
-                    Some(RETRY_START)
-                }
-                Stop::Fatal(reason) => {
-                    stopped(name, &shared, &events, &reason);
-                    reported = Some(reason);
-                    None
-                }
-                Stop::Retry(reason) => {
-                    stopped(name, &shared, &events, &reason);
-                    reported = Some(reason);
-                    Some(RETRY_START)
-                }
+                Stop::Fatal(reason) => (reason, None),
+                Stop::Retry(reason) => (reason, Some(RETRY_START)),
+            };
+            // Suppress repeated notices, never change the restart policy of a failure.
+            shared.set(|h| {
+                h.state = "stopped".into();
+                h.reason = Some(reason.clone());
+                h.caught_up = false;
+            });
+            if reported.as_ref() != Some(&reason) {
+                stopped(name, &events, &reason);
+                reported = Some(reason);
             }
+            retry
         };
         tokio::select! {
             _ = config_rx.changed() => {}
@@ -291,16 +288,11 @@ where
     }
 }
 
-fn stopped(name: &'static str, shared: &Shared, events: &Events, reason: &str) {
+fn stopped(name: &'static str, events: &Events, reason: &str) {
     log::warn(
         "relay intake stopped",
         &[("relay", &name), ("reason", &reason)],
     );
-    shared.set(|h| {
-        h.state = "stopped".into();
-        h.reason = Some(reason.to_string());
-        h.caught_up = false;
-    });
     events(
         Emit::new(EventKind::RelayStopped, Severity::Warning, true, name)
             .with("relay", name)
@@ -401,22 +393,32 @@ impl<R: Relay, T: Runtime> Round<R, T> {
     /// stops them. `source` (the poller or socket) runs on a stop signal of its own that is raised,
     /// and the task joined, before this returns: a restart never leaves the old source running
     /// beside the next one with the settings it was started with.
-    pub(crate) async fn serve<S: PartialEq, F>(
+    pub(crate) async fn serve<S: Clone + PartialEq, F>(
         self: &Arc<Self>,
         source: impl FnOnce(watch::Receiver<bool>) -> F,
         mut config: watch::Receiver<Arc<Config>>,
-        settings: impl Fn(&Config) -> S,
+        started: Arc<Config>,
+        settings: impl Fn(&Config) -> &S,
         shared: &Shared,
         mut shutdown: watch::Receiver<bool>,
     ) -> Stop
     where
         F: Future<Output = Stop> + Send + 'static,
     {
-        let (halt, halted) = watch::channel(false);
-        let mut task = tokio::spawn(source(halted));
+        // A reload may have overtaken the identity checks. Mark exactly the version we
+        // compare as seen, keeping it stable until its source has been admitted.
+        let (current, halt, mut task) = {
+            let applied = config.borrow_and_update();
+            let current = settings(&started);
+            if settings(&applied) != current {
+                return Stop::Again;
+            }
+            let (halt, halted) = watch::channel(false);
+            (current.clone(), halt, tokio::spawn(source(halted)))
+        };
+        drop(started);
         let _notices = self.pipeline.promise_notices();
         let mut events = self.lead.follow();
-        let current = settings(&config.borrow());
         let end = loop {
             self.round(shared).await;
             let tick = if self.busy().await { TICK } else { IDLE_TICK };
@@ -434,7 +436,7 @@ impl<R: Relay, T: Runtime> Round<R, T> {
                 () = tokio::time::sleep(tick) => {}
                 end = &mut task => return end.unwrap_or(Stop::Shutdown),
                 _ = config.changed() => {
-                    if settings(&config.borrow_and_update()) != current {
+                    if settings(&config.borrow_and_update()) != &current {
                         break Stop::Again;
                     }
                 }
@@ -669,6 +671,56 @@ pub(crate) fn read_secret(path: &std::path::Path) -> Result<String, String> {
 mod tests {
     use crate::sys::fs::{create_atomic, tests::scratch};
     use crate::sys::secrets::mask_known;
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_failures_keep_their_retry_policy_when_the_notice_is_suppressed() {
+        use super::{Config, RETRY_START, Shared, Stop, supervise};
+        use futures_util::FutureExt as _;
+        use std::cell::Cell;
+        use std::sync::Arc;
+        use tokio::sync::watch;
+
+        let shared = Arc::new(Shared::default());
+        let (_reload, config) = watch::channel(Arc::new(Config::default()));
+        let (stop, shutdown) = watch::channel(false);
+        let attempts = Cell::new(0);
+        let (notices, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let task = supervise(
+            "telegram",
+            Arc::clone(&shared),
+            config,
+            shutdown,
+            Arc::new(move |e| notices.send(e).unwrap()),
+            |_| None,
+            |_| {
+                attempts.set(attempts.get() + 1);
+                std::future::ready(if attempts.get() <= 2 {
+                    Stop::Retry("same reason".into())
+                } else {
+                    Stop::Fatal("same reason".into())
+                })
+            },
+        );
+        tokio::pin!(task);
+        for n in 1..=3 {
+            assert!(task.as_mut().now_or_never().is_none());
+            assert_eq!(attempts.get(), n);
+            tokio::time::advance(RETRY_START * 2).await;
+        }
+        assert!(task.as_mut().now_or_never().is_none());
+        assert_eq!(attempts.get(), 3, "fatal failure must wait for the owner");
+        shared.kick.notify_one();
+        assert!(task.as_mut().now_or_never().is_none());
+        assert_eq!(attempts.get(), 4);
+        tokio::time::advance(RETRY_START * 2).await;
+        assert!(task.as_mut().now_or_never().is_none());
+        assert_eq!(attempts.get(), 4);
+        assert_eq!(shared.health().reason.as_deref(), Some("same reason"));
+        assert!(received.try_recv().is_ok());
+        assert!(received.try_recv().is_err());
+        stop.send(true).unwrap();
+        task.await.unwrap();
+    }
 
     /// A token file's secret is masked once read, a short one is not; what is read or refused
     /// stays as it was.

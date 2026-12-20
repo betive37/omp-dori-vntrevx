@@ -165,6 +165,32 @@ impl Reads {
         .collect()
     }
 
+    /// Probe receipts, watches and expired stop marks in one snapshot. Consuming a receipt can
+    /// create a watch in the same commit, so an idle reader must not miss both sides of it.
+    pub(crate) fn promise_poll(
+        &self,
+        limit: u32,
+        end: &str,
+        before: i64,
+    ) -> rusqlite::Result<(Vec<PostedPart>, bool)> {
+        let (pending, watching): (bool, bool) = self
+            .0
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM posted_parts WHERE pending = 1), \
+                 EXISTS (SELECT 1 FROM coord WHERE kind = ?1) OR \
+                 EXISTS (SELECT 1 FROM coord WHERE kind = ?2 AND at_ms < ?3)",
+            )?
+            .query_row(params![PROMISE, end, before], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        let answers = if pending {
+            self.pending_answers(limit)?
+        } else {
+            Vec::new()
+        };
+        Ok((answers, watching))
+    }
+
     /// Answers to read for promises, oldest first: for each turn of a request posted in one place
     /// whose parts are all posted, its newest pending receipt with the posted words of its pending
     /// parts joined in part order. File captions and parts whose outbox text is gone add none;
@@ -193,6 +219,9 @@ impl Reads {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        if answers.is_empty() {
+            return Ok(answers);
+        }
         let mut words = self.0.prepare_cached(
             "SELECT o.text, o.newline_after, o.idx FROM posted_parts p JOIN outbox_parts o ON o.relay = p.relay \
              AND o.room = p.room AND o.source = p.source AND o.idx = p.idx \

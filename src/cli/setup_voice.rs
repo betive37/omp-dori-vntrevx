@@ -163,7 +163,7 @@ fn wizard(
             Mode::NewKey(path, key)
         }
     };
-    let Invocation::Run(p) = parse(&words).map_err(Failure::Usage)? else {
+    let Invocation::Run(p) = parse(words).map_err(Failure::Usage)? else {
         return Err(Failure::Usage("Invalid voice request.".into()));
     };
     turn_on(&p, paths, planned, text, discord, items, mode)
@@ -1140,7 +1140,7 @@ mod core_tests {
             .chain(args.iter().copied())
             .map(str::to_string)
             .collect();
-        let Invocation::Run(p) = parse(&words).unwrap() else {
+        let Invocation::Run(p) = parse(words).unwrap() else {
             panic!("expected run invocation");
         };
         p

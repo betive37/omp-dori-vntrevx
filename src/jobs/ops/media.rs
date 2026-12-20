@@ -78,6 +78,14 @@ impl Stamp {
         };
         Self([one(&settings.banner), one(&settings.thumbnail)])
     }
+
+    /// Compare the configured paths without opening either file or expanding `~`.
+    pub(super) fn matches_paths(&self, settings: &OpsSettings) -> bool {
+        self.0
+            .iter()
+            .map(|file| file.as_ref().map(|(path, _)| path))
+            .eq([settings.banner.as_ref(), settings.thumbnail.as_ref()])
+    }
 }
 
 #[cfg(unix)]
@@ -129,6 +137,10 @@ impl Default for Media {
 }
 
 impl Media {
+    pub(super) fn configured(settings: &OpsSettings) -> bool {
+        settings.banner.is_some() || settings.thumbnail.is_some()
+    }
+
     /// The images `[ops]` names, with the embedded artwork for each one that is unset, missing,
     /// unreadable, over [`MAX_BYTES`] or not a PNG or JPEG. The second part says, once per
     /// [`Media::load`] call, why a configured file was not used.

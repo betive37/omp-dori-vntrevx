@@ -15,10 +15,12 @@ mod writer;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::time::Instant;
 
 use crate::sys::ErrorClass;
 use crate::sys::latency::Latency;
@@ -27,8 +29,12 @@ pub(crate) use read::Reads;
 pub(crate) use schema::latest as latest_schema;
 use writer::Request;
 
-/// Read connections kept open.
+/// Concurrent reads per queue. Ordinary reads and followers have independent permits.
 const READERS: u16 = 2;
+/// Keep the second reader across bursts, not for the lifetime of the hub.
+const SPARE_IDLE: Duration = Duration::from_secs(5);
+/// Let overlapping short reads share a warm connection before opening another.
+const READER_HANDOFF: Duration = Duration::from_millis(1);
 /// Page cache of the writer's connection, in KiB (DESIGN 7.2: 1 MiB); a reader's is a quarter.
 const CACHE_KIB: i64 = 1024;
 /// How long the writer waits for the write lock while another connection holds it for a moment
@@ -322,12 +328,12 @@ pub(crate) enum FollowRead {
     Lookahead,
 }
 
-/// Ramp up only while catching up from an explicit cursor. Live wakes and
-/// sustained replays use full pages.
+/// Ramp up only while catching up from an explicit cursor. A lookahead
+/// can reuse body storage from the same follower's last completed write.
 pub(crate) enum FollowPage {
     Start(oneshot::Sender<EventRecord>),
-    FirstLookahead,
-    Steady,
+    FirstLookahead(Vec<String>),
+    Steady(Vec<String>),
 }
 
 /// Handle to the store: cheap to clone.
@@ -338,9 +344,17 @@ pub(crate) struct Store {
     commit_latency: Latency,
 }
 
+#[derive(Default)]
+struct IdleReaders {
+    warm: Option<Reads>,
+    spare: Option<(Instant, Reads)>,
+}
+
 struct ReaderPool {
     path: PathBuf,
-    idle: Mutex<Vec<Reads>>,
+    idle: Mutex<IdleReaders>,
+    spare_ready: Notify,
+    warm_turn: tokio::sync::Mutex<()>,
     ordinary: Arc<tokio::sync::Semaphore>,
     follower: Arc<tokio::sync::Semaphore>,
     output_cleanup: Arc<tokio::sync::Mutex<()>>,
@@ -395,6 +409,8 @@ impl Store {
         // Schema creation touches every table and index once. Don't fill the
         // long-lived writer's cache with those pages before any job runs.
         schema::migrate(&mut conn, backup_dir)?;
+        // Release clean migration pages before the normal write workload begins.
+        conn.execute_batch("PRAGMA shrink_memory;")?;
         conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
         let commit_latency = Latency::default();
         let (tx, handle) = writer::start(
@@ -405,7 +421,9 @@ impl Store {
         )?;
         let readers = Arc::new(ReaderPool {
             path: db.to_path_buf(),
-            idle: Mutex::new(Vec::new()),
+            idle: Mutex::default(),
+            spare_ready: Notify::new(),
+            warm_turn: tokio::sync::Mutex::new(()),
             ordinary: Arc::new(tokio::sync::Semaphore::new(usize::from(READERS))),
             follower: Arc::new(tokio::sync::Semaphore::new(usize::from(READERS))),
             output_cleanup: Arc::default(),
@@ -427,6 +445,32 @@ impl Store {
 
     pub(crate) fn commit_latency(&self) -> &Latency {
         &self.commit_latency
+    }
+
+    /// Keep one warm reader. The deadline lives in the pool so maintenance can
+    /// interrupt this wait for cleanup or shutdown without losing a pending trim.
+    pub(crate) async fn retire_spare_reader(&self) {
+        let spare = loop {
+            let deadline = {
+                let mut idle = self
+                    .readers
+                    .idle
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some((_, reader)) = idle.spare.take_if(|(at, _)| *at <= Instant::now()) {
+                    break reader;
+                }
+                idle.spare.as_ref().map(|(at, _)| *at)
+            };
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => self.readers.spare_ready.notified().await,
+            }
+        };
+        // Close SQLite outside the pool lock and off the async workers. Keep
+        // the storage handles alive even if shutdown cancels maintenance.
+        let pool = Arc::clone(&self.readers);
+        let _ = tokio::task::spawn_blocking(move || drop((spare, pool))).await;
     }
 
     /// Queues one request in the writer's order; the receiver answers after its commit.
@@ -653,6 +697,12 @@ impl Store {
             .acquire_many_owned(permits)
             .await
             .map_err(|_| StoreError::Io("reader pool closed".into()))?;
+        // This hint can be released on cancellation. The actual permit stays
+        // with the blocking operation. Followers never queue for this turn.
+        let _turn = match follower {
+            None => self.readers.prefer_warm().await,
+            Some(_) => None,
+        };
         tokio::task::spawn_blocking(move || {
             let reads = pool.take()?;
             let result = f(&reads);
@@ -740,14 +790,39 @@ impl Store {
 }
 
 impl ReaderPool {
-    fn take(&self) -> Result<Reads, StoreError> {
-        if let Some(reads) = self
+    /// Idle polls tend to arrive together. Give the current read a chance to
+    /// finish instead of immediately paying for a second schema and page cache.
+    /// A cached spare or a longer read still permits ordinary reads in parallel.
+    async fn prefer_warm(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        if let Ok(turn) = self.warm_turn.try_lock() {
+            return Some(turn);
+        }
+        if self
             .idle
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .pop()
+            .spare
+            .is_some()
         {
-            return Ok(reads);
+            return None;
+        }
+        tokio::time::timeout(READER_HANDOFF, self.warm_turn.lock())
+            .await
+            .ok()
+    }
+
+    fn take(&self) -> Result<Reads, StoreError> {
+        {
+            let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+            // Only borrowing the spare cancels its deadline. A serial query
+            // can keep using the warm connection even while the spare closes.
+            if let Some(reader) = idle
+                .warm
+                .take()
+                .or_else(|| idle.spare.take().map(|(_, r)| r))
+            {
+                return Ok(reader);
+            }
         }
         let conn = Connection::open_with_flags(
             &self.path,
@@ -762,8 +837,12 @@ impl ReaderPool {
 
     fn give(&self, conn: Reads) {
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        if idle.len() < usize::from(READERS) {
-            idle.push(conn);
+        if idle.warm.is_some() && idle.spare.is_some() {
+            return;
+        }
+        if let Some(older) = idle.warm.replace(conn) {
+            idle.spare = Some((Instant::now() + SPARE_IDLE, older));
+            self.spare_ready.notify_one();
         }
     }
 }
@@ -960,6 +1039,79 @@ pub(crate) mod tests {
         let pending = store.read(|r| r.waiting_deliveries(100)).await.unwrap();
         assert_eq!(pending.len(), 20);
         assert!(store.commit_latency().summary().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reusing_a_spare_renews_its_lease_and_keeps_the_hot_reader() {
+        use futures_util::FutureExt as _;
+
+        let (store, _writer, _dir) = open_temp("reader-idle");
+        let pool = &store.readers;
+        // Connection-local values identify a reused handle without relying on
+        // allocator addresses or on how many file descriptors SQLite retains.
+        let marker = |r: &Reads| {
+            r.0.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u32>(0))
+                .unwrap()
+        };
+        let hot = pool.take().unwrap();
+        let spare = pool.take().unwrap();
+        hot.0.pragma_update(None, "busy_timeout", 101).unwrap();
+        spare.0.pragma_update(None, "busy_timeout", 102).unwrap();
+        pool.give(spare);
+        pool.give(hot);
+
+        {
+            let trim = store.retire_spare_reader();
+            tokio::pin!(trim);
+            assert!(trim.as_mut().now_or_never().is_none());
+            tokio::time::advance(SPARE_IDLE / 2).await;
+            let hot = pool.take().unwrap();
+            let spare = pool.take().unwrap();
+            assert_eq!((marker(&hot), marker(&spare)), (101, 102));
+            pool.give(spare);
+            pool.give(hot);
+            tokio::time::advance(SPARE_IDLE / 2).await;
+            assert!(trim.as_mut().now_or_never().is_none());
+        }
+
+        // An unrelated maintenance pass may interrupt the wait. A serial
+        // query must neither extend the spare's life nor evict the hot handle.
+        let hot = pool.take().unwrap();
+        tokio::time::advance(SPARE_IDLE / 2).await;
+        tokio::time::timeout(Duration::from_secs(1), store.retire_spare_reader())
+            .await
+            .unwrap();
+        pool.give(hot);
+        let hot = pool.take().unwrap();
+        let next = pool.take().unwrap();
+        assert_eq!(marker(&hot), 101);
+        assert_ne!(marker(&next), 102);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overlapping_short_reads_reuse_the_connection_before_opening_another() {
+        use futures_util::FutureExt as _;
+
+        let (store, _writer, _dir) = open_temp("reader-handoff");
+        let (started, ready) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        let first = store.read(move |r| {
+            r.0.pragma_update(None, "busy_timeout", 101)?;
+            started.send(()).unwrap();
+            wait.blocking_recv().unwrap();
+            Ok(())
+        });
+        tokio::pin!(first);
+        assert!(first.as_mut().now_or_never().is_none());
+        ready.await.unwrap();
+        let next = store.read(|r| {
+            r.0.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u32>(0))
+        });
+        tokio::pin!(next);
+        assert!(next.as_mut().now_or_never().is_none());
+        release.send(()).unwrap();
+        first.await.unwrap();
+        assert_eq!(next.await.unwrap(), 101);
     }
 
     #[tokio::test]

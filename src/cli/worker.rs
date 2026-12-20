@@ -653,7 +653,7 @@ mod tests {
     fn parse_worker_add(extra: &[&str]) -> Parsed {
         let mut words = vec!["worker".to_string(), "add".to_string()];
         words.extend(extra.iter().map(|s| (*s).to_string()));
-        match args::parse(&words).unwrap() {
+        match args::parse(words).unwrap() {
             Invocation::Run(p) => p,
             Invocation::Help(_) => panic!("unexpected help"),
         }

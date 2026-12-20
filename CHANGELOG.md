@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 0.2.31 (2026-12-20)
+
+- `cataly events --follow --json` starts sooner for small updates. Readers
+  catching up can release large event bodies while waiting for a slow client.
+  Oversized or deeply nested replies are rejected as a whole and replies to
+  another request are ignored.
+- Idle hubs reuse short database reads and release replaced settings and
+  inactive panel images sooner. Reloading settings while a messenger starts
+  no longer starts the old connection. Repeated failures keep their original
+  retry policy even when duplicate notices are suppressed.
+- A burst of Discord messages waiting for chat setup now stays in order. A
+  combined reply could otherwise point to an earlier message in the burst.
+- A late turn-end notification can no longer leave input blocked by a model
+  change that never sent a command, including a return from a temporary model.
+- The minimum supported OMP remains 19.1.1. The tested version is now 19.8.6.
 - CI model checks how a work session's submission is proven and closed, with
   [TLA-ts](https://tla-ts.com): a result settles only its own submission, checks
   never run twice, and only the owner's word closes over unsent work. Nothing
@@ -23,14 +38,16 @@
 - In a long conversation, the hub finds the answer to a new request without
   rereading up to 8 MiB of the lead's session file. It reads the newest 16 KiB
   first and falls back to the full read when the request is not there.
-- Set `auto = true` under `[update]` to install a newer stable release when the
-  daily check finds it, through the same `cataly update` you would ask for. It
-  waits for busy sessions the same way, tries again at the next daily check if
-  the update does not go through, and never installs a version you rolled back
-  from. It is off by default. Remove the setting before rolling back to 0.2.30
-  or earlier.
+- Set `auto = true` under `[update]` to install the exact stable release found
+  by the daily check. Busy sessions and active calls can defer the update.
+  A downgrade or failed switch leaves that version for manual installation.
+  Automatic installation is off by default. Remove `auto` before rolling back
+  to 0.2.30 or earlier.
 - Discord replies and work session updates show the live session's model and
   reasoning effort in small text when OMP reports both and the footer fits.
+- Neither macOS build has an Apple Developer ID signature or Apple notarization.
+  macOS may ask for approval or renewed privacy permissions. Cataly's signed
+  checksums still apply.
 
 ## 0.2.30 (2026-12-19)
 

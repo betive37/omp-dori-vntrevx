@@ -266,7 +266,9 @@ async fn open(base: &Base, path: &str, key: Option<&str>) -> Result<http::WebSoc
             .map_err(|_| "the API key holds characters a header cannot carry".to_string())?;
         request.headers_mut().insert(AUTHORIZATION, auth);
     }
+    // As for relay sockets, start with one TLS record; larger frames grow on demand.
     let config = WebSocketConfig::default()
+        .read_buffer_size(16 * 1024)
         .max_message_size(Some(FRAME_MAX))
         .max_frame_size(Some(FRAME_MAX));
     let (ws, _) = tokio::time::timeout(

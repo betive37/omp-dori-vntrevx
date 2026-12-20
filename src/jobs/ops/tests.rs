@@ -137,6 +137,7 @@ fn job(name: &str, failures: i64) -> JobView {
 }
 
 struct Room {
+    ops: Ops,
     store: Store,
     fake: Fake,
     settings: OpsSettings,
@@ -149,6 +150,7 @@ impl Room {
     fn new(tag: &str) -> Self {
         let (store, handle, dir) = open_temp(tag);
         Self {
+            ops: Ops::default(),
             store,
             fake: Fake::default(),
             settings: OpsSettings::default(),
@@ -227,8 +229,60 @@ impl WithMedia<'_> {
             pin: &room.pin,
             media: self.media,
         };
-        turn.run(panel, events, jobs, force).await
+        for event in events {
+            room.ops.take(Cow::Owned(event));
+        }
+        turn.run(panel, room.ops.drain(), jobs, force).await
     }
+}
+
+/// Routine hand-offs still evict the oldest alert. A surviving alert can open and resolve in
+/// the same burst even when it is too old to make the panel's last three lines.
+#[tokio::test]
+async fn a_full_inbox_keeps_alert_order_and_only_nonroutine_recent_lines() {
+    let room = Room::new("ops-inbox");
+    room.ops
+        .take(Cow::Owned(event("backup.refused", "old", START, None)));
+    let fields = r#"{"cause":"memory","detail":"low before recovery"}"#;
+    let mut low = event("host.low", "health", START + 1, Some(fields));
+    low.body = Some("x".repeat(60 * 1024));
+    low.body_path = Some("private-output".into());
+    room.ops.take(Cow::Borrowed(&low));
+    let mut routine = event("run.done", "quiet", START + 2, None);
+    routine.severity = "info".into();
+    routine.body = low.body;
+    for _ in 0..INBOX_MAX - 5 {
+        room.ops.take(Cow::Borrowed(&routine));
+    }
+    room.ops
+        .take(Cow::Owned(event("custom", "first", START + 3, None)));
+    let mut warning = event("run.done", "second", START + 4, Some(fields));
+    warning.text = "nonroutine completion".into();
+    room.ops.take(Cow::Borrowed(&warning));
+    room.ops
+        .take(Cow::Owned(event("host.cleared", "health", START + 5, None)));
+    room.ops.take(Cow::Owned(routine));
+    let en = Language::English;
+    room.at(START + MIN, panel_with(40.0), Vec::new(), &[], en)
+        .await;
+
+    let (state, _) = docs::get::<State>(&room.store, STATE, "cataly-ops")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!state.alerts.contains_key("backup:old"));
+    let alert = &state.alerts["pressure"];
+    assert_eq!(alert.detail, "low before recovery");
+    assert_eq!(alert.resolved_ms, Some(START + MIN));
+    let message = alert.message.as_deref().unwrap();
+    assert_eq!(room.fake.count(&format!("edit {message}")), 1);
+    let jobs: Vec<_> = state.recent.iter().map(|r| r.job.as_str()).collect();
+    assert_eq!(jobs, ["first", "second", "health"]);
+    let kept = &state.recent[1];
+    assert_eq!(kept.kind, "run.done");
+    assert_eq!(kept.at_ms, warning.at_ms);
+    assert_eq!(kept.text, warning.text);
+    assert_eq!(kept.fields, warning.fields);
 }
 
 /// The panel with every moving number shifted by pass `i`: load, free memory and disk, a usage
@@ -485,9 +539,10 @@ async fn a_bad_panel_image_is_told_once() {
     let told = told.expect("a reason is kept");
     assert!(told.contains("not a PNG or JPEG image"), "{told}");
     assert!(told.contains("banner.png"), "{told}");
-    ops.media(&settings).await;
+    let old = Arc::downgrade(&ops.media(&settings).await);
     assert_eq!(ops.images.lock().unwrap().as_deref(), Some(told.as_str()));
     assert_eq!(*ops.media(&OpsSettings::default()).await, Media::default());
+    assert!(old.upgrade().is_none());
     assert_eq!(*ops.images.lock().unwrap(), None, "image unset");
     assert_eq!(*ops.media(&settings).await, Media::default());
     assert_eq!(ops.images.lock().unwrap().as_deref(), Some(told.as_str()));
@@ -520,6 +575,44 @@ async fn an_unchanged_panel_image_is_not_read_again() {
     let replaced = ops.media(&settings).await;
     assert_eq!(replaced.banner.bytes.as_ref(), SECOND);
     assert_ne!(replaced.banner.digest(), first.banner.digest());
+}
+
+/// A failed lookup keeps active artwork, but not a retired or replaced pair.
+#[tokio::test]
+async fn only_retired_panel_images_leave_the_cache_on_an_unavailable_pass() {
+    let (ctx, _stop, dir) = crate::jobs::tests::ctx_with(
+        "[destinations.cataly-ops]\nkind = \"discord\"\nchannel = \"100000000000000012\"\n",
+        "ops-image-reload",
+    );
+    let people: PeopleFn = Arc::new(|| Box::pin(async { People::default() }));
+    let mut active = (*ctx.config()).clone();
+    let banner = dir.join("banner.jpg");
+    let thumb = dir.join("thumb.png");
+    std::fs::write(&banner, b"\xFF\xD8\xFFbanner").unwrap();
+    std::fs::write(&thumb, b"\x89PNG\r\n\x1a\nthumb").unwrap();
+    active.ops.banner = Some(banner);
+    active.ops.thumbnail = Some(thumb);
+    let mut disabled = active.clone();
+    disabled.ops.destination = None;
+    let mut replaced = active.clone();
+    replaced.ops.banner = Some(dir.join("replacement.jpg"));
+    let mut removed = active.clone();
+    removed.ops.thumbnail = None;
+    for retired in [disabled, (*ctx.config()).clone(), replaced, removed] {
+        ctx.config_tx.send_replace(Arc::new(active.clone()));
+        let media = ctx.ops.media(&active.ops).await;
+        assert!(media.banner.file.is_some() && media.thumbnail.file.is_some());
+        let held = Arc::downgrade(&media);
+        // No token file: a local lookup failure, not an external request.
+        pass(&ctx, &people).await;
+        assert!(ctx.ops.trouble.lock().unwrap().is_some());
+        assert!(Arc::ptr_eq(&media, &ctx.ops.media(&active.ops).await));
+        ctx.config_tx.send_replace(Arc::new(retired));
+        pass(&ctx, &people).await;
+        assert_eq!(media.banner.bytes.as_ref(), b"\xFF\xD8\xFFbanner");
+        drop(media);
+        assert!(held.upgrade().is_none());
+    }
 }
 
 /// An alert uses the owner's thumbnail; its resolved card shows the same image, already on the

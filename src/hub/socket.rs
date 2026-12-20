@@ -26,6 +26,8 @@ const MAX_CONNECTIONS: usize = 64;
 const IDLE: Duration = Duration::from_secs(60);
 /// A follower that does not take a line within this time is dropped.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Keep reusable bodies through short scheduling delays, not a blocked socket.
+const BODY_REUSE_GRACE: Duration = Duration::from_millis(8);
 /// Combine only frames already in hand, never wait for another event to fill a write.
 const FOLLOW_WRITE_BYTES: usize = 8 * 1024;
 
@@ -151,14 +153,35 @@ pub(super) async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> Line {
 }
 
 async fn send<W: AsyncWrite + Unpin>(writer: &mut W, response: &Response) -> bool {
-    send_lines(writer, response.to_line().as_bytes()).await
+    send_lines(writer, response.to_line().as_bytes(), None).await
 }
 
-async fn send_lines(writer: &mut (impl AsyncWrite + Unpin), mut lines: &[u8]) -> bool {
-    let mut deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
+async fn send_lines(
+    writer: &mut (impl AsyncWrite + Unpin),
+    mut lines: &[u8],
+    spare: Option<&mut Vec<String>>,
+) -> bool {
+    let start = tokio::time::Instant::now();
+    let mut deadline = start + WRITE_TIMEOUT;
+    let mut spare = spare.filter(|bodies| !bodies.is_empty());
     loop {
-        let Ok(Ok(n)) = tokio::time::timeout_at(deadline, writer.write(lines)).await else {
-            return false;
+        let wake = if spare.is_some() {
+            start + BODY_REUSE_GRACE
+        } else {
+            deadline
+        };
+        let n = match tokio::time::timeout_at(wake, writer.write(lines)).await {
+            Ok(Ok(n)) => n,
+            Err(_) => {
+                let Some(bodies) = spare.take() else {
+                    return false;
+                };
+                // Only the encoded bytes still matter. A cancelled write consumed
+                // nothing; keep the unsent suffix and the original line deadline.
+                bodies.clear();
+                continue;
+            }
+            Ok(Err(_)) => return false,
         };
         if n == 0 {
             return false;
@@ -350,6 +373,7 @@ async fn follow(
     };
     let mut live = hub.jobs.stream().subscribe();
     let mut stop = hub.shutdown.clone();
+    let mut buffers = ReplayBuffers::default();
     let (mut last, mut page) = if let Some(after) = params.after {
         let (head, first) = tokio::sync::oneshot::channel();
         let load = hub.store.read_follower(FollowRead::Wake, move |r| {
@@ -362,7 +386,7 @@ async fn follow(
             if *stop.borrow() {
                 return false;
             }
-            emit(writer, id, [event], true).await
+            emit(writer, &mut buffers, id, [event], true).await
         };
         let Some(page) = send_while_reading(load, deliver).await else {
             return;
@@ -375,7 +399,7 @@ async fn follow(
             .store
             .read_follower(FollowRead::Wake, |r| {
                 let last = r.last_event_id()?;
-                Ok((last, r.follow_batch(last, FollowPage::Steady)))
+                Ok((last, r.follow_batch(last, FollowPage::Steady(Vec::new()))))
             })
             .await;
         match start {
@@ -402,34 +426,42 @@ async fn follow(
         }
         last = batch.through.unwrap_or(last);
         let initial = std::mem::take(&mut head_sent);
-        let sending = emit(writer, id, batch.events, !initial);
         if batch.full {
-            // Start the next bounded read before encoding this batch. A stalled write can
-            // hold only one lookahead, never a database snapshot or an unbounded producer.
-            // Give short replays another turn on the warm reader before
-            // allowing sustained backlogs to open a second SQLite cache.
+            // Only a finished write can supply storage for the next read. The
+            // current page stays independent, with at most one lookahead.
+            let spare = std::mem::take(&mut buffers.bodies);
             let load = if initial {
-                read(last, FollowRead::Wake, FollowPage::FirstLookahead)
+                read(last, FollowRead::Wake, FollowPage::FirstLookahead(spare))
             } else {
-                read(last, FollowRead::Lookahead, FollowPage::Steady)
+                read(last, FollowRead::Lookahead, FollowPage::Steady(spare))
             };
+            let sending = emit(writer, &mut buffers, id, batch.events, !initial);
             let Some(next) = send_while_reading(load, sending).await else {
                 return;
             };
             page = next;
             continue;
         }
-        if !sending.await {
+        buffers.bodies.clear();
+        if !emit(writer, &mut buffers, id, batch.events, !initial).await {
             return;
         }
+        // A live follower may now wait indefinitely. Don't pin its last burst.
+        buffers = ReplayBuffers::default();
         tokio::select! {
             wake = live.changed() => if wake.is_err() { return; },
             // Any input or end of input from the follower ends the stream.
             _ = tokio::io::AsyncReadExt::read(reader, &mut closed) => return,
             _ = stop.changed() => return,
         }
-        page = read(last, FollowRead::Wake, FollowPage::Steady).await;
+        page = read(last, FollowRead::Wake, FollowPage::Steady(Vec::new())).await;
     }
+}
+
+#[derive(Default)]
+struct ReplayBuffers {
+    lines: Vec<u8>,
+    bodies: Vec<String>,
 }
 
 // Match Response::item's sorted JSON keys without allocating a Value tree and
@@ -489,38 +521,13 @@ impl Formatter for FollowJson {
                 self.write_char_escape(writer, escape)?;
                 bytes = tail;
             } else {
-                // Skip whole words, then find the exact ASCII boundary. Write the
-                // entire unescaped run at once, including any multibyte characters.
-                let words = tail.as_chunks::<8>().0;
-                let skip = words
-                    .iter()
-                    .copied()
-                    .position(needs_escape)
-                    .unwrap_or(words.len())
-                    * 8;
-                let rest = tail.split_at(skip).1;
-                let end = rest
-                    .iter()
-                    .position(|&b| json_escape(b).is_some())
-                    .unwrap_or(rest.len());
-                let (plain, next) = bytes.split_at(1 + skip + end);
+                let (plain, next) = bytes.split_at(1 + proto::plain_json_bytes(tail));
                 writer.write_all(plain)?;
                 bytes = next;
             }
         }
         self.end_string(writer)
     }
-}
-
-// If no byte is below the threshold, subtraction cannot borrow across bytes.
-// Otherwise the first such byte sets its high bit. XOR turns an exact match into zero.
-fn needs_escape(word: [u8; 8]) -> bool {
-    let x = u64::from_ne_bytes(word);
-    let zero = |v: u64| v.wrapping_sub(u64::from_ne_bytes([1; 8])) & !v;
-    let control = x.wrapping_sub(u64::from_ne_bytes([32; 8])) & !x;
-    let quote = zero(x ^ u64::from_ne_bytes([b'"'; 8]));
-    let slash = zero(x ^ u64::from_ne_bytes([b'\\'; 8]));
-    (control | quote | slash) & u64::from_ne_bytes([128; 8]) != 0
 }
 
 fn json_escape(byte: u8) -> Option<CharEscape> {
@@ -540,36 +547,49 @@ fn json_escape(byte: u8) -> Option<CharEscape> {
 /// Flush the head unless it was sent during the read, then group small frames.
 async fn emit(
     writer: &mut (impl AsyncWrite + Unpin),
+    buffers: &mut ReplayBuffers,
     id: u64,
     events: impl IntoIterator<Item = EventRecord>,
     flush_first: bool,
 ) -> bool {
-    let mut lines = Vec::new();
+    let lines = &mut buffers.lines;
+    lines.clear();
     for (i, event) in events.into_iter().enumerate() {
         // Leave room for the envelope and metadata after a large string. Otherwise
         // the first trailing field can double the capacity of the whole buffer.
         if let Some(body) = &event.body {
             lines.reserve((body.len() + 256).next_power_of_two());
         }
-        let mut json = serde_json::Serializer::with_formatter(&mut lines, FollowJson);
-        let encoded = FollowFrame {
+        let mut json = serde_json::Serializer::with_formatter(&mut *lines, FollowJson);
+        let frame = FollowFrame {
             v: proto::VERSION,
             id,
             item: event,
-        }
-        .serialize(&mut json);
-        if encoded.is_err() {
+        };
+        if frame.serialize(&mut json).is_err() {
             return false;
+        }
+        if let Some(body) = frame.item.body
+            && body.len() >= FOLLOW_WRITE_BYTES
+            && body.capacity() as u64 <= crate::jobs::event::BODY_INLINE_MAX
+        {
+            buffers.bodies.push(body);
         }
         lines.push(b'\n');
         if (flush_first && i == 0) || lines.len() >= FOLLOW_WRITE_BYTES {
-            if !send_lines(writer, &lines).await {
+            if !send_lines(writer, lines, Some(&mut buffers.bodies)).await {
                 return false;
             }
             lines.clear();
         }
     }
-    lines.is_empty() || send_lines(writer, &lines).await
+    let sent = lines.is_empty() || send_lines(writer, lines, Some(&mut buffers.bodies)).await;
+    // An unusually large escaped frame must not set the allocation for
+    // the rest of a long replay.
+    if lines.capacity() as u64 > crate::jobs::event::BODY_INLINE_MAX {
+        *lines = Vec::new();
+    }
+    sent
 }
 
 #[cfg(test)]
@@ -683,7 +703,11 @@ mod tests {
             .map(|event| Response::item(5, serde_json::to_value(event).unwrap()).to_line())
             .collect();
         let mut wire = Vec::new();
-        assert!(emit(&mut wire, 5, events, true).await);
+        let mut buffers = ReplayBuffers::default();
+        let rest = events.split_off(1);
+        assert!(emit(&mut wire, &mut buffers, 5, events, true).await);
+        assert!(emit(&mut wire, &mut buffers, 5, rest, false).await);
+        assert!(emit(&mut wire, &mut buffers, 5, [], false).await);
         assert_eq!(wire, expected.as_bytes());
     }
 
@@ -710,7 +734,8 @@ mod tests {
         let mut received = String::new();
         // After the initial event, two lines share a write. Each clears in time, but
         // not both together. The pipe is too small for even one full line.
-        let send = async move { emit(&mut writer, id, events, true).await };
+        let send =
+            async move { emit(&mut writer, &mut ReplayBuffers::default(), id, events, true).await };
         let drain = async {
             reader.read_line(&mut received).await.unwrap();
             tokio::time::sleep(WRITE_TIMEOUT * 2 / 3).await;
@@ -724,10 +749,38 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_stalled_follow_write_releases_bodies_and_resumes_at_the_unsent_byte() {
+        use tokio::io::AsyncReadExt;
+
+        let event = EventRecord {
+            body: Some("한\n".repeat(4096)),
+            ..follow_event(8)
+        };
+        let expected = Response::item(7, serde_json::to_value(&event).unwrap()).to_line();
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        let mut buffers = ReplayBuffers::default();
+        let mut received = Vec::new();
+        let send = async {
+            let sent = emit(&mut writer, &mut buffers, 7, [event], true).await;
+            drop(writer);
+            sent
+        };
+        let drain = async {
+            tokio::time::sleep(WRITE_TIMEOUT / 2).await;
+            reader.read_to_end(&mut received).await.unwrap();
+        };
+        let (completed, ()) = tokio::join!(send, drain);
+        assert!(completed);
+        assert_eq!(received, expected.as_bytes());
+        assert_eq!(buffers.bodies, Vec::<String>::new());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_stalled_follower_does_not_wait_for_a_queued_read_after_timeout() {
         let readers = Semaphore::new(0);
         let (mut writer, _reader) = tokio::io::duplex(1);
-        let send = emit(&mut writer, 7, [follow_event(1)], true);
+        let mut buffers = ReplayBuffers::default();
+        let send = emit(&mut writer, &mut buffers, 7, [follow_event(1)], true);
         let start = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             WRITE_TIMEOUT + Duration::from_secs(1),
@@ -744,8 +797,15 @@ mod tests {
 
         let (mut writer, mut reader) = tokio::io::duplex(1);
         let start = tokio::time::Instant::now();
-        let events = vec![follow_event(1), follow_event(2)];
-        let send = async move { emit(&mut writer, 7, events, true).await };
+        let events = vec![
+            EventRecord {
+                body: Some("x".repeat(60 * 1024)),
+                ..follow_event(1)
+            },
+            follow_event(2),
+        ];
+        let send =
+            async move { emit(&mut writer, &mut ReplayBuffers::default(), 7, events, true).await };
         let stall = async {
             tokio::time::sleep(WRITE_TIMEOUT / 2).await;
             reader.read_u8().await.unwrap();

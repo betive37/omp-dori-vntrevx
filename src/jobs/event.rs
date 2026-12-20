@@ -807,7 +807,7 @@ pub(crate) fn build(
         text: one_line(&text, TEXT_MAX),
         body: emit.body,
         body_path: emit.body_path,
-        fields: fields_json(&emit.values),
+        fields: fields_json(emit.values),
         urgent: emit.urgent,
         dry,
         destinations: if dry { Vec::new() } else { to },
@@ -851,14 +851,14 @@ pub(crate) fn hub_post(emit: Emit, config: &crate::config::Config, at_ms: i64) -
 }
 
 /// The named fields as one JSON object, `None` when there are none.
-fn fields_json(values: &[(&'static str, String)]) -> Option<String> {
+fn fields_json(values: Vec<(&'static str, String)>) -> Option<String> {
     if values.is_empty() {
         return None;
     }
-    let map: serde_json::Map<String, serde_json::Value> = values
-        .iter()
-        .map(|(k, v)| ((*k).to_string(), serde_json::Value::String(v.clone())))
-        .collect();
+    let mut map = serde_json::Map::new();
+    for (key, value) in values {
+        map.insert(key.into(), serde_json::Value::String(value));
+    }
     Some(serde_json::Value::Object(map).to_string())
 }
 
@@ -963,6 +963,20 @@ mod tests {
         assert_eq!(long.chars().count(), TEXT_MAX);
         assert!(long.ends_with('…'));
         assert_eq!(one_line("a\u{202e}b", 10), "a b");
+    }
+
+    #[test]
+    fn stored_fields_keep_the_last_value_without_flattening_it() {
+        let emit = Emit::new(EventKind::LaneAlert, Severity::Warning, false, "l")
+            .with("what", "first")
+            .with("lane", "l")
+            .with("what", "둘째\n줄");
+        let event = build("hub", emit, &[], false, &[], 5);
+        assert_eq!(
+            field(event.fields.as_deref(), "what").as_deref(),
+            Some("둘째\n줄")
+        );
+        assert_eq!(field(event.fields.as_deref(), "lane").as_deref(), Some("l"));
     }
 
     #[test]

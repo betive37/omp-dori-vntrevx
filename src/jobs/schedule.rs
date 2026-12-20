@@ -27,9 +27,10 @@ const OVERLAP: &str = "previous run unfinished";
 const SKIP_COUNT_MAX: u64 = 1000;
 /// Longest single sleep.
 const MAX_SLEEP: Duration = Duration::from_secs(60);
-/// Superseded due times the heap may hold beyond two per job before they are dropped (each
-/// reschedule, config reload or command leaves the earlier one until its time comes).
+/// Superseded due times the heap may hold beyond two per job between reloads.
 const HEAP_SLACK: usize = 16;
+/// Leave room for growth without keeping a much larger schedule's allocations.
+const SPARSE_FACTOR: usize = 4;
 
 /// What a cron evaluation decided.
 struct CronDue<T> {
@@ -136,9 +137,8 @@ pub(super) async fn scheduler(ctx: Arc<Ctx>) -> Result<(), JobsError> {
         if *shutdown.borrow() {
             return Ok(());
         }
-        let wait = sched.sleep_for(now_ms());
         tokio::select! {
-            () = tokio::time::sleep(wait) => {}
+            () = sched.wait() => {}
             command = commands.recv() => match command {
                 Some(command) => sched.command(&ctx, command).await?,
                 None => return Ok(()),
@@ -161,11 +161,13 @@ pub(super) async fn scheduler(ctx: Arc<Ctx>) -> Result<(), JobsError> {
 }
 
 impl Sched {
-    fn sleep_for(&self, now: i64) -> Duration {
-        self.heap.peek().map_or(MAX_SLEEP, |Reverse((due, _, _))| {
-            Duration::from_millis(u64::try_from(due.saturating_sub(now)).unwrap_or(0))
-                .min(MAX_SLEEP)
-        })
+    async fn wait(&self) {
+        let Some(Reverse((due, _, _))) = self.heap.peek() else {
+            // Only a command or reload can put a deadline back on the heap.
+            return std::future::pending().await;
+        };
+        let ms = u64::try_from(due.saturating_sub(now_ms())).unwrap_or(0);
+        tokio::time::sleep(Duration::from_millis(ms).min(MAX_SLEEP)).await;
     }
 
     fn schedulable(slot: &Slot) -> bool {
@@ -173,7 +175,8 @@ impl Sched {
     }
 
     fn put(&mut self, name: &str, job: Arc<Job>, mut row: JobRow) {
-        let in_flight = self.slots.get(name).and_then(|slot| {
+        let previous = self.slots.get_mut(name);
+        let in_flight = previous.as_ref().and_then(|slot| {
             slot.in_flight.filter(|&due| {
                 row.next_due_ms == Some(due)
                     && row.kind == slot.row.kind
@@ -198,7 +201,11 @@ impl Sched {
             self.heap
                 .push(Reverse((due, slot.generation, name.to_string())));
         }
-        self.slots.insert(name.to_string(), slot);
+        if let Some(previous) = previous {
+            *previous = slot;
+        } else {
+            self.slots.insert(name.to_string(), slot);
+        }
         if self.heap.len() > 2 * self.slots.len() + HEAP_SLACK {
             let slots = &self.slots;
             self.heap.retain(|Reverse((_, generation, name))| {
@@ -209,8 +216,21 @@ impl Sched {
 
     /// Register in config order, one bounded writer transaction at a time.
     async fn reconcile(&mut self, ctx: &Ctx, config: &Config) -> Result<(), JobsError> {
+        if config.jobs.is_empty() {
+            // Reservations outlive the config; only OnceFinished can release them.
+            self.slots = HashMap::new();
+            self.heap = BinaryHeap::new();
+            return Ok(());
+        }
         let now = now_ms();
+        // Every configured job is put back below. Keep its old slot for transitions and
+        // in-flight claims, but none of the old deadlines can still be current.
+        self.heap.clear();
+        let sparse = self.slots.capacity() > SPARSE_FACTOR * config.jobs.len();
         self.slots.retain(|name, _| config.jobs.contains_key(name));
+        if sparse {
+            self.slots.shrink_to(config.jobs.len());
+        }
         let mut jobs = config.jobs.iter();
         while jobs.len() > 0 {
             let batch = jobs.clone();
@@ -237,6 +257,9 @@ impl Sched {
                 self.put(name, Arc::clone(job), row);
             }
         }
+        if self.heap.capacity() > SPARSE_FACTOR * self.heap.len() {
+            self.heap.shrink_to_fit();
+        }
         Ok(())
     }
 
@@ -245,6 +268,10 @@ impl Sched {
             Command::Refresh(name) => self.refresh(ctx, &name).await,
             Command::OnceFinished(name) => {
                 self.pending_once.remove(&name);
+                let keep = self.pending_once.len().max(super::COMMAND_SLOTS);
+                if self.pending_once.capacity() > SPARSE_FACTOR * keep {
+                    self.pending_once.shrink_to_fit();
+                }
                 Ok(())
             }
             Command::Finished {
@@ -281,18 +308,22 @@ impl Sched {
     }
 
     async fn fire_due(&mut self, ctx: &Arc<Ctx>, now: i64) -> Result<(), JobsError> {
-        while let Some(Reverse((due, generation, name))) = self.heap.peek().cloned() {
-            if due > now {
-                break;
-            }
-            self.heap.pop();
-            let Some(slot) = self.slots.get(&name) else {
+        while let Some(Reverse((due, generation, name))) = self.heap.peek() {
+            // A hold or reschedule can invalidate even a future head. Don't wake for it.
+            let Some(slot) = self
+                .slots
+                .get(name)
+                .filter(|slot| slot.generation == *generation && Self::schedulable(slot))
+            else {
+                self.heap.pop();
                 continue;
             };
-            if slot.generation != generation || !Self::schedulable(slot) {
-                continue;
+            if *due > now {
+                break;
             }
+            let due = *due;
             let job = Arc::clone(&slot.job);
+            self.heap.pop();
             self.due(ctx, &job, due, now).await?;
         }
         Ok(())
@@ -485,6 +516,64 @@ mod tests {
         assert!(initial.upgrade().is_none());
         stop.send(true).unwrap();
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sparse_then_empty_reload_releases_slots_and_replaces_deadlines() {
+        use std::fmt::Write as _;
+
+        let cmd = command(&std::env::current_dir().unwrap(), SUCCESS);
+        let once = |at: &str| format!("[jobs.keep]\nkind = \"once\"\nat = \"{at}\"\n{cmd}");
+        let mut many = once("2030-01-01T00:00:00Z");
+        let count = 2 * JOB_BATCH;
+        for i in 0..count {
+            writeln!(many, "[jobs.j{i}]\nkind = \"health\"").unwrap();
+        }
+        let (ctx, _stop, _dir) = ctx_with(&many, "sched-sparse");
+        let mut sched = Sched::default();
+        sched.reconcile(&ctx, &ctx.config()).await.unwrap();
+        assert_eq!(sched.heap.len(), count + 1);
+
+        let few = crate::config::parse(&once("2031-01-01T00:00:00Z")).unwrap();
+        sched.reconcile(&ctx, &few).await.unwrap();
+        assert_eq!(sched.slots.len(), 1);
+        assert!(sched.slots.capacity() < count / 2);
+        assert!(sched.heap.capacity() < count / 2);
+        assert_eq!(sched.heap.len(), 1);
+        let due = ms("2031-01-01T00:00:00Z");
+        sched.fire_due(&ctx, due - 1).await.unwrap();
+        assert_eq!(sched.heap.peek().map(|Reverse((at, _, _))| *at), Some(due));
+        assert_eq!(sched.slots["keep"].row.skipped, 0);
+
+        sched.reconcile(&ctx, &Config::default()).await.unwrap();
+        assert_eq!(sched.slots.capacity(), 0);
+        assert_eq!(sched.heap.capacity(), 0);
+    }
+
+    #[tokio::test]
+    async fn holding_the_last_future_job_parks_without_a_clock_check() {
+        let cmd = command(&std::env::current_dir().unwrap(), SUCCESS);
+        let at = Timestamp::from_millisecond(now_ms() + 3_600_000).unwrap();
+        let cfg = format!("[jobs.o]\nkind = \"once\"\nat = \"{at}\"\n{cmd}");
+        let (ctx, _stop, _dir) = ctx_with(&cfg, "sched-park");
+        let mut sched = Sched::default();
+        sched.reconcile(&ctx, &ctx.config()).await.unwrap();
+
+        tokio::time::pause();
+        tokio::time::timeout(MAX_SLEEP * 2, sched.wait())
+            .await
+            .unwrap();
+        tokio::time::resume();
+        jobs_of(&ctx).hold("o").await.unwrap();
+        let command = ctx.commands.lock().await.try_recv().unwrap();
+        sched.command(&ctx, command).await.unwrap();
+        sched.fire_due(&ctx, at.as_millisecond() - 1).await.unwrap();
+        tokio::time::pause();
+        assert!(
+            tokio::time::timeout(MAX_SLEEP * 2, sched.wait())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

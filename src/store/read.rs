@@ -41,7 +41,7 @@ const BATCH_ROWS: u32 = 256;
 const BATCH_BYTES: usize = 1024 * 1024;
 /// Each follower may hold the page being sent and one speculative read,
 /// plus the row that crossed each byte threshold.
-const REPLAY_BYTES: usize = BATCH_BYTES / 4;
+const REPLAY_BYTES: usize = BATCH_BYTES / 8;
 
 pub(crate) struct EventBatch {
     pub(crate) events: Vec<EventRecord>,
@@ -55,6 +55,7 @@ fn event_batch(
     mut rows: rusqlite::Rows<'_>,
     byte_limit: usize,
     mut first: Option<oneshot::Sender<EventRecord>>,
+    mut spare: Vec<String>,
 ) -> rusqlite::Result<EventBatch> {
     let mut batch = EventBatch {
         events: Vec::new(),
@@ -69,7 +70,22 @@ fn event_batch(
         if matches!(row.get_ref(1)?, rusqlite::types::ValueRef::Null) {
             batch.through = Some(row.get(0)?);
         } else {
-            let event = event_from_row(row)?;
+            let event = if spare.is_empty() {
+                event_from_row(row)?
+            } else {
+                let body = row.get_ref(7)?.as_str_or_null()?.map(|text| {
+                    // Don't carry a large allocation forward on a page of short rows.
+                    if let Some(mut buf) = spare.pop_if(|buf| {
+                        text.len() <= buf.capacity() && buf.capacity() <= 2 * text.len()
+                    }) {
+                        text.clone_into(&mut buf);
+                        buf
+                    } else {
+                        text.to_owned()
+                    }
+                });
+                event_with_body(row, body)?
+            };
             batch.through = Some(event.id);
             bytes += event.job.len()
                 + event.subject.len()
@@ -79,10 +95,13 @@ fn event_batch(
                 + event.body.as_ref().map_or(0, String::len)
                 + event.body_path.as_ref().map_or(0, String::len)
                 + event.fields.as_ref().map_or(0, String::len);
-            // A first subscriber can send the head while this same snapshot fills the
-            // page. Count it against both limits and advance through it exactly once.
+            // Count the head against the page and cursor even though it is
+            // already in flight. Yield the warm reader after one large head.
             if let Some(head) = first.take() {
-                let _ = head.send(event);
+                if head.send(event).is_err() || bytes >= REPLAY_BYTES / 4 {
+                    batch.full = true;
+                    break;
+                }
             } else {
                 batch.events.push(event);
             }
@@ -137,6 +156,10 @@ pub(crate) fn run_from_row(r: &Row<'_>) -> rusqlite::Result<RunRecord> {
 }
 
 fn event_from_row(r: &Row<'_>) -> rusqlite::Result<EventRecord> {
+    event_with_body(r, r.get(7)?)
+}
+
+fn event_with_body(r: &Row<'_>, body: Option<String>) -> rusqlite::Result<EventRecord> {
     Ok(EventRecord {
         id: r.get(0)?,
         at_ms: r.get(1)?,
@@ -145,7 +168,7 @@ fn event_from_row(r: &Row<'_>) -> rusqlite::Result<EventRecord> {
         kind: r.get(4)?,
         severity: r.get(5)?,
         text: r.get(6)?,
-        body: r.get(7)?,
+        body,
         body_path: r.get(8)?,
         urgent: r.get(9)?,
         dry: r.get(10)?,
@@ -197,7 +220,12 @@ impl Reads {
              ON e.id = p.id AND p.dry = 0 AND p.kind IN (SELECT value FROM json_each(?2)) \
              WHERE p.id > ?1 ORDER BY p.id",
         )?;
-        event_batch(stmt.query(params![after, kinds])?, BATCH_BYTES, None)
+        event_batch(
+            stmt.query(params![after, kinds])?,
+            BATCH_BYTES,
+            None,
+            Vec::new(),
+        )
     }
 
     /// Each followed event gets its own frame; private fields never go on the wire.
@@ -206,19 +234,17 @@ impl Reads {
         after: i64,
         page: FollowPage,
     ) -> rusqlite::Result<EventBatch> {
-        // event_batch stops stepping at the row cap. A redundant bound LIMIT makes
-        // SQLite recompile this cached statement on every execution.
-        let mut stmt = self.0.prepare_cached(&format!(
-            "SELECT {EVENT_COLUMNS}, NULL FROM events WHERE id > ?1 ORDER BY id"
-        ))?;
-        // Yield the warm reader promptly, then limit the first speculative
-        // read without paying for small queries throughout a long replay.
-        let (budget, first) = match page {
-            FollowPage::Start(head) => (REPLAY_BYTES / 4, Some(head)),
-            FollowPage::FirstLookahead => (REPLAY_BYTES / 2, None),
-            FollowPage::Steady => (REPLAY_BYTES, None),
+        // A redundant LIMIT makes SQLite recompile this cached statement on every execution.
+        let mut stmt = self.0.prepare_cached(
+            "SELECT id, at_ms, job, subject, kind, severity, text, body, body_path, urgent, dry, \
+             NULL FROM events WHERE id > ?1 ORDER BY id",
+        )?;
+        let (budget, first, spare) = match page {
+            FollowPage::Start(head) => (REPLAY_BYTES / 2, Some(head), Vec::new()),
+            FollowPage::FirstLookahead(spare) => (REPLAY_BYTES / 2, None, spare),
+            FollowPage::Steady(spare) => (REPLAY_BYTES, None, spare),
         };
-        event_batch(stmt.query([after])?, budget, first)
+        event_batch(stmt.query([after])?, budget, first, spare)
     }
 
     /// Stream by ID if there are few old rows to skip or the head is dense. Sort IDs if the
