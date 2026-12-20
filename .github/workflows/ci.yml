@@ -150,8 +150,10 @@ jobs:
           echo "$matrix"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           # Apple Silicon runs signed installation on its release build runner.
-          smoke_matrix=$(echo "$matrix" | jq -c --arg event "$EVENT" \
-            '{include: [.include[] | select(.target != "darwin-arm64" and ($event != "pull_request" or .family == "windows"))]}')
+          # Exercise both static Linux distributions before merging a release PR, too.
+          smoke_matrix=$(echo "$matrix" | jq -c --arg event "$EVENT" --arg head "${GITHUB_HEAD_REF:-}" \
+            '{include: [.include[] | select(.target != "darwin-arm64" and
+              ($event != "pull_request" or .family == "windows" or (.family == "linux" and ($head | startswith("release/")))))]}')
           echo "smoke_matrix=$smoke_matrix" >> "$GITHUB_OUTPUT"
           echo "has_smoke=$(jq -r '.include | length > 0' <<< "$smoke_matrix")" >> "$GITHUB_OUTPUT"
           build_matrix=$(echo "$matrix" | jq -c --argjson cue "$CUE" --argjson linux "$linux_runner" --argjson essentials "$essentials" '{include: [.include[] |
@@ -492,6 +494,11 @@ jobs:
         with:
           target: ${{ matrix.target }}
           bun: "false"
+      - name: Linux distribution toolchain
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add "$(uname -m)-unknown-linux-musl"
+          sudo apt-get install -y musl-tools
       - name: Release build with a throwaway key, signed assets, install.sh, version and health
         if: runner.os != 'Windows'
         run: bash scripts/release-smoke.sh "${{ matrix.target }}"

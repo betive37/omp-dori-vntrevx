@@ -14,10 +14,22 @@ mkdir -p "$A"
 "$ossl" genpkey -algorithm ed25519 -out "$W/key.pem"
 key=$("$ossl" pkey -in "$W/key.pem" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')
 version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+binary=target/release/cataly
+if [[ $target == linux-* ]]; then
+  # Match release.yml, not the runner's dynamically linked development build.
+  triple="$(uname -m)-unknown-linux-musl"
+  export CARGO_BUILD_TARGET="$triple"
+  sysroot=$(rustc --print sysroot)
+  export RUSTFLAGS="--remap-path-prefix=$PWD=/cataly --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$sysroot=/rustc -C link-arg=-Wl,-z,pack-relative-relocs"
+  binary="target/$triple/release/cataly"
+fi
 CATALY_RELEASE_KEY="$key" CATALY_COMMIT="$GITHUB_SHA" SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
-  cargo build --locked --release --features voice
-cp target/release/cataly "$A/cataly-$version-$target"
-target/release/cataly extension > "$A/cataly-$version.ts"
+  cargo build --locked --release --features voice --config 'profile.release.incremental=false'
+if [[ $target == linux-* ]]; then
+  readelf -d "$binary" | grep -F '(RELR)'
+fi
+cp "$binary" "$A/cataly-$version-$target"
+"$binary" extension > "$A/cataly-$version.ts"
 ( cd "$A"
   if command -v sha256sum > /dev/null; then sum() { sha256sum "$1"; }; else sum() { shasum -a 256 "$1"; }; fi
   for f in *; do printf '%s  %s\n' "$(sum "$f" | cut -d' ' -f1)" "$f"; done > SHA256SUMS
@@ -34,7 +46,8 @@ c="$HOME/.local/bin/cataly"
 chmod 600 "$XDG_CONFIG_HOME/cataly/config.toml"
 "$c" hub 2> "$W/hub.err" &
 P=$!
-for _ in $(seq 500); do "$c" status > /dev/null 2>&1 && break; sleep 0.02; done
+for _ in $(seq 500); do "$c" status --json > "$W/status.json" 2>/dev/null && break; sleep 0.02; done
+jq -es --arg v "$version" 'length == 1 and .[0].version == $v and .[0].config_error == null' "$W/status.json"
 # Health answers with its checks; without OMP or a bot here it reports warnings and exits 1.
 "$c" health || true
 "$c" health --json > "$W/health.json" || true
