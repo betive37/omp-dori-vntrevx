@@ -498,7 +498,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           rustup target add "$(uname -m)-unknown-linux-musl"
-          sudo apt-get install -y musl-tools lld
+          sudo apt-get install -y musl-tools
       - name: Release build with a throwaway key, signed assets, install.sh, version and health
         if: runner.os != 'Windows'
         run: bash scripts/release-smoke.sh "${{ matrix.target }}"

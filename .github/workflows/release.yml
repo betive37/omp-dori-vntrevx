@@ -115,7 +115,7 @@ jobs:
         run: |
           rustup show active-toolchain || rustup toolchain install
           rustup target add ${{ matrix.triple }}
-          case "${{ matrix.target }}" in linux-*) sudo apt-get install -y musl-tools lld ;; esac
+          case "${{ matrix.target }}" in linux-*) sudo apt-get install -y musl-tools ;; esac
           if [ "$RUNNER_OS" = Windows ]; then
             rustc -vV | tr -d '\r' | grep -qx 'host: x86_64-pc-windows-msvc'
           fi

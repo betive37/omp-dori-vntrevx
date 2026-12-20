@@ -101,7 +101,7 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
 - `release smoke (<target>)`, on pushes to `main` and dispatches, plus Windows and Apple Silicon
   on extended pull requests and Linux on `release/` pull requests: the release binary built
   with a throwaway key and installed from a signed local folder via the platform installer.
-  Linux checks the static musl build with packed relative relocations on both architectures.
+  Linux checks both static musl builds, including packed relative relocations on x64.
   Unix checks `cataly version`, hub status and health. On Apple Silicon this is a required step of
   `release build (darwin-arm64)` rather than a sixth macOS job. Release builds wait for
   `cargo deny` to finish so the longer builds and contracts can queue first.
