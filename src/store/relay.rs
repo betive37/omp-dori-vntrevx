@@ -484,6 +484,10 @@ const HANDOFF_COLUMNS: &str =
     "room, message, seq, target, request_id, digest, state, answer, created_ms";
 const OPEN_ANSWER: &str = "h.answer IN ('waiting', 'posting') AND \
     (h.state IN ('handed', 'delivered') OR (h.state = 'in_doubt' AND h.answer = 'posting'))";
+/// 1 once every part of hand-off `h`'s own answer (turn 0) is confirmed, 0 before, NULL with
+/// none stored. A later turn (DISC-OUT req. 21) never changes it, posted, pending or lost.
+const ORIGINAL_POSTED: &str = "(SELECT MIN(o.state = 'confirmed') FROM outbox_parts o \
+    WHERE o.relay = h.relay AND o.room = h.room AND o.source = h.message AND o.turn = 0)";
 
 fn position_from_row(r: &Row<'_>) -> rusqlite::Result<PositionRow> {
     Ok(PositionRow {
@@ -1895,8 +1899,9 @@ impl Reads {
         )
     }
 
-    /// `Some(true)` for a confirmed final, `Some(false)` while it may still post, `None`
-    /// when the joined target is no longer answerable by this session or has been let go.
+    /// `Some(true)` for a confirmed final, also one a later turn failed after, `Some(false)`
+    /// while it may still post, `None` when the joined target is no longer answerable by this
+    /// session or has been let go.
     pub(crate) fn joined_answer(
         &self,
         relay: &str,
@@ -1907,22 +1912,24 @@ impl Reads {
         let state = self
             .0
             .query_row(
-                "SELECT answer FROM handoffs WHERE relay = ?1 AND room = ?2 AND message = ?3 \
-                 AND target = ?4 AND state IN ('handed', 'delivered', 'in_doubt')",
+                &format!(
+                    "SELECT answer, {ORIGINAL_POSTED} FROM handoffs h WHERE relay = ?1 AND room = ?2 \
+                     AND message = ?3 AND target = ?4 AND state IN ('handed', 'delivered', 'in_doubt')"
+                ),
                 params![relay, room, message, target],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<bool>>(1)?)),
             )
             .optional()?;
-        match state.as_deref() {
-            Some("posted") => Ok(Some(true)),
-            Some("waiting") => Ok(Some(false)),
-            Some("posting") => self.0.query_row(
-                "SELECT MIN(state = 'confirmed') FROM outbox_parts WHERE relay = ?1 AND room = ?2 \
-                 AND source = ?3 AND turn = 0",
-                params![relay, room, message],
-                |r| r.get(0),
-            ),
-            Some("abandoned") if self.replacement_pending(relay, room, message)? => Ok(Some(false)),
+        match state
+            .as_ref()
+            .map(|(answer, original)| (answer.as_str(), *original))
+        {
+            Some(("waiting", _)) => Ok(Some(false)),
+            Some(("posting", original)) => Ok(original),
+            Some(("abandoned", _)) if self.replacement_pending(relay, room, message)? => {
+                Ok(Some(false))
+            }
+            Some(("posted", _) | ("abandoned", Some(true))) => Ok(Some(true)),
             _ => Ok(None),
         }
     }
@@ -2143,7 +2150,8 @@ impl Reads {
     }
 
     /// Hand-offs whose answer was posted since `since_ms` and whose done mark is not recorded. The
-    /// answer is posted once its own parts are, whatever later turn still waits to follow it.
+    /// answer is posted once its own parts are, whatever later turn still waits to follow it or
+    /// was lost after it (DISC-OUT req. 21, 30).
     pub(crate) fn done_owed(
         &self,
         relay: &str,
@@ -2151,11 +2159,7 @@ impl Reads {
     ) -> rusqlite::Result<Vec<HandoffRow>> {
         let mut stmt = self.0.prepare(&format!(
             "SELECT {HANDOFF_COLUMNS} FROM handoffs h WHERE relay = ?1 AND updated_ms >= ?2 AND target <> ?4 \
-             AND (answer = 'posted' OR (answer = 'posting' \
-             AND EXISTS (SELECT 1 FROM outbox_parts o WHERE o.relay = h.relay AND o.room = h.room \
-             AND o.source = h.message AND o.turn = 0 AND o.state = 'confirmed') \
-             AND NOT EXISTS (SELECT 1 FROM outbox_parts o WHERE o.relay = h.relay AND o.room = h.room \
-             AND o.source = h.message AND o.turn = 0 AND o.state != 'confirmed'))) \
+             AND (answer = 'posted' OR (answer IN ('posting', 'abandoned') AND {ORIGINAL_POSTED} = 1)) \
              AND NOT EXISTS (SELECT 1 FROM read_marks m WHERE m.relay = h.relay \
              AND m.room = h.room AND m.message = h.message || ?3) ORDER BY created_ms, seq"
         ))?;
@@ -2957,6 +2961,207 @@ mod tests {
             .await
             .unwrap();
         assert!(store.read(read).await.unwrap().is_none());
+    }
+
+    /// A later turn's terminal failure is not the answer's (DISC-OUT req. 21, 30). A restart
+    /// still owes the done mark of an answer whose own parts were all confirmed, once, and posts
+    /// nothing again. An uncertain original owes none until its replacement final is posted.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn a_failed_later_turn_leaves_the_confirmed_answer_owed_its_done_mark() {
+        let (store, _w, _dir) = open_temp("relay-later-failed");
+        let r = |w| store.relay(w);
+        let bind = || RelayWrite::Bind {
+            relay: "discord".into(),
+            account: "bot".into(),
+            owner: "owner".into(),
+        };
+        let pin = |source: &str, idx| RelayWrite::PartState {
+            relay: "discord".into(),
+            room: "c".into(),
+            source: source.into(),
+            idx,
+            destination: "c".into(),
+            uncertain: true,
+        };
+        let done = |source: &str, idx| RelayWrite::PartDone {
+            relay: "discord".into(),
+            room: "c".into(),
+            source: source.into(),
+            idx,
+            remote: format!("out-{source}-{idx}"),
+            linked: idx == 0,
+        };
+        let abandon = |message: &str| RelayWrite::Answer {
+            relay: "discord".into(),
+            room: "c".into(),
+            message: message.into(),
+            answer: "abandoned".into(),
+        };
+        r(bind()).await.unwrap();
+        // 12: the later turn's only part is lost. 13: its suffix is posted after the loss.
+        // 14: like 12, but its done mark was recorded. 15: the original itself is lost.
+        for seq in 12..16 {
+            let message = seq.to_string();
+            r(arrive("c", seq)).await.unwrap();
+            r(RelayWrite::Handed {
+                relay: "discord".into(),
+                room: "c".into(),
+                message: message.clone(),
+                seq,
+                target: "lead".into(),
+                request_id: format!("discord:c:{seq}"),
+                digest: "d".into(),
+                owed: Some("hi".into()),
+            })
+            .await
+            .unwrap();
+            let first = if seq == 15 { 1 } else { 2 };
+            r(RelayWrite::Outbox {
+                recall: None,
+                relay: "discord".into(),
+                room: "c".into(),
+                source: message.clone(),
+                parts: (0..first)
+                    .map(|i| (format!("{seq}-{i}"), "answer".into(), false))
+                    .collect(),
+                to: None,
+                files: None,
+            })
+            .await
+            .unwrap();
+            if seq == 15 {
+                r(pin(&message, 0)).await.unwrap();
+                r(abandon(&message)).await.unwrap();
+                continue;
+            }
+            for idx in 0..first {
+                r(pin(&message, idx)).await.unwrap();
+                r(done(&message, idx)).await.unwrap();
+            }
+            let later = if seq == 13 { 2 } else { 1 };
+            r(RelayWrite::Continue {
+                recall: None,
+                relay: "discord".into(),
+                room: "c".into(),
+                source: message.clone(),
+                turn: 1,
+                start: first,
+                parts: (first..first + later)
+                    .map(|i| (format!("{seq}-{i}"), "later".into(), false))
+                    .collect(),
+            })
+            .await
+            .unwrap();
+            r(pin(&message, first)).await.unwrap();
+            r(abandon(&message)).await.unwrap();
+            if seq == 13 {
+                r(pin(&message, first + 1)).await.unwrap();
+                r(done(&message, first + 1)).await.unwrap();
+            }
+        }
+        r(RelayWrite::ReadMark {
+            relay: "discord".into(),
+            room: "c".into(),
+            message: done_mark("14"),
+        })
+        .await
+        .unwrap();
+        let parts = |r: &Reads| {
+            (12..16)
+                .map(|seq| r.parts("discord", "c", &seq.to_string()))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        };
+        let before = store.read(parts).await.unwrap();
+        // The restart: rebinding resumes only unsuperseded suffixes of uncertain answers.
+        r(bind()).await.unwrap();
+        let window = crate::sys::now_ms() - 30 * 60 * 1000;
+        let owed = |since| {
+            let store = &store;
+            async move {
+                store
+                    .read(move |q| q.done_owed("discord", since))
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|h| h.message)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(
+            owed(window).await,
+            ["12", "13"],
+            "each confirmed answer once"
+        );
+        assert_eq!(
+            owed(crate::sys::now_ms() + 1).await,
+            [] as [String; 0],
+            "none outside the window"
+        );
+        let joined = |message: &'static str| {
+            let store = &store;
+            async move {
+                store
+                    .read(move |r| r.joined_answer("discord", "c", message, inbox::LEAD))
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(joined("12").await, Some(true));
+        assert_eq!(joined("13").await, Some(true));
+        assert_eq!(
+            joined("15").await,
+            None,
+            "the lost original answers nothing"
+        );
+        store
+            .read(move |r| {
+                assert_eq!(parts(r)?, before, "nonce, destination and state unchanged");
+                let lost = &before[0][2];
+                assert!(lost.state == "dropped" && lost.uncertain && lost.retry_done);
+                assert_eq!(
+                    (lost.nonce.as_str(), lost.destination.as_deref()),
+                    ("12-2", Some("c"))
+                );
+                assert!(before.iter().flatten().all(|p| p.state != "pending"));
+                assert_eq!(r.answers_posting("discord")?, []);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        for message in ["12", "13"] {
+            r(RelayWrite::ReadMark {
+                relay: "discord".into(),
+                room: "c".into(),
+                message: done_mark(message),
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(owed(window).await, [] as [String; 0], "recovered once");
+        // The posted/replacement path is unchanged: a replacement final answers 15.
+        let source = format!("15{FINAL_SUFFIX}abc");
+        r(RelayWrite::Outbox {
+            recall: None,
+            relay: "discord".into(),
+            room: "c".into(),
+            source: source.clone(),
+            parts: vec![("15-r".into(), "final".into(), false)],
+            to: None,
+            files: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            joined("15").await,
+            Some(false),
+            "its replacement may still post"
+        );
+        assert_eq!(owed(window).await, [] as [String; 0]);
+        r(pin(&source, 0)).await.unwrap();
+        r(done(&source, 0)).await.unwrap();
+        assert_eq!(joined("15").await, Some(true));
+        assert_eq!(owed(window).await, ["15"]);
     }
 
     #[tokio::test]

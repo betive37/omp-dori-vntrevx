@@ -1182,33 +1182,52 @@ impl Decisions {
         *last = why;
     }
 
-    /// Tells Cataly the owner wrote in `room` where `d` was asked, unless an earlier pass did, then
-    /// marks it; a failed event is tried again at the next pass.
+    /// Tells Cataly the owner wrote in `room` where `d` was asked and marks it, both in one
+    /// transaction; a failed write is tried again at the next pass. A decision an earlier release
+    /// told without saving the mark is only marked.
     async fn replied(&self, d: &mut Decision, room: &str, message: &str, at: i64) {
         let (key, ask) = (d.key.clone(), d.ask());
         let source = format!("discord:{room}/{message}");
-        let told = self.store.read(move |r| r.decision_told(&key, &ask)).await;
-        match told {
-            Ok(true) => {}
-            Ok(false) => {
-                let emit = Emit::new(EventKind::DecisionReplied, Severity::Info, false, &d.key)
-                    .with("key", &d.key)
-                    .with("ask", d.ask())
-                    .with("title", &d.title)
-                    .with("room", format!("discord:{room}"))
-                    .with("message", &source)
-                    .with("at", crate::jobs::instant_text(at));
-                if let Err(e) = self.jobs.hub_event(emit).await {
-                    return self.trouble(Some(format!("decision answer not told: {e}")));
-                }
-            }
+        let told = match self.store.read(move |r| r.decision_told(&key, &ask)).await {
+            Ok(told) => told,
             Err(e) => return self.trouble(Some(e.to_string())),
+        };
+        let mut marked = d.clone();
+        marked.replied_ms = Some(at);
+        marked.reply_source = Some(source.clone());
+        marked.stale = true;
+        if told {
+            *d = marked;
+            if let Err(e) = self.save(d).await {
+                self.trouble(Some(e));
+            }
+            return;
         }
-        d.replied_ms = Some(at);
-        d.reply_source = Some(source);
-        d.stale = true;
-        if let Err(e) = self.save(d).await {
-            self.trouble(Some(e));
+        let emit = Emit::new(EventKind::DecisionReplied, Severity::Info, false, &d.key)
+            .with("key", &d.key)
+            .with("ask", d.ask())
+            .with("title", &d.title)
+            .with("room", format!("discord:{room}"))
+            .with("message", &source)
+            .with("at", crate::jobs::instant_text(at));
+        let saved = match serde_json::to_string(&marked) {
+            Ok(doc) => {
+                let write = CoordWrite::Put {
+                    kind: DECISION.into(),
+                    id: marked.key.clone(),
+                    doc,
+                    expect: None,
+                };
+                self.jobs
+                    .hub_event_with(emit, write)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            Err(e) => Err(e.to_string()),
+        };
+        match saved {
+            Ok(_) => *d = marked,
+            Err(e) => self.trouble(Some(format!("decision answer not told: {e}"))),
         }
     }
 
