@@ -12,6 +12,8 @@
   inactive panel images sooner. Reloading settings while a messenger starts
   no longer starts the old connection. Repeated failures keep their original
   retry policy even when duplicate notices are suppressed.
+- A burst of Discord messages waiting for chat setup now stays in order. A
+  combined reply could otherwise point to an earlier message in the burst.
 - The minimum supported OMP remains 19.1.1. The tested version is now 19.8.6.
 - CI model checks how a work session's submission is proven and closed, with
   [TLA-ts](https://tla-ts.com): a result settles only its own submission, checks

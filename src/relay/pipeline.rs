@@ -178,14 +178,19 @@ impl LiveMessages {
         }
     }
 
-    /// The messages queued by their arrival now: each is in a queue read after this, unless it
-    /// left the queue since.
-    fn queued(&self) -> Vec<Key> {
-        self.0
-            .iter()
-            .filter(|(_, live)| matches!(live, Live::Queued(_)))
-            .map(|(key, _)| key.clone())
-            .collect()
+    /// Snapshot both sets before reading the queue. A later early arrival could otherwise
+    /// overtake a message that committed just after the queue read and is no longer early.
+    fn round_keys(&self) -> (Vec<Key>, Vec<Key>) {
+        let mut queued = Vec::new();
+        let mut early = Vec::new();
+        for (key, live) in &self.0 {
+            match live {
+                Live::Queued(_) => queued.push(key.clone()),
+                Live::Early(..) => early.push(key.clone()),
+                Live::Committing(_) => {}
+            }
+        }
+        (queued, early)
     }
 
     /// Drops the entries of `queued` (taken before `queue` was read) whose message is not in
@@ -198,13 +203,14 @@ impl LiveMessages {
         }
     }
 
-    /// The early queue items not in `queue` yet (decision 15).
-    fn early_rows(&self, queue: &[QueueKey]) -> Vec<QueueRow> {
-        self.0
-            .values()
-            .filter_map(|live| match live {
-                Live::Early(_, row) => Some(row),
-                Live::Committing(_) | Live::Queued(_) => None,
+    /// Only items still early and not in `queue` yet (decision 15). Each new arrival
+    /// and each settlement wakes another round.
+    fn early_rows(&self, early: &[Key], queue: &[QueueKey]) -> Vec<QueueRow> {
+        early
+            .iter()
+            .filter_map(|key| match self.0.get(key) {
+                Some(Live::Early(_, row)) => Some(row),
+                _ => None,
             })
             .filter(|row| {
                 !queue
@@ -1307,7 +1313,7 @@ impl<T: Runtime> Core<T> {
     /// them, and the rooms held now. A queued live message no longer in the queue is forgotten.
     async fn round(&self) -> Result<(Vec<RoundItem>, HashSet<String>), String> {
         let name = self.name;
-        let queued = self.live().queued();
+        let (queued, early) = self.live().round_keys();
         let (keys, positions) = self
             .store
             .read(move |r| Ok((r.queue_keys(name)?, r.positions(name)?)))
@@ -1316,7 +1322,7 @@ impl<T: Runtime> Core<T> {
         let committing = {
             let mut live = self.live();
             live.prune(&queued, &keys);
-            live.early_rows(&keys)
+            live.early_rows(&early, &keys)
         };
         let mut round: Vec<RoundItem> = keys.into_iter().map(RoundItem::Stored).collect();
         if !committing.is_empty() {
@@ -3755,6 +3761,33 @@ mod tests {
     }
 
     #[test]
+    fn an_early_arrival_cannot_overtake_a_commit_after_the_queue_read() {
+        let mut live = LiveMessages::default();
+        let at = Instant::now();
+        assert!(live.begin(key("second"), at));
+        live.early(&key("second"), row("second"));
+        let (queued, early) = live.round_keys();
+        let queue = [stored("first")];
+
+        // The reader yields with just the first message. The second commits, then
+        // the third arrives before the round combines the two sources.
+        live.settle(&key("second"), true);
+        assert!(live.begin(key("third"), at));
+        live.early(&key("third"), row("third"));
+        live.prune(&queued, &queue);
+        assert_eq!(live.early_rows(&early, &queue), Vec::<QueueRow>::new());
+
+        // The next round sees the second and can hand off the third alongside it.
+        let (queued, early) = live.round_keys();
+        let queue = [stored("second")];
+        live.prune(&queued, &queue);
+        assert_eq!(live.take(&key("second")), Ok(Some(at)));
+        assert_eq!(live.early_rows(&early, &queue), [row("third")]);
+        live.settle(&key("third"), false);
+        assert_eq!(live.early_rows(&early, &queue), Vec::<QueueRow>::new());
+    }
+
+    #[test]
     fn no_live_entry_outlives_its_message() {
         let at = Instant::now();
         let mut live = LiveMessages::default();
@@ -3774,8 +3807,10 @@ mod tests {
         for cancelled in [false, true] {
             assert!(live.begin(key("early"), at));
             live.early(&key("early"), row("early"));
-            assert_eq!(live.early_rows(&[]).len(), 1);
-            assert_eq!(live.early_rows(&[stored("early")]), Vec::<QueueRow>::new());
+            let (_, early) = live.round_keys();
+            assert_eq!(live.early_rows(&early, &[]), [row("early")]);
+            let queue = [stored("early")];
+            assert_eq!(live.early_rows(&early, &queue), Vec::<QueueRow>::new());
             if cancelled {
                 live.abandon(&key("early"));
             }
@@ -3791,7 +3826,7 @@ mod tests {
         live.settle(&key("dropped"), true);
         assert!(live.begin(key("kept"), at));
         live.settle(&key("kept"), true);
-        let queued = live.queued();
+        let (queued, _) = live.round_keys();
         assert!(live.begin(key("late"), at));
         live.settle(&key("late"), true);
         live.prune(&queued, &[stored("kept")]);
