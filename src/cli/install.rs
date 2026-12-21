@@ -23,14 +23,14 @@ use crate::sys::install::check_install_links;
 use crate::sys::install::check_links as check_install_links;
 use crate::sys::install::{self as layout_ops, Layout, Staged};
 use crate::sys::lock::{self, HubLock, LockOutcome};
-use crate::sys::package::{Manager, Package};
+use crate::sys::package::{Manager, Package, manager_env, mask_output};
 use crate::sys::paths::Paths;
 use crate::sys::release::{self, Version};
 
 mod rollback_config;
 mod say;
 use rollback_config::RollbackConfig;
-use say::Say;
+use say::{Say, Unstopped};
 
 /// The daemon socket answer that decides "running" (IR req. 26).
 const HUB_ANSWER: Duration = Duration::from_secs(1);
@@ -63,6 +63,25 @@ enum Outcome {
 }
 
 impl Outcome {
+    /// Hides the package manager's settings in what a package update says, whichever program said it
+    /// first. A setting of several lines is hidden line by line too: an error often keeps only one.
+    fn masked(self) -> Self {
+        // A setting that cannot be read stops the update before anything could quote it.
+        let values = manager_env(|k| std::env::var_os(k)).unwrap_or_default();
+        let mask = |said: String| {
+            let secrets = values
+                .iter()
+                .flat_map(|(_, v)| std::iter::once(v.as_str()).chain(v.lines()));
+            mask_output(said.as_bytes(), secrets, false, false)
+        };
+        match self {
+            Self::Done(m) => Self::Done(mask(m)),
+            Self::Held(m) => Self::Held(mask(m)),
+            Self::SwitchedBack(m) => Self::SwitchedBack(mask(m)),
+            Self::NeedsAttention(m) => Self::NeedsAttention(mask(m)),
+        }
+    }
+
     /// The command's result; the outcome's prefix in the owner's language.
     fn result(self, say: Say) -> Result<(), Failure> {
         match self {
@@ -618,6 +637,18 @@ async fn stop_hub_within(
     margin: Duration,
     say: Say,
 ) -> Result<(), String> {
+    ask_stop(paths, wait, margin, say)
+        .await
+        .map_err(|left| say.not_stopped(&left))
+}
+
+/// [`stop_hub_within`] with the reason alone: what it left unchanged is the caller's to say.
+async fn ask_stop(
+    paths: &Paths,
+    wait: Duration,
+    margin: Duration,
+    say: Say,
+) -> Result<(), Unstopped> {
     let mut deadline = Instant::now() + wait;
     let mut said = String::new();
     let mut voice = None;
@@ -643,30 +674,44 @@ async fn stop_hub_within(
                 return if ended_by(paths, deadline).await {
                     Ok(())
                 } else {
-                    Err(say.hub_did_not_stop(&e.to_string()))
+                    Err(Unstopped::Failed(e.to_string()))
                 };
             }
             Err(ClientError::Remote(body)) => {
                 let busy = body.message.trim_start_matches("busy: ").to_string();
                 if Instant::now() >= deadline {
-                    return Err(say.busy_held(&busy));
+                    return Err(Unstopped::Busy(busy));
                 }
                 if busy != said {
                     out::line(&say.busy_waiting(&busy));
                     said = busy;
                 }
             }
-            Err(e) => return Err(say.hub_did_not_stop(&e.to_string())),
+            Err(e) => return Err(Unstopped::Failed(e.to_string())),
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
     if ended_by(paths, deadline).await {
         return Ok(());
     }
-    Err(match voice {
-        Some(seconds) => say.voice_did_not_end(seconds),
-        None => say.hub_did_not_end(),
-    })
+    Err(voice.map_or(Unstopped::Late, Unstopped::LateVoice))
+}
+
+/// Stops an updated hub that did not come up, and the restart its service has scheduled for it: a
+/// free lock and no socket are also what the 5 s before that restart look like. Returns the hub's own
+/// lock: while it is held, no hub started elsewhere can open the store and migrate it.
+async fn stop_failed_hub(l: &Layout, paths: &Paths, say: Say) -> Result<HubLock, String> {
+    ask_stop(paths, STOP_WAIT, END_MARGIN, say)
+        .await
+        .map_err(|left| say.still_running(&left))?;
+    crate::sys::service::stop(l)
+        .await
+        .map_err(|e| say.service_not_stopped(&e))?;
+    match lock::acquire_hub(&paths.lock_file()) {
+        Ok(LockOutcome::Acquired(held)) => Ok(held),
+        Ok(LockOutcome::Held { .. }) => Err(say.another_hub()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Waits until the hub has ended or `deadline` has passed; whether it ended.
@@ -1027,7 +1072,19 @@ async fn rewrite_service(l: &Layout, version: &str) -> Result<(), String> {
     if done.success() {
         return Ok(());
     }
-    let said = String::from_utf8_lossy(&done.stderr);
+    // Masked before the first line is taken: a package manager's setting may hold line breaks, or be
+    // cut where the output was.
+    let settings = if l.package.is_some() {
+        manager_env(|k| std::env::var_os(k))?
+    } else {
+        Vec::new()
+    };
+    let said = mask_output(
+        &done.stderr,
+        settings.iter().map(|(_, v)| v.as_str()),
+        false,
+        done.truncated,
+    );
     Err(format!(
         "the service of {version} was not rewritten: {}",
         said.lines().next().unwrap_or("no message")
@@ -1045,7 +1102,7 @@ async fn update(p: &Parsed, paths: &Paths, say: Say) -> Outcome {
         Err(o) => return o,
     };
     if let Some(package) = &l.package {
-        return package_update(&l, package, p, paths, say).await;
+        return package_update(&l, package, p, paths, say).await.masked();
     }
     let Some(current) = l.current_version() else {
         return Outcome::Held(say.not_installed());
@@ -1083,7 +1140,7 @@ async fn update(p: &Parsed, paths: &Paths, say: Say) -> Outcome {
 /// `cataly update [--tag <tag>] [--no-restart]` of an npm or Bun install: the package manager
 /// that installed this binary installs the release's version over it, with the same ordered stop,
 /// restart and wait as a switch. When the new version cannot run here, the earlier one is
-/// installed again the same way.
+/// installed again the same way once the failed hub has stopped and the store still allows it.
 async fn package_update(
     l: &Layout,
     package: &Package,
@@ -1096,6 +1153,9 @@ async fn package_update(
     };
     if p.value("--from").is_some() {
         return Outcome::Held(say.package_from(manager.name()));
+    }
+    if let Err(e) = manager_env(|k| std::env::var_os(k)) {
+        return Outcome::Held(say.nothing_changed(&e));
     }
     let current = release::VERSION;
     let release = match fetch(paths, p.value("--tag"), say).await {
@@ -1131,7 +1191,7 @@ async fn package_update(
     };
     #[cfg(windows)]
     if let Err(e) = package.release_image(manager) {
-        return back.go(running, e).await;
+        return back.go(running, e, None).await;
     }
     let installed = match manager.install(&version).await {
         Ok(()) => installed_report(package, &version, say).await,
@@ -1139,11 +1199,11 @@ async fn package_update(
     };
     let report = match installed {
         Ok(r) => r,
-        Err(why) => return back.go(running, why).await,
+        Err(why) => return back.go(running, why, None).await,
     };
     #[cfg(windows)]
     if let Err(why) = store_preflight(paths, &report, current) {
-        return back.go(running, why).await;
+        return back.go(running, why, None).await;
     }
     if let Err(Outcome::Held(why)) = omp_gate(paths, &report.omp_minimum, false, say).await {
         return match back.reinstall(running).await {
@@ -1153,7 +1213,7 @@ async fn package_update(
     }
     #[cfg(windows)]
     if let Err(why) = package.refresh_extension().await {
-        return back.go(running, why).await;
+        return back.go(running, why, None).await;
     }
     let Some(closed) = closed else {
         return Outcome::Done(say.switched_files(current, &version, answering));
@@ -1168,19 +1228,7 @@ async fn package_update(
                 workers_update(paths, say)
             ))
         }
-        Err(why) => {
-            #[cfg(unix)]
-            let _ = stop_hub(paths, say).await;
-            #[cfg(windows)]
-            if let Err(e) = stop_hub(paths, say).await {
-                return Outcome::NeedsAttention(say.switch_back_refused(&why, current, &e));
-            }
-            #[cfg(windows)]
-            if let Err(outcome) = can_switch_back(l, paths, &why, current, say).await {
-                return outcome;
-            }
-            back.go(true, say.did_not_come_up(&version, &why)).await
-        }
+        Err(why) => back.after_failed_start(&version, &why).await,
     }
 }
 
@@ -1218,20 +1266,48 @@ struct Back<'a> {
 }
 
 impl Back<'_> {
+    /// The way back once `version` is installed but its hub did not come up (`why`): only after that
+    /// hub and its service are known to have stopped, and the store still allows `current`. No other
+    /// hub can start from before the store is judged until `current` is in place.
+    async fn after_failed_start(&self, version: &str, why: &str) -> Outcome {
+        let (say, current) = (self.say, self.current);
+        let start = crate::sys::service::start_hint(self.l);
+        let stays = |why: &str, stopped| {
+            Outcome::NeedsAttention(say.stays_installed(why, version, stopped, start))
+        };
+        let held = match stop_failed_hub(self.l, self.paths, say).await {
+            Ok(held) => held,
+            Err(e) => return stays(&say.switch_back_refused(why, current, &e), false),
+        };
+        if let Err(outcome) = can_switch_back(self.l, self.paths, why, current, say).await {
+            return match outcome {
+                Outcome::NeedsAttention(refused) => stays(&refused, true),
+                other => other,
+            };
+        }
+        let why = say.did_not_come_up(version, why);
+        match self.go(true, why, Some(held)).await {
+            Outcome::NeedsAttention(failed) => {
+                Outcome::NeedsAttention(say.then_start(&failed, start))
+            }
+            other => other,
+        }
+    }
+
     /// `current` installed again (unless it is still in place) and, when the hub ran, started
-    /// again.
-    async fn go(&self, running: bool, why: String) -> Outcome {
+    /// again. The hub's lock, when `held`, goes just before that start, which needs it.
+    async fn go(&self, running: bool, why: String, held: Option<HubLock>) -> Outcome {
         let (say, current) = (self.say, self.current);
         let in_place = installed_report(self.package, current, say).await.is_ok();
-        let back = if in_place {
-            if running {
-                start_and_wait(self.l, self.paths, current, say).await
-            } else {
-                Ok(())
-            }
+        let mut back = if in_place {
+            Ok(())
         } else {
-            self.reinstall(running).await
+            self.reinstall(false).await
         };
+        drop(held);
+        if running && back.is_ok() {
+            back = start_and_wait(self.l, self.paths, current, say).await;
+        }
         match back {
             Ok(()) if in_place && running => Outcome::Held(say.runs_again(&why, current)),
             Ok(()) if in_place => Outcome::Held(say.nothing_changed(&why)),
@@ -2306,6 +2382,74 @@ mod tests {
             reason.contains("store") && reason.contains("old"),
             "{reason}"
         );
+    }
+
+    #[tokio::test]
+    async fn package_switch_back_gate_checks_store_floor_and_unreadable_db() {
+        #[derive(Clone, Copy)]
+        enum StoreState {
+            Absent,
+            Compatible,
+            ModelRecovery,
+            Exceeded,
+            Corrupt,
+        }
+
+        let cases = [
+            (StoreState::Absent, true),
+            (StoreState::Compatible, true),
+            (StoreState::ModelRecovery, true),
+            (StoreState::Exceeded, false),
+            (StoreState::Corrupt, false),
+        ];
+        let mut reversed = cases;
+        reversed.reverse();
+        for list in [&cases[..], &reversed[..]] {
+            for &(state, allowed) in list {
+                let dir = scratch("pkg-switch-back");
+                let paths = paths_in(&dir);
+                match state {
+                    StoreState::Absent => {}
+                    StoreState::Compatible => store_at(&paths, crate::store::latest_schema()),
+                    StoreState::ModelRecovery => store_at(&paths, MODEL_RECOVERY_READER),
+                    StoreState::Exceeded => store_at(&paths, crate::store::latest_schema() + 1),
+                    StoreState::Corrupt => {
+                        std::fs::write(paths.db_file(), b"not-sqlite").unwrap();
+                    }
+                }
+                let pkg_dir = dir.join(format!(
+                    "npm/lib/node_modules/cataly/node_modules/cataly-{}",
+                    release::TARGET
+                ));
+                let layout = Layout {
+                    root: dir.join("program"),
+                    command: dir.join("bin/cataly"),
+                    extension: dir.join("extensions/cataly.ts"),
+                    package: Some(Package {
+                        dir: pkg_dir,
+                        manager: Some(Manager::Npm {
+                            prefix: dir.join("npm"),
+                        }),
+                    }),
+                };
+                let got = can_switch_back(
+                    &layout,
+                    &paths,
+                    "no answer",
+                    release::VERSION,
+                    Say(Language::English),
+                )
+                .await;
+                if allowed {
+                    assert!(got.is_ok());
+                } else {
+                    let Err(Outcome::NeedsAttention(reason)) = got else {
+                        panic!("expected NeedsAttention for unrecoverable package switch-back");
+                    };
+                    assert!(reason.contains(release::VERSION), "{reason}");
+                }
+            }
+        }
     }
 
     /// The main outcomes of `cataly update` and `cataly rollback`, in both of the owner's

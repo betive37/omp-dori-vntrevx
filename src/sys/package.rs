@@ -12,7 +12,7 @@
 //! Bun  <BUN_INSTALL>/install/global/node_modules/cataly-<target>/...
 //! ```
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -32,7 +32,7 @@ const INSTALL_TIMEOUT: Duration = Duration::from_mins(5);
 const INSTALL_OUTPUT: u64 = 256 * 1024;
 /// What a package manager needs from the owner's shell besides the variables every child gets:
 /// its own settings, proxies and certificates.
-const MANAGER_ENV: [&str; 12] = [
+pub(crate) const MANAGER_ENV: [&str; 12] = [
     "XDG_CONFIG_HOME",
     "XDG_CACHE_HOME",
     "NPM_CONFIG_USERCONFIG",
@@ -46,6 +46,81 @@ const MANAGER_ENV: [&str; 12] = [
     "http_proxy",
     "no_proxy",
 ];
+
+/// Validates one forwarded environment value without quoting it on failure.
+pub(crate) fn check_env_value(name: &str, value: &OsStr, utf8: bool) -> Result<(), String> {
+    if value.as_encoded_bytes().contains(&0) {
+        return Err(format!("environment variable {name} contains a NUL byte"));
+    }
+    if utf8 && value.to_str().is_none() {
+        return Err(format!("environment variable {name} is not valid UTF-8"));
+    }
+    Ok(())
+}
+
+/// Reads the present [`MANAGER_ENV`] settings from `var`, refusing one that cannot be passed
+/// lossless to the package manager without naming its value.
+pub(crate) fn manager_env(
+    var: impl Fn(&str) -> Option<OsString>,
+) -> Result<Vec<(&'static str, String)>, String> {
+    let mut values = Vec::new();
+    for name in MANAGER_ENV {
+        let Some(value) = var(name) else {
+            continue;
+        };
+        check_env_value(name, &value, true)?;
+        let text = value
+            .into_string()
+            .map_err(|_| format!("environment variable {name} is not valid UTF-8"))?;
+        values.push((name, text));
+    }
+    Ok(values)
+}
+
+/// Masks every non-empty value from `values` in `output`. Of output kept only in part, `cut_start`
+/// also masks the rest of a value it starts within, `cut_end` the beginning of one it ends within.
+/// Mask before picking a line, since a value may hold line breaks.
+pub(crate) fn mask_output<'a>(
+    output: &[u8],
+    values: impl IntoIterator<Item = &'a str>,
+    cut_start: bool,
+    cut_end: bool,
+) -> String {
+    let mut spans = Vec::new();
+    for value in values.into_iter().map(str::as_bytes) {
+        if value.is_empty() {
+            continue;
+        }
+        let found = output.windows(value.len()).enumerate();
+        spans.extend(
+            found
+                .filter(|(_, seen)| *seen == value)
+                .map(|(at, _)| (at, at + value.len())),
+        );
+        let rest = |n: &usize| output.starts_with(value.split_at(value.len() - n).1);
+        let beginning = |n: &usize| output.ends_with(value.split_at(*n).0);
+        if cut_start && let Some(n) = (1..value.len()).rev().find(rest) {
+            spans.push((0, n));
+        }
+        if cut_end && let Some(n) = (1..value.len()).rev().find(beginning) {
+            spans.push((output.len() - n, output.len()));
+        }
+    }
+    spans.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let plain =
+        |from: usize, to: usize| String::from_utf8_lossy(output.get(from..to).unwrap_or_default());
+    let mut out = String::with_capacity(output.len());
+    let mut copied = 0;
+    for (start, end) in spans {
+        if start >= copied {
+            out.push_str(&plain(copied, start));
+            out.push_str(crate::sys::secrets::MASK);
+        }
+        copied = copied.max(end);
+    }
+    out.push_str(&plain(copied, output.len()));
+    out
+}
 
 /// The package manager that installed Cataly, and where it installs globally.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,12 +202,12 @@ impl Manager {
     /// Installs `version` globally through this package manager.
     pub(crate) async fn install(&self, version: &str) -> Result<(), String> {
         let (argv, own) = self.install_command(version);
-        let mut values: Vec<(&str, String)> = MANAGER_ENV
+        let manager_values = manager_env(|k| std::env::var_os(k))?;
+        let env: Vec<(&str, &str)> = manager_values
             .iter()
-            .filter_map(|k| std::env::var(k).ok().map(|v| (*k, v)))
+            .chain(&own)
+            .map(|(k, v)| (*k, v.as_str()))
             .collect();
-        values.extend(own);
-        let env: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let name = self.name();
         let done = run(&Spec {
             argv: &argv,
@@ -151,7 +226,12 @@ impl Manager {
         if done.success() {
             return Ok(());
         }
-        let said = String::from_utf8_lossy(&done.stderr);
+        let said = mask_output(
+            &done.stderr,
+            manager_values.iter().map(|(_, v)| v.as_str()),
+            false,
+            done.truncated,
+        );
         let last = said
             .lines()
             .rev()
@@ -465,5 +545,157 @@ mod tests {
         std::fs::write(&link, "mine").unwrap();
         assert!(link_extension_at(&link, &new).is_err());
         assert_eq!(std::fs::read(&link).unwrap(), b"mine");
+    }
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::*;
+
+    fn invalid_utf8() -> OsString {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            OsString::from_vec(vec![b's', b'e', b'c', 0xff, b'1'])
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt as _;
+            OsString::from_wide(&[u16::from(b's'), 0xd800, u16::from(b'1')])
+        }
+    }
+
+    #[test]
+    fn manager_env_keeps_only_the_allowlist_and_rejects_unforwardable_values() {
+        let cases = [
+            ("NPM_CONFIG_REGISTRY", "https://reg.invalid/"),
+            ("HTTPS_PROXY", "http://u:pw@127.0.0.1:8080"),
+            ("NO_PROXY", ""),
+            ("XDG_CONFIG_HOME", "/cfg"),
+            ("OPENAI_API_KEY", "sk-ignored"),
+            ("PATH", "/bin"),
+        ];
+        let mut reversed = cases;
+        reversed.reverse();
+        for table in [&cases[..], &reversed[..]] {
+            let got = manager_env(|key| {
+                table
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| OsString::from(value))
+            })
+            .unwrap();
+            assert_eq!(
+                got,
+                [
+                    ("XDG_CONFIG_HOME", "/cfg".to_string()),
+                    ("NPM_CONFIG_REGISTRY", "https://reg.invalid/".to_string()),
+                    ("HTTPS_PROXY", "http://u:pw@127.0.0.1:8080".to_string()),
+                    ("NO_PROXY", String::new()),
+                ]
+            );
+        }
+
+        let mut rev_names = MANAGER_ENV;
+        rev_names.reverse();
+        for names in [&MANAGER_ENV[..], &rev_names[..]] {
+            for &bad in names {
+                for (raw, forbidden) in [
+                    (invalid_utf8(), "sec"),
+                    (OsString::from("tok-before\0tok-after"), "tok-"),
+                ] {
+                    let err = manager_env(|key| {
+                        if key == bad {
+                            Some(raw.clone())
+                        } else {
+                            Some(OsString::from("ok"))
+                        }
+                    })
+                    .unwrap_err();
+                    assert!(err.contains(bad), "{err}");
+                    assert!(!err.contains(forbidden), "{err}");
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct MaskCase {
+        input: &'static str,
+        secrets: &'static [&'static str],
+        expected: &'static str,
+    }
+
+    #[test]
+    fn mask_output_hides_overlapping_and_reversed_manager_values() {
+        let cases = [
+            MaskCase {
+                input: "registry down",
+                secrets: &[""],
+                expected: "registry down",
+            },
+            MaskCase {
+                input: "connect http://proxy:secret@host:8080 failed",
+                secrets: &["http://proxy", "http://proxy:secret@host:8080"],
+                expected: "connect [masked] failed",
+            },
+            MaskCase {
+                input: "err xabcdefy end",
+                secrets: &["abcd", "cdef"],
+                expected: "err x[masked]y end",
+            },
+            MaskCase {
+                input: "reg https://tok@r.invalid and ca /sec/ca.pem",
+                secrets: &["/sec/ca.pem", "https://tok@r.invalid", ""],
+                expected: "reg [masked] and ca [masked]",
+            },
+        ];
+        let mut reversed_cases = cases;
+        reversed_cases.reverse();
+        for list in [&cases[..], &reversed_cases[..]] {
+            for case in list {
+                let mut rev_secrets = case.secrets.to_vec();
+                rev_secrets.reverse();
+                for order in [case.secrets, rev_secrets.as_slice()] {
+                    let masked =
+                        mask_output(case.input.as_bytes(), order.iter().copied(), false, false);
+                    assert_eq!(masked, case.expected);
+                    for secret in order.iter().copied().filter(|s| !s.is_empty()) {
+                        assert!(!masked.contains(secret), "{masked}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Output cut at every byte within a value, also inside a character or after a line break,
+    /// shows nothing of it; the text around it stays.
+    #[test]
+    fn mask_output_hides_a_value_cut_at_either_end() {
+        for secret in ["http://u:pw@h:8080/가", "/ca/one\ntoken-two", "aXaXa"] {
+            let whole = format!("<<{secret}>>");
+            let (start, end) = (2, 2 + secret.len());
+            let bytes = whole.as_bytes();
+            for order in [["zz", secret], [secret, "zz"]] {
+                for at in 0..=bytes.len() {
+                    let (head, tail) = bytes.split_at(at);
+                    let head = mask_output(head, order, false, true);
+                    let tail = mask_output(tail, order, true, false);
+                    let (want_head, want_tail) = if at <= start {
+                        (&whole[..at], format!("{}[masked]>>", &whole[at..start]))
+                    } else if at < end {
+                        ("<<[masked]", "[masked]>>".to_owned())
+                    } else {
+                        ("", whole[at..].to_owned())
+                    };
+                    assert_eq!(tail, want_tail, "{secret:?} at {at}");
+                    if at < end {
+                        assert_eq!(head, want_head, "{secret:?} at {at}");
+                    } else {
+                        assert_eq!(head, format!("<<[masked]{}", &whole[end..at]));
+                    }
+                }
+            }
+        }
     }
 }
