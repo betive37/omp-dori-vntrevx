@@ -1334,20 +1334,38 @@ fn plan_setup(file: &std::path::Path, input: &Value) -> Result<SetupPlan, String
     let secrets = plan_secrets(file, input, openai_key, &probe)?;
     let ps = &probe.phone.settings;
 
-    // Phone turns on once it can work: numbers, hours and both keys (unless he said off).
-    let valid_file = |field: &str, path: &std::path::Path| {
-        !probe.phone.refused.iter().any(|e| e.path == field)
-            && (secrets.iter().any(|s| s.path == path) || path.is_file())
-    };
+    // Phone turns on once it can work: numbers, hours and both keys (unless he said off). A key
+    // this setup writes to the path stands for it; otherwise the file there must read as that key,
+    // so an empty, damaged or unreadable file (or another key planned over it) is not one.
+    let valid_key =
+        |field: &str, label: &str, path: &std::path::Path, reads: fn(&std::path::Path) -> bool| {
+            !probe.phone.refused.iter().any(|e| e.path == field)
+                && secrets
+                    .iter()
+                    .find(|s| s.path == path)
+                    .map_or_else(|| reads(path), |s| s.label == label)
+        };
     let carrier_ready = match ps.carrier {
-        Carrier::Twilio => valid_file("phone.twilio_file", &ps.twilio_path(file)),
-        Carrier::KoreaAiTel => valid_file("phone.koreaaitel_file", &ps.koreaaitel_path(file)),
+        Carrier::Twilio => valid_key(
+            "phone.twilio_file",
+            "Twilio key",
+            &ps.twilio_path(file),
+            |path| twilio::Credentials::read(path).is_ok(),
+        ),
+        Carrier::KoreaAiTel => valid_key(
+            "phone.koreaaitel_file",
+            "한국AI통신 key",
+            &ps.koreaaitel_path(file),
+            |path| koreaaitel::Credentials::read(path).is_ok(),
+        ),
     };
     let ready = ps.to.is_some()
         && ps.from.is_some()
         && ps.hours.call.is_some()
         && carrier_ready
-        && valid_file("phone.key_file", &ps.key_path(file));
+        && valid_key("phone.key_file", "OpenAI key", &ps.key_path(file), |path| {
+            crate::relay::intake::read_secret(path).is_ok()
+        });
     let on = parsed.explicit_enabled.unwrap_or(ready || ps.enabled);
     if on != ps.enabled || parsed.explicit_enabled.is_some() {
         reported_keys.push("enabled");
@@ -2468,6 +2486,162 @@ mod tests {
         for reverse in [false, true] {
             for &case in ordered(&cases, reverse) {
                 check_auto_enabled_case(&root, case);
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum OnDisk {
+        Valid,
+        Empty,
+        Damaged,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct KeyFileCase {
+        provider: Carrier,
+        carrier: OnDisk,
+        openai: OnDisk,
+        new_carrier: bool,
+        new_openai: bool,
+        /// `key_file` names the carrier file, so the other key is planned over it.
+        shared: bool,
+    }
+
+    fn key_file_cases() -> Vec<KeyFileCase> {
+        let states = [OnDisk::Valid, OnDisk::Empty, OnDisk::Damaged];
+        let mut cases = Vec::new();
+        for provider in [Carrier::Twilio, Carrier::KoreaAiTel] {
+            for carrier in states {
+                for openai in states {
+                    for (new_carrier, new_openai) in
+                        [(false, false), (true, false), (false, true), (true, true)]
+                    {
+                        cases.push(KeyFileCase {
+                            provider,
+                            carrier,
+                            openai,
+                            new_carrier,
+                            new_openai,
+                            shared: false,
+                        });
+                    }
+                }
+            }
+            for (new_carrier, new_openai) in [(true, false), (false, true)] {
+                cases.push(KeyFileCase {
+                    provider,
+                    carrier: OnDisk::Valid,
+                    openai: OnDisk::Valid,
+                    new_carrier,
+                    new_openai,
+                    shared: true,
+                });
+            }
+        }
+        cases
+    }
+
+    fn seed_key_file_case(root: &std::path::Path, index: usize, c: KeyFileCase) -> PathBuf {
+        let folder = root.join(format!("case-{index}"));
+        let secrets_dir = folder.join("secrets");
+        crate::sys::fs::ensure_private_dir(&secrets_dir).unwrap();
+        let valid_carrier = match c.provider {
+            Carrier::Twilio => twilio::Credentials::new(FAKE_SID, Some(FAKE_TOKEN), None)
+                .unwrap()
+                .file_text(),
+            Carrier::KoreaAiTel => koreaaitel::Credentials::new(FAKE_KAT_ID, FAKE_KAT_KEY)
+                .unwrap()
+                .file_text(),
+        };
+        let carrier_path = secrets_dir.join(c.provider.name());
+        let mut files = vec![(
+            carrier_path.clone(),
+            c.carrier,
+            valid_carrier.into_bytes(),
+            b"not a key file\n".to_vec(),
+        )];
+        if !c.shared {
+            files.push((
+                secrets_dir.join("phone-key"),
+                c.openai,
+                format!("{FAKE_OPENAI}\n").into_bytes(),
+                b"\xff\xfe\n".to_vec(),
+            ));
+        }
+        for (path, state, valid, damaged) in files {
+            let bytes = match state {
+                OnDisk::Valid => valid,
+                OnDisk::Empty => Vec::new(),
+                OnDisk::Damaged => damaged,
+            };
+            crate::sys::fs::create_atomic(&path, &bytes).unwrap();
+        }
+        let key_line = if c.shared {
+            let path = crate::config::file::toml_string(&carrier_path.to_string_lossy());
+            format!("key_file = {path}\n")
+        } else {
+            String::new()
+        };
+        let text = format!(
+            "[phone]\nenabled = false\nprovider = \"{}\"\nto = \"+15555550100\"\n\
+             from = \"+15555550111\"\ncall_hours = [\"daily 09:00-18:00\"]\n{key_line}",
+            c.provider.name()
+        );
+        let file = folder.join("config.toml");
+        crate::sys::fs::create_atomic(&file, text.as_bytes()).unwrap();
+        file
+    }
+
+    fn check_key_file_case(file: &std::path::Path, c: KeyFileCase) {
+        let mut req = json!({});
+        if c.new_carrier {
+            match c.provider {
+                Carrier::Twilio => {
+                    req["account_sid"] = json!(FAKE_SID);
+                    req["auth_token"] = json!(FAKE_TOKEN);
+                }
+                Carrier::KoreaAiTel => {
+                    req["account_id"] = json!(FAKE_KAT_ID);
+                    req["api_key"] = json!(FAKE_KAT_KEY);
+                }
+            }
+        }
+        if c.new_openai {
+            req["openai_key"] = json!(FAKE_OPENAI);
+        }
+        let plan = plan_setup(file, &req).unwrap();
+        let parsed = crate::config::parse(&plan.config_text).unwrap();
+        // A key planned over the other key's file leaves that other key missing.
+        let ready = !c.shared
+            && (c.new_carrier || c.carrier == OnDisk::Valid)
+            && (c.new_openai || c.openai == OnDisk::Valid);
+        assert_eq!(parsed.phone.settings.enabled, ready, "{c:?}");
+        if c.new_carrier && c.carrier == OnDisk::Valid {
+            // Giving the saved key again plans the bytes the file already holds.
+            assert!(
+                plan.secrets
+                    .iter()
+                    .any(|s| s.before.bytes.as_deref() == Some(s.bytes.as_slice())),
+                "{c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn phone_setup_turns_on_only_for_keys_that_read_or_are_planned_at_their_own_path() {
+        let root = crate::sys::fs::tests::scratch("phone-setup-key-files");
+        let cases = key_file_cases();
+        assert_eq!(cases.len(), 76);
+        let files: Vec<PathBuf> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| seed_key_file_case(&root, i, c))
+            .collect();
+        let indices: Vec<usize> = (0..cases.len()).collect();
+        for reverse in [false, true] {
+            for &i in ordered(&indices, reverse) {
+                check_key_file_case(&files[i], cases[i]);
             }
         }
     }
