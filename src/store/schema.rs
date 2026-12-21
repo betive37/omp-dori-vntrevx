@@ -3,7 +3,7 @@
 //! says whether it is additive; a non-additive one raises the lowest schema a binary must know to open
 //! the store (`meta.min_reader`). No down-migrations.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
@@ -160,7 +160,7 @@ pub(crate) fn migrate(conn: &mut Connection, backup_dir: &Path) -> Result<(), St
     // The web branch used v16 and v17 for unrelated tables. A subsequent release could
     // advance user_version all the way to latest without ever running one or both steps.
     // Only fill those gaps on a known web store; never rewind or replay later migrations.
-    let (retry, follow_ups) = web_gaps(conn, current)?;
+    let (retry, follow_ups) = web_gaps(conn, current)?.unwrap_or_default();
     if current == latest && !retry && !follow_ups {
         return Ok(());
     }
@@ -214,9 +214,10 @@ pub(crate) fn migrate(conn: &mut Connection, backup_dir: &Path) -> Result<(), St
     Ok(())
 }
 
-fn web_gaps(conn: &Connection, version: i64) -> Result<(bool, bool), StoreError> {
+// `None` unless this is a web store at v16 or later; otherwise whether v16 and v17 are missing.
+fn web_gaps(conn: &Connection, version: i64) -> Result<Option<(bool, bool)>, StoreError> {
     if version < 16 {
-        return Ok((false, false));
+        return Ok(None);
     }
     Ok(conn
         .query_row(
@@ -228,8 +229,7 @@ fn web_gaps(conn: &Connection, version: i64) -> Result<(bool, bool), StoreError>
             [version],
             |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
         )
-        .optional()?
-        .unwrap_or_default())
+        .optional()?)
 }
 
 fn check_reader(
@@ -503,30 +503,21 @@ fn verify_schema(conn: &Connection, version: i64) -> Result<(), StoreError> {
         .ok()
         .filter(|c| (1..=MIGRATIONS.len()).contains(c))
         .ok_or_else(|| StoreError::Sql(format!("unsupported store schema v{version}")))?;
-    let (skip_16, skip_17) = web_gaps(conn, version)?;
-    let expected = Connection::open_in_memory()?;
-    for (idx, migration) in MIGRATIONS.iter().take(count).enumerate() {
-        if (idx == 15 && skip_16) || (idx == 16 && skip_17) {
-            continue;
-        }
-        expected.execute_batch(migration.sql)?;
-    }
+    let web = web_gaps(conn, version)?;
+    let gaps = web.unwrap_or_default();
+    let expected = replay(count, gaps, None)?;
     let expected_items = schema_items(&expected)?;
-    let full_names: BTreeSet<String> = if count == MIGRATIONS.len() && !skip_16 && !skip_17 {
-        expected_items
-            .iter()
-            .map(|(_, name, _)| name.clone())
-            .collect()
-    } else {
-        let full = Connection::open_in_memory()?;
-        for migration in &MIGRATIONS {
-            full.execute_batch(migration.sql)?;
-        }
-        schema_items(&full)?
-            .into_iter()
-            .map(|(_, name, _)| name)
-            .collect()
-    };
+    // Triggers have their own name space in SQLite; tables, views and indexes share the other one.
+    let space = |(kind, name, _): &SchemaItem| (kind == "trigger", name.clone());
+    let full_names: BTreeSet<(bool, String)> =
+        if count == MIGRATIONS.len() && gaps == (false, false) {
+            expected_items.iter().map(space).collect()
+        } else {
+            schema_items(&replay(MIGRATIONS.len(), (false, false), None)?)?
+                .iter()
+                .map(space)
+                .collect()
+        };
     let actual_items = schema_items(conn)?;
     for item in &expected_items {
         if !actual_items.contains(item) {
@@ -537,7 +528,7 @@ fn verify_schema(conn: &Connection, version: i64) -> Result<(), StoreError> {
         }
     }
     for item in &actual_items {
-        if full_names.contains(&item.1) && !expected_items.contains(item) {
+        if full_names.contains(&space(item)) && !expected_items.contains(item) {
             return Err(StoreError::Sql(format!(
                 "store schema v{version} has unexpected {} {}",
                 item.0, item.1
@@ -559,7 +550,89 @@ fn verify_schema(conn: &Connection, version: i64) -> Result<(), StoreError> {
             _ => {}
         }
     }
+    check_definitions(conn, &expected, count, web)?;
+    // integrity_check does not read foreign keys. Check only the tables the migrations own.
+    for (kind, name, _) in &expected_items {
+        if kind == "table"
+            && conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_foreign_key_check(?1))",
+                [name],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(StoreError::Sql(format!(
+                "store schema v{version} has a foreign key violation in {name}"
+            )));
+        }
+    }
     Ok(())
+}
+
+// Builds the schema the first `count` migrations leave, run as `migrate` runs them: a web store
+// skips the v16/v17 gaps it still has, and one repaired at version `repaired` ran both there.
+fn replay(
+    count: usize,
+    (skip_16, skip_17): (bool, bool),
+    repaired: Option<usize>,
+) -> Result<Connection, StoreError> {
+    let conn = Connection::open_in_memory()?;
+    let mut late = Vec::new();
+    for (idx, migration) in MIGRATIONS.iter().take(count).enumerate() {
+        match idx {
+            15 if skip_16 => {}
+            16 if skip_17 => {}
+            15 | 16 if repaired.is_some() => late.push(migration.sql),
+            _ => conn.execute_batch(migration.sql)?,
+        }
+        if repaired == Some(idx + 1) {
+            for sql in late.drain(..) {
+                conn.execute_batch(sql)?;
+            }
+        }
+    }
+    Ok(conn)
+}
+
+// pragma_table_info does not report CHECK, DEFAULT or foreign key clauses, so compare each CREATE
+// text SQLite stored for a migration object. A web store repaired at v21 or later has the v16
+// columns after the v21 one on outbox_parts; accept that order only where `migrate` made it.
+fn check_definitions(
+    conn: &Connection,
+    expected: &Connection,
+    count: usize,
+    web: Option<(bool, bool)>,
+) -> Result<(), StoreError> {
+    let actual = definitions(conn)?;
+    let mismatch = |replayed: &Connection| -> Result<Option<String>, StoreError> {
+        Ok(definitions(replayed)?
+            .into_iter()
+            .find(|(key, sql)| actual.get(key) != Some(sql))
+            .map(|((_, name), _)| name))
+    };
+    let Some(name) = mismatch(expected)? else {
+        return Ok(());
+    };
+    if let Some(gaps) = web {
+        for repaired in 17..=count {
+            if mismatch(&replay(count, gaps, Some(repaired))?)?.is_none() {
+                return Ok(());
+            }
+        }
+    }
+    Err(StoreError::Sql(format!(
+        "store schema v{count} has a mismatched definition of {name}"
+    )))
+}
+
+// Keyed by (type, name): an owner trigger may share a migration table's name.
+fn definitions(
+    conn: &Connection,
+) -> Result<BTreeMap<(String, String), Option<String>>, StoreError> {
+    let mut stmt = conn
+        .prepare("SELECT type, name, sql FROM main.sqlite_schema WHERE name NOT GLOB 'sqlite_*'")?;
+    let rows = stmt.query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?;
+    rows.collect::<rusqlite::Result<BTreeMap<_, _>>>()
+        .map_err(StoreError::from)
 }
 
 fn schema_items(conn: &Connection) -> Result<BTreeSet<SchemaItem>, StoreError> {
@@ -592,7 +665,6 @@ fn index_columns(conn: &Connection, index: &str) -> Result<Vec<Option<String>>, 
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
@@ -678,8 +750,13 @@ mod tests {
     // Web stores shared the first fifteen migrations. A release opening a web v17 store
     // applied v18 onward, then failed when startup first read the missing delivery state.
     fn web_store(version: usize) -> Connection {
+        web_store_from(MIGRATIONS[0].sql, version)
+    }
+
+    fn web_store_from(init: &str, version: usize) -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        for migration in MIGRATIONS.iter().take(15) {
+        conn.execute_batch(init).unwrap();
+        for migration in MIGRATIONS.iter().take(15).skip(1) {
             conn.execute_batch(migration.sql).unwrap();
         }
         conn.execute_batch(
@@ -722,6 +799,18 @@ mod tests {
                 .unwrap();
             assert_eq!(state, "uncertain");
             check_reader(&conn, latest(), 11, &backup).unwrap();
+            // A repair at v24 put the v16 outbox_parts columns after the v21 one. A later
+            // backup of the repaired store is still written, then reused, with its web table.
+            let repaired = dir.join("repaired");
+            super::backup(&conn, latest(), &repaired).unwrap();
+            super::backup(&conn, latest(), &repaired).unwrap();
+            let repaired_copy =
+                Connection::open(repaired.join(format!("cataly-v{}.db", latest()))).unwrap();
+            let room: String = repaired_copy
+                .query_row("SELECT room FROM web_rooms", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(room, "kept");
+            drop(repaired_copy);
             let tx = conn.transaction().unwrap();
             assert_eq!(
                 lead::write(&tx, &lead::LeadWrite::DispatchRestartFollowUps, 2).unwrap(),
@@ -1130,10 +1219,98 @@ mod tests {
     }
 
     fn write_cataly_store_at(path: &Path, version: usize, marker: &str) {
+        write_store_at(path, MIGRATIONS[0].sql, version, marker);
+    }
+
+    // The v1 schema with the same columns: without 'error' in events.severity (a narrower writer)
+    // or with another job_runs.kept DEFAULT. Any other case keeps the migration text.
+    fn altered_init(case: &str) -> String {
+        let (from, to) = match case {
+            "narrowed-check" => (", 'error'", ""),
+            "changed-default" => ("NOT NULL DEFAULT 1", "NOT NULL DEFAULT 0"),
+            _ => return MIGRATIONS[0].sql.to_owned(),
+        };
+        let sql = MIGRATIONS[0].sql.replacen(from, to, 1);
+        assert_ne!(sql, MIGRATIONS[0].sql);
+        sql
+    }
+
+    fn variant_index(case: &str) -> Option<&'static str> {
+        match case {
+            "plain-index" | "not-unique" | "changed-partial" => Some("questions_bound"),
+            "changed-expression" => Some("lanes_handle"),
+            _ => None,
+        }
+    }
+
+    // An index variant needs a version that has the migration creating that index.
+    fn case_applies(version: usize, case: &str) -> bool {
+        variant_index(case).is_none_or(|name| {
+            let create = format!("INDEX {name} ON");
+            MIGRATIONS[..version]
+                .iter()
+                .any(|m| m.sql.contains(&create))
+        })
+    }
+
+    // A store at `version` that differs from the migrations only in `case`.
+    fn write_variant_at(path: &Path, case: &str, version: usize, is_web: bool) {
+        let init = altered_init(case);
+        if is_web {
+            write_web_store_at(path, &init, version, case);
+        } else {
+            write_store_at(path, &init, version, case);
+        }
+        alter_store(path, case);
+    }
+
+    // Recreates a migration index under its name and columns from other CREATE text, or adds a
+    // delivery of a missing event. pragma_index_info and integrity_check still match the original.
+    // Other cases are left as written.
+    fn alter_store(path: &Path, case: &str) {
+        if variant_index(case).is_none() && case != "orphan-row" {
+            return;
+        }
+        let conn = Connection::open(path).unwrap();
+        if let Some(name) = variant_index(case) {
+            let sql: String = conn
+                .query_row(
+                    "SELECT sql FROM main.sqlite_schema WHERE type = 'index' AND name = ?1",
+                    [name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let edited = match case {
+                "plain-index" => {
+                    let plain = sql.replacen("UNIQUE ", "", 1);
+                    plain.split(" WHERE").next().unwrap().trim_end().to_owned()
+                }
+                "not-unique" => sql.replacen("UNIQUE ", "", 1),
+                "changed-partial" => sql.replacen("state = 'open'", "state = 'chosen'", 1),
+                _ => sql.replacen("'$.handle'", "'$.key'", 1),
+            };
+            assert_ne!(edited, sql, "{case}");
+            conn.execute_batch(&format!("DROP INDEX {name}; {edited};"))
+                .unwrap();
+        } else {
+            // The bundled SQLite enforces foreign keys by default; a writer without it did not.
+            conn.execute_batch(
+                "PRAGMA foreign_keys = OFF; \
+                 INSERT INTO event_deliveries (event_id, destination, state, updated_ms) \
+                 VALUES (99, 'orphan-dest', 'sent', 1);",
+            )
+            .unwrap();
+        }
+        drop(conn);
+        crate::sys::fs::set_owner_only(path).unwrap();
+    }
+
+    fn write_store_at(path: &Path, init: &str, version: usize, marker: &str) {
         let mut conn = Connection::open(path).unwrap();
         let tx = conn.transaction().unwrap();
         for (idx, migration) in MIGRATIONS.iter().take(version).enumerate() {
-            tx.execute_batch(migration.sql).unwrap();
+            tx.execute_batch(if idx == 0 { init } else { migration.sql })
+                .unwrap();
             if !migration.additive {
                 tx.execute(
                     "INSERT INTO meta (key, value) VALUES ('min_reader', ?1) \
@@ -1156,8 +1333,8 @@ mod tests {
         crate::sys::fs::set_owner_only(path).unwrap();
     }
 
-    fn write_web_store_at(path: &Path, version: usize, marker: &str) {
-        let mem = web_store(version);
+    fn write_web_store_at(path: &Path, init: &str, version: usize, marker: &str) {
+        let mem = web_store_from(init, version);
         mem.execute(
             "INSERT INTO meta (key, value) VALUES ('marker', ?1)",
             [marker],
@@ -1250,22 +1427,30 @@ mod tests {
                 return None;
             }
             "valid-existing" => write_cataly_store_at(&target, version, "kept-existing"),
-            "valid-web-custom" => {
+            // An altered copy differs from the valid one only in a CHECK or DEFAULT clause. The
+            // owner's trigger shares a migration table's name in its own name space.
+            "valid-web-custom" | "narrowed-check" | "changed-default" => {
+                let init = altered_init(case);
                 if version >= 16 {
-                    write_web_store_at(&target, version, "kept-existing");
+                    write_web_store_at(&target, &init, version, "kept-existing");
                 } else {
-                    write_cataly_store_at(&target, version, "kept-existing");
+                    write_store_at(&target, &init, version, "kept-existing");
                 }
                 let conn = Connection::open(&target).unwrap();
                 if version == MIGRATIONS.len() {
                     conn.execute_batch(DELIVERY_RETRY).unwrap();
                     conn.execute_batch(RESTART_FOLLOW_UPS).unwrap();
                 }
-                conn.execute_batch("CREATE TABLE owner_custom (note TEXT NOT NULL);")
-                    .unwrap();
+                conn.execute_batch(
+                    "CREATE TABLE owner_custom (note TEXT NOT NULL); \
+                     CREATE TRIGGER events AFTER INSERT ON owner_custom BEGIN SELECT 1; END;",
+                )
+                .unwrap();
                 drop(conn);
                 crate::sys::fs::set_owner_only(&target).unwrap();
             }
+            "plain-index" | "not-unique" | "changed-partial" | "changed-expression"
+            | "orphan-row" => write_variant_at(&target, case, version, false),
             "empty" => crate::sys::fs::write_atomic(&target, b"").unwrap(),
             "truncated" => {
                 write_cataly_store_at(&target, version, "truncated");
@@ -1375,11 +1560,20 @@ mod tests {
             ("corrupt", false),
             ("high-floor", false),
             ("loose-perms", false),
+            ("narrowed-check", false),
+            ("changed-default", false),
+            ("plain-index", false),
+            ("not-unique", false),
+            ("changed-partial", false),
+            ("changed-expression", false),
+            ("orphan-row", false),
         ];
         let mut table = Vec::with_capacity(sources.len() * states.len());
         for source in sources {
             for state in states {
-                table.push((source, state));
+                if case_applies(source.0, state.0) {
+                    table.push((source, state));
+                }
             }
         }
         for reverse in [false, true] {
@@ -1392,7 +1586,7 @@ mod tests {
                 let db = dir.join("cataly.db");
                 let backup_dir = dir.join("backup");
                 if is_web {
-                    write_web_store_at(&db, version, "from-source");
+                    write_web_store_at(&db, MIGRATIONS[0].sql, version, "from-source");
                 } else {
                     write_cataly_store_at(&db, version, "from-source");
                 }
@@ -1460,7 +1654,7 @@ mod tests {
             _ => (12, false, None),
         };
         if is_web {
-            write_web_store_at(path, version, "src");
+            write_web_store_at(path, MIGRATIONS[0].sql, version, "src");
         } else {
             write_cataly_store_at(path, version, "src");
         }
@@ -1485,7 +1679,7 @@ mod tests {
             let mut backups = BTreeMap::new();
             for version in [1usize, MIGRATIONS.len()] {
                 for &(case, _) in slots {
-                    if case != "absent" {
+                    if case != "absent" && case_applies(version, case) {
                         let case_dir = dir.join(format!("v{version}-{case}"));
                         if let Some(bytes) = seed_backup_case(&case_dir, version, case) {
                             backups.insert((version, case), bytes);
@@ -1587,6 +1781,13 @@ mod tests {
             ("corrupt", false),
             ("high-floor", false),
             ("loose-perms", false),
+            ("narrowed-check", false),
+            ("changed-default", false),
+            ("plain-index", false),
+            ("not-unique", false),
+            ("changed-partial", false),
+            ("changed-expression", false),
+            ("orphan-row", false),
             ("valid-existing", true),
             ("valid-web-custom", true),
         ];
@@ -1610,7 +1811,9 @@ mod tests {
         for slot in slots {
             for fallback in fallbacks {
                 pairs.push((slot, fallback));
-                pairs.push((fallback, slot));
+                if case_applies(1, slot.0) {
+                    pairs.push((fallback, slot));
+                }
             }
         }
         for reverse in [false, true] {
@@ -1704,8 +1907,10 @@ mod tests {
                 write_cataly_store_at(&db, initial_version, "owner-v1");
             }
             let conn = Connection::open(&db).unwrap();
+            // The owner's trigger shares a migration table's name in its own name space.
             conn.execute_batch(
                 "CREATE TABLE owner_custom (note TEXT NOT NULL); \
+                 CREATE TRIGGER events AFTER INSERT ON owner_custom BEGIN SELECT 1; END; \
                  INSERT INTO owner_custom VALUES ('preserved');",
             )
             .unwrap();
@@ -1762,6 +1967,132 @@ mod tests {
                 assert_eq!(state, (1, "untouched".into()));
                 assert!(after.prepare("SELECT 1 FROM sessions").is_err());
                 assert_eq!(snapshot_dir(&backup_dir), before);
+            }
+        }
+    }
+
+    // Each case keeps the original's schema items, columns, index columns and integrity_check.
+    const VARIANT_CASES: [&str; 7] = [
+        "narrowed-check",
+        "changed-default",
+        "plain-index",
+        "not-unique",
+        "changed-partial",
+        "changed-expression",
+        "orphan-row",
+    ];
+
+    // The refusal names only the migration object, never its CREATE text or a row.
+    fn variant_error(case: &str) -> String {
+        match (case, variant_index(case)) {
+            (_, Some(name)) => format!("mismatched definition of {name}"),
+            ("narrowed-check", _) => "mismatched definition of events".into(),
+            ("changed-default", _) => "mismatched definition of job_runs".into(),
+            _ => "foreign key violation in event_deliveries".into(),
+        }
+    }
+
+    fn assert_variant_refused(err: &str, case: &str) {
+        assert!(err.contains(&variant_error(case)), "{case}: {err}");
+        assert!(
+            !err.contains("CREATE") && !err.contains("orphan-dest"),
+            "{case}: {err}"
+        );
+    }
+
+    #[test]
+    fn schema_variants_are_refused_although_columns_and_integrity_match() {
+        for version in [1usize, MIGRATIONS.len()] {
+            let v_i64 = i64::try_from(version).unwrap();
+            let dir = scratch("schema-variants");
+            let original = dir.join("original.db");
+            write_cataly_store_at(&original, version, "original");
+            assert!(verify_backup_path(&original, v_i64, v_i64).unwrap());
+            let good = Connection::open(&original).unwrap();
+            let items = schema_items(&good).unwrap();
+            for case in VARIANT_CASES
+                .into_iter()
+                .filter(|c| case_applies(version, c))
+            {
+                let path = dir.join(format!("{case}.db"));
+                write_variant_at(&path, case, version, false);
+                let bad = Connection::open(&path).unwrap();
+                assert_eq!(items, schema_items(&bad).unwrap(), "{case}");
+                for (kind, name, _) in &items {
+                    match kind.as_str() {
+                        "table" => assert_eq!(
+                            table_columns(&good, name).unwrap(),
+                            table_columns(&bad, name).unwrap()
+                        ),
+                        "index" => assert_eq!(
+                            index_columns(&good, name).unwrap(),
+                            index_columns(&bad, name).unwrap()
+                        ),
+                        _ => {}
+                    }
+                }
+                let integrity: String = bad
+                    .query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(integrity, "ok", "{case}");
+                if case == "orphan-row" {
+                    let violation: (String, String, i64) = bad
+                        .query_row(
+                            "SELECT \"table\", parent, fkid FROM pragma_foreign_key_check",
+                            [],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .unwrap();
+                    assert_eq!(violation, ("event_deliveries".into(), "events".into(), 0));
+                }
+                let err = verify_backup_path(&path, v_i64, v_i64).unwrap_err();
+                assert_variant_refused(&err.to_string(), case);
+                if case == "narrowed-check" {
+                    let write_error = "INSERT INTO events \
+                        (at_ms, job, subject, kind, severity, text, urgent, dry) \
+                        VALUES (1, 'job', 'subject', 'kind', 'error', 'text', 0, 0)";
+                    good.execute(write_error, []).unwrap();
+                    match bad.execute(write_error, []) {
+                        Err(rusqlite::Error::SqliteFailure(e, _)) => {
+                            assert_eq!(e.extended_code, rusqlite::ffi::SQLITE_CONSTRAINT_CHECK);
+                        }
+                        other => panic!("expected a CHECK failure, got {other:?}"),
+                    }
+                }
+            }
+        }
+
+        // A variant source is refused before a new backup is published or a valid one reused.
+        for case in VARIANT_CASES {
+            for (version, is_web) in [(1usize, false), (MIGRATIONS.len(), true)] {
+                if !case_applies(version, case) {
+                    continue;
+                }
+                for preseeded in [false, true] {
+                    let dir = scratch("variant-source");
+                    let db = dir.join("cataly.db");
+                    write_variant_at(&db, case, version, is_web);
+                    let backup_dir = dir.join("backup");
+                    if preseeded {
+                        seed_backup_case(&backup_dir, version, "valid-web-custom");
+                    }
+                    let before = snapshot_dir(&backup_dir);
+                    let err = open_store(&dir, &db, &backup_dir).unwrap_err();
+                    assert_variant_refused(&err.to_string(), case);
+                    assert_eq!(snapshot_dir(&backup_dir), before, "{case} v{version}");
+                    let source = Connection::open(&db).unwrap();
+                    let found: i64 = source
+                        .query_row("PRAGMA user_version", [], |r| r.get(0))
+                        .unwrap();
+                    assert_eq!(found, i64::try_from(version).unwrap(), "{case}");
+                    if is_web {
+                        assert!(
+                            source
+                                .prepare("SELECT retry_done FROM event_deliveries")
+                                .is_err()
+                        );
+                    }
+                }
             }
         }
     }
