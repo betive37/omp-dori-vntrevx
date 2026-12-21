@@ -1486,6 +1486,22 @@ mod update_safety {
         assert!(unit_env.contains("OPENAI=<unset>"), "{unit_env}");
     }
 
+    /// What a failed install with a login in its settings is told as, whatever the manager said.
+    fn unquoted(manager: &str, status: i32) -> String {
+        let (add, look) = if manager == "npm" {
+            let log = "those settings and npm's debug log (`_logs` in its cache folder)";
+            ("install", log)
+        } else {
+            ("add", "those settings")
+        };
+        format!(
+            "`{manager} {add} --global cataly@{}` failed with exit status {status}; its output is \
+             not shown because a registry or proxy setting holds a login; to see why, check {look} \
+             on this computer and keep what you find private",
+            bump(V1, 1)
+        )
+    }
+
     fn run_hub_env_case(case: HubEnvCase) {
         let (_github, discord, hub, binary) = discord_package_hub(case.service, case.trigger);
         let api_key = OsStr::new("sk-do-not-forward-1234567890");
@@ -1549,9 +1565,11 @@ mod update_safety {
         if case.service {
             assert_systemd_unit(&hub, &xdg, case.with_values);
         }
-        assert!(logged.contains("failed: npm ERR!"), "{logged}");
         if case.with_values {
-            assert!(logged.contains("[masked]"), "{logged}");
+            assert!(logged.contains(&unquoted("npm", 1)), "{logged}");
+            assert!(!logged.contains("npm ERR!"), "{logged}");
+        } else {
+            assert!(logged.contains("failed: npm ERR!"), "{logged}");
         }
         for secret in ["reg-sec", "prx-sec", "sec-ca.pem", "sk-do-not-forward"] {
             assert!(!logged.contains(secret), "{logged}");
@@ -1584,6 +1602,292 @@ mod update_safety {
                 run_hub_env_case(case);
             }
         }
+    }
+
+    /// The login in [`SETTINGS`]: as the setting holds it, encoded once more and decoded. Each part
+    /// holds `-zq`, which nothing else here does.
+    const USERINFO: &str = "user-zq:pass-zq%40xw";
+    const PASSWORD: &str = "pass-zq%40xw";
+    const ENCODED: &str = "pass-zq%2540xw";
+    const DECODED: &str = "pass-zq@xw";
+
+    /// One setting the package manager gets, and whether it holds a login.
+    type Setting = (&'static str, &'static str, bool);
+
+    const SETTINGS: [Setting; 8] = [
+        (
+            "NPM_CONFIG_REGISTRY",
+            "https://user-zq:pass-zq%40xw@npm.invalid/r/",
+            true,
+        ),
+        (
+            "NPM_CONFIG_REGISTRY",
+            "https://pass-zq%40xw@npm.invalid/",
+            true,
+        ),
+        (
+            "https_proxy",
+            "user-zq:pass-zq%40xw@proxy.invalid:8080",
+            true,
+        ),
+        (
+            "NPM_CONFIG_REGISTRY",
+            "https://npm.invalid/r/?auth=pass-zq%40xw",
+            true,
+        ),
+        ("NPM_CONFIG_REGISTRY", "https://npm.invalid/@scope/", false),
+        (
+            "NPM_CONFIG_REGISTRY",
+            "https://npm.invalid/r/?publictoken=a@b",
+            false,
+        ),
+        ("HTTPS_PROXY", "http://proxy.invalid:8080", false),
+        ("NPM_CONFIG_USERCONFIG", "/etc/npm/user@work.npmrc", false),
+    ];
+
+    /// What the failing manager says of its setting on its last line.
+    #[derive(Clone, Copy, Debug)]
+    enum Said {
+        Whole,
+        Userinfo,
+        Password,
+        Encoded,
+        Decoded,
+        /// The setting, with the kept output ending halfway through it.
+        Cut,
+    }
+
+    impl Said {
+        const ALL: [Self; 6] = [
+            Self::Whole,
+            Self::Userinfo,
+            Self::Password,
+            Self::Encoded,
+            Self::Decoded,
+            Self::Cut,
+        ];
+
+        /// The manager's output for the setting `value`, and its last line as shown when the
+        /// setting holds no login: the whole value, or the start left of it, is masked.
+        fn of(self, value: &str) -> (String, String) {
+            let (raw, shown) = match self {
+                Self::Whole | Self::Cut => (value, "[masked]"),
+                Self::Userinfo => (USERINFO, USERINFO),
+                Self::Password => (PASSWORD, PASSWORD),
+                Self::Encoded => (ENCODED, ENCODED),
+                Self::Decoded => (DECODED, DECODED),
+            };
+            let last = "ERR! via ";
+            // 256 KiB of each stream are kept.
+            let before = if matches!(self, Self::Cut) {
+                "x".repeat(256 * 1024 - 1 - last.len() - value.len() / 2) + "\n"
+            } else {
+                "ERR! first line\n".to_string()
+            };
+            (format!("{before}{last}{raw}\n"), format!("{last}{shown}"))
+        }
+    }
+
+    /// A fake npm or Bun that keeps the environment it got in `manager.env` and says the file
+    /// `said` on both streams. It installs `v2-bin` when there is one; else it fails with status 7,
+    /// having first removed the installed binary when `breaks` exists. The earlier version always
+    /// installs.
+    fn quoting_manager(hub: &TestHub, name: &str, dir: &Path) {
+        let script = format!(
+            "#!/bin/sh\nset -eu\nroot='{root}'\ndir='{dir}'\n\
+             case \"$*\" in *' cataly@{V1}')\n\
+                 cp '{BIN}' \"$dir/cataly.part\" && mv \"$dir/cataly.part\" \"$dir/cataly\"\n\
+                 exit 0 ;;\nesac\n\
+             env > \"$root/manager.env\"\n\
+             cat \"$root/said\"\n\
+             cat \"$root/said\" >&2\n\
+             if [ -e \"$root/v2-bin\" ]; then mv \"$root/v2-bin\" \"$dir/cataly\"; exit 0; fi\n\
+             if [ -e \"$root/breaks\" ]; then rm \"$dir/cataly\"; fi\n\
+             exit 7\n",
+            root = hub.root.display(),
+            dir = dir.display(),
+        );
+        executable(&hub.root.join("bin").join(name), &script);
+    }
+
+    /// The manager was really given `setting`.
+    fn assert_setting_passed(hub: &TestHub, (name, value, _): Setting) {
+        let env = lines_of(&hub.root.join("manager.env"));
+        assert!(env.contains(&format!("{name}={value}")), "{name}: {env:?}");
+    }
+
+    /// Each of `settings` with everything the manager can say of it, then the same in reverse.
+    fn quoting_cases(settings: &[Setting]) -> Vec<(Setting, Said)> {
+        let mut cases = Vec::new();
+        for &setting in settings {
+            cases.extend(Said::ALL.map(|said| (setting, said)));
+        }
+        let mut reversed = cases.clone();
+        reversed.reverse();
+        cases.append(&mut reversed);
+        cases
+    }
+
+    /// A hub's files with a package install of `manager` and its fake; no hub runs.
+    fn quoting_package(manager: &str) -> (FakeGithub, TestHub, PathBuf) {
+        let github = FakeGithub::start();
+        let mut hub = TestHub::new(&format!(
+            "[hub]\nlanguage = \"en\"\n[update]\napi_base = \"{}\"\ncheck = false\n",
+            github.base()
+        ));
+        trust_test_key(&mut hub);
+        hub.install_fake("omp");
+        publish_metadata(&github, &hub.root, &bump(V1, 1));
+        let (dir, binary) = if manager == "npm" {
+            let (_, dir, binary) = package_layout(&hub);
+            (dir, binary)
+        } else {
+            let home = std::fs::canonicalize(&hub.root).unwrap().join("bun");
+            let dir = home.join(format!("install/global/node_modules/cataly-{}", target()));
+            let binary = place_package(&dir);
+            (dir, binary)
+        };
+        quoting_manager(&hub, manager, &dir);
+        (github, hub, binary)
+    }
+
+    fn update_with(hub: &TestHub, binary: &Path, (name, value, _): Setting) -> Output {
+        with_env(hub, binary)
+            .env("PATH", fake_path(hub))
+            .env(name, value)
+            .arg("update")
+            .output()
+            .unwrap()
+    }
+
+    /// Given a login, npm or Bun can say any part of it in any form, so nothing it said is told;
+    /// without one its last line is told as before, the whole setting masked.
+    #[test]
+    fn a_failed_package_manager_given_a_login_is_not_quoted() {
+        let v2 = bump(V1, 1);
+        for (manager, add) in [("npm", "install"), ("bun", "add")] {
+            let (_github, hub, binary) = quoting_package(manager);
+            for (setting, said) in quoting_cases(&SETTINGS) {
+                let (raw, shown) = said.of(setting.1);
+                std::fs::write(hub.root.join("said"), raw).unwrap();
+                let out = update_with(&hub, &binary, setting);
+                let why = if setting.2 {
+                    unquoted(manager, 7)
+                } else {
+                    format!("`{manager} {add} --global cataly@{v2}` failed: {shown}")
+                };
+                let case = format!("{manager} {setting:?} {said:?}");
+                assert_eq!(out.status.code(), Some(6), "{case}: {}", text(&out));
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stderr),
+                    format!("cataly: held: {why}; nothing changed\n"),
+                    "{case}"
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout),
+                    format!("installing cataly {v2} with {manager}\n"),
+                    "{case}"
+                );
+                assert_setting_passed(&hub, setting);
+            }
+        }
+    }
+
+    #[test]
+    fn a_working_package_manager_given_a_login_is_not_quoted() {
+        let v2 = bump(V1, 1);
+        for manager in ["npm", "bun"] {
+            let (_github, hub, binary) = quoting_package(manager);
+            let report = json!({
+                "version": v2,
+                "target": target(),
+                "commit": "test",
+                "omp_minimum": "",
+                "extension_protocol": 1,
+                "service_refresh": false,
+            });
+            let [setting, ..] = SETTINGS;
+            for (setting, said) in quoting_cases(&[setting]) {
+                place_package(binary.parent().unwrap());
+                executable(
+                    &hub.root.join("v2-bin"),
+                    &format!("#!/bin/sh\nprintf '%s\\n' '{report}'\n"),
+                );
+                std::fs::write(hub.root.join("said"), said.of(setting.1).0).unwrap();
+                let out = update_with(&hub, &binary, setting);
+                let detail = format!("{manager} {said:?}: {}", text(&out));
+                assert!(out.status.success(), "{detail}");
+                assert!(detail.contains(&format!("{V1} -> {v2}")), "{detail}");
+                assert!(!detail.contains("ERR!"), "{detail}");
+                assert!(!detail.contains("-zq"), "{detail}");
+                assert_setting_passed(&hub, setting);
+            }
+        }
+    }
+
+    /// An update the hub starts, whose npm fails after it broke the install: the earlier version is
+    /// put back, and the hub started again tells the owner from `update.log` why.
+    fn run_told_case(setting: Setting, said: Said) {
+        let (name, value, login) = setting;
+        let (_github, _discord, hub, binary) = discord_package_hub(false, Trigger::Auto);
+        quoting_manager(&hub, "npm", binary.parent().unwrap());
+        std::fs::write(hub.root.join("breaks"), "").unwrap();
+        let (raw, shown) = said.of(value);
+        std::fs::write(hub.root.join("said"), raw).unwrap();
+        let mut first = Reaped(spawn_hub(&hub, &binary, &[(name, OsStr::new(value))]));
+
+        let update_log = hub.state().join("logs/update.log");
+        let logged = hub.until(Duration::from_secs(60), || {
+            std::fs::read_to_string(&update_log)
+                .ok()
+                .filter(|s| s.contains("\ncataly: ") && s.ends_with('\n'))
+        });
+        let _ = first.0.wait();
+        let told = hub.until(Duration::from_secs(30), || {
+            hub_version(&hub)?;
+            let event = hub
+                .events()
+                .into_iter()
+                .find(|e| e["kind"] == "update.auto")?;
+            Some(event["text"].as_str().unwrap_or_default().to_string())
+        });
+        stop_hub(&hub);
+
+        let case = format!("{setting:?} {said:?}");
+        let v2 = bump(V1, 1);
+        let why = if login {
+            unquoted("npm", 7)
+        } else {
+            format!("`npm install --global cataly@{v2}` failed: {shown}")
+        };
+        let ended = format!("switched back: {why}; {V1} runs again");
+        assert!(
+            logged.ends_with(&format!("\ncataly: {ended}\n")),
+            "{case}: {logged}"
+        );
+        assert_eq!(
+            told,
+            format!("The automatic update to {v2} did not install: {ended}"),
+            "{case}"
+        );
+        for seen in [&logged, &told] {
+            // The whole setting is masked as before, with a login or not; nothing at all is quoted
+            // with one.
+            assert!(!seen.contains(value), "{case}: {seen}");
+            if login {
+                assert!(!seen.contains("-zq"), "{case}: {seen}");
+                assert!(!seen.contains("ERR!"), "{case}: {seen}");
+            }
+        }
+        assert_setting_passed(&hub, setting);
+    }
+
+    #[test]
+    fn a_hub_update_logs_and_tells_no_login_its_package_manager_said() {
+        // Each switch back restarts a hub. Exercise the full output matrix in the CLI test.
+        let [login, _, _, _, plain, _, _, _] = SETTINGS;
+        run_told_case(login, Said::Decoded);
+        run_told_case(plain, Said::Whole);
     }
 
     #[test]

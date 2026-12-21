@@ -16,7 +16,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::command::{KILL_GRACE, Output, Spec, run};
+use super::command::{Exit, KILL_GRACE, Output, Spec, run};
 use super::install::BINARY;
 #[cfg(unix)]
 use super::install::EXTENSION;
@@ -46,6 +46,89 @@ pub(crate) const MANAGER_ENV: [&str; 12] = [
     "http_proxy",
     "no_proxy",
 ];
+
+/// The [`MANAGER_ENV`] settings whose value is a URL, which can carry a login.
+const URL_ENV: [&str; 5] = [
+    "NPM_CONFIG_REGISTRY",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "https_proxy",
+    "http_proxy",
+];
+
+/// The query parameters that carry a credential, by their exact names: OAuth's bearer token (RFC
+/// 6750), npm's own login settings, GitLab's token, the signed URLs of AWS, Google Cloud and Azure,
+/// and the plain names registries take a token or key under.
+const LOGIN_PARAMS: [&str; 17] = [
+    "access_token",
+    "_auth",
+    "_authToken",
+    "_password",
+    "npm_authToken",
+    "private_token",
+    "X-Amz-Credential",
+    "X-Amz-Security-Token",
+    "X-Amz-Signature",
+    "X-Goog-Credential",
+    "X-Goog-Signature",
+    "sig",
+    "auth",
+    "token",
+    "key",
+    "api_key",
+    "password",
+];
+
+/// Whether the setting `name` gives the package manager a login: user information before its URL's
+/// host, or a query parameter that carries one ([`LOGIN_PARAMS`]). An `@` in the path or in another
+/// parameter is no login. A proxy may leave out the scheme.
+fn holds_login(name: &str, value: &str) -> bool {
+    if !URL_ENV.contains(&name) {
+        return false;
+    }
+    let value = value.trim_start();
+    let scheme = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    };
+    let rest = value
+        .split_once(':')
+        .filter(|(before, after)| scheme(before) && after.starts_with(['/', '\\']))
+        .map_or(value, |(_, after)| after)
+        .trim_start_matches(['/', '\\']);
+    let (authority, after) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    // No host holds an `@`, encoded or not.
+    if authority.contains('@') || authority.contains("%40") {
+        return true;
+    }
+    // What follows a host's `:` is a port. Anything else there is the start of a password whose own
+    // `/`, `?` or `#` was left unencoded, with the `@` that ends it further on.
+    let port = authority
+        .rsplit(']')
+        .next()
+        .and_then(|host| host.split_once(':'));
+    let is_port = |port: &str| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    if after.contains('@') && port.is_some_and(|(_, port)| !is_port(port)) {
+        return true;
+    }
+    after
+        .split(['?', '&', ';', '#'])
+        .skip(1)
+        .filter_map(|parameter| parameter.split_once('='))
+        .any(|(name, _)| names_login(name))
+}
+
+/// Whether a URL's query parameter `name`, percent-decoded, is one of [`LOGIN_PARAMS`].
+fn names_login(name: &str) -> bool {
+    let mut parts = name.split('%');
+    let mut plain = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let byte = part.get(..2).and_then(|x| u8::from_str_radix(x, 16).ok());
+        plain.push(byte.map_or('%', char::from));
+        plain.push_str(byte.and_then(|_| part.get(2..)).unwrap_or(part));
+    }
+    LOGIN_PARAMS.contains(&plain.as_str())
+}
 
 /// Validates one forwarded environment value without quoting it on failure.
 pub(crate) fn check_env_value(name: &str, value: &OsStr, utf8: bool) -> Result<(), String> {
@@ -199,6 +282,26 @@ impl Manager {
         }
     }
 
+    /// Why installing `version` failed when the manager had a login ([`holds_login`]): nothing of
+    /// what it said, which can hold any part of that login in any form.
+    fn failed_unquoted(&self, version: &str, exit: Exit) -> String {
+        let how = match exit {
+            Exit::Code(code) => format!("exit status {code}"),
+            Exit::Signal(signal) => format!("signal {signal}"),
+            Exit::Unknown => "no exit status".to_owned(),
+        };
+        let look = match self {
+            Self::Npm { .. } => "those settings and npm's debug log (`_logs` in its cache folder)",
+            Self::Bun { .. } => "those settings",
+        };
+        format!(
+            "`{}` failed with {how}; its output is not shown because a registry or proxy setting \
+             holds a login; to see why, check {look} on this computer and keep what you find \
+             private",
+            self.install_hint(version)
+        )
+    }
+
     /// Installs `version` globally through this package manager.
     pub(crate) async fn install(&self, version: &str) -> Result<(), String> {
         let (argv, own) = self.install_command(version);
@@ -225,6 +328,9 @@ impl Manager {
         }
         if done.success() {
             return Ok(());
+        }
+        if env.iter().any(|(name, value)| holds_login(name, value)) {
+            return Err(self.failed_unquoted(version, done.exit));
         }
         let said = mask_output(
             &done.stderr,
@@ -615,6 +721,113 @@ mod env_tests {
                     assert!(err.contains(bad), "{err}");
                     assert!(!err.contains(forbidden), "{err}");
                 }
+            }
+        }
+    }
+
+    /// A login is told from where it stands in a setting's URL, never from words elsewhere in it.
+    #[test]
+    fn only_a_url_setting_with_a_login_silences_the_manager() {
+        let urls = [
+            "NPM_CONFIG_REGISTRY",
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "https_proxy",
+            "http_proxy",
+        ];
+        let values = [
+            ("https://user:pw@h.invalid/r/", true),
+            ("https://user:p%40w@h.invalid/r/", true),
+            ("https://user:pw%40h.invalid/r/", true),
+            ("https://tok@h.invalid/", true),
+            ("https://:pw@h.invalid/", true),
+            ("https:/user:pw@h.invalid/", true),
+            ("http://user:pw@[::1]:8080", true),
+            ("http://DOMAIN\\user:pw@h.invalid:8080", true),
+            ("\"http://user:pw@h.invalid:8080\"", true),
+            ("user:pw@h.invalid:8080", true),
+            ("//user:pw@h.invalid:8080", true),
+            ("user:pw@h.invalid/?next=http://x.invalid", true),
+            ("http://user:p/w@h.invalid:8080", true),
+            ("http://user:p?w@h.invalid:8080", true),
+            ("http://user:p#w@h.invalid:8080", true),
+            ("https://h.invalid/r/?auth=tok", true),
+            ("https://h.invalid/r/?key=tok", true),
+            ("https://h.invalid/r/?a=b&npm_auth%54oken=tok", true),
+            ("https://h.invalid/r/?X-Amz-Signature=tok", true),
+            ("https://h.invalid/r/#access_token=tok", true),
+            ("https://h.invalid/@scope/", false),
+            ("https://h.invalid:443/@scope/", false),
+            ("https://[::1]/@scope/", false),
+            ("http://[::1]:8080/@scope/", false),
+            ("h.invalid/@scope/", false),
+            ("https://h.invalid/r/?channel=a@b", false),
+            ("https://h.invalid/r/?keyword=token&sort_key=auth", false),
+            ("https://h.invalid/r/?100%=x&design=secret", false),
+            ("https://h.invalid/r/?publictoken=a@b", false),
+            ("https://h.invalid/r/?public%74oken=x", false),
+            ("https://h.invalid/r/?author=a@b", false),
+            ("https://h.invalid/r/?not-a-password=x", false),
+            ("https://h.invalid/r/?accesstoken=x&to-ken=x", false),
+            ("https://h.invalid/r/?oauth=x&monkey=x", false),
+            ("https://h.invalid/token/secret/", false),
+            ("http://password.invalid:8080", false),
+            ("h.invalid:8080", false),
+            ("", false),
+        ];
+        for name in MANAGER_ENV.iter().chain(MANAGER_ENV.iter().rev()) {
+            for (value, login) in values.iter().chain(values.iter().rev()) {
+                let expected = *login && urls.contains(name);
+                assert_eq!(holds_login(name, value), expected, "{name}={value}");
+            }
+        }
+    }
+
+    /// Each login parameter counts by its whole name, however it is encoded; a longer name does not.
+    #[test]
+    fn a_query_parameter_is_a_login_only_by_its_exact_name() {
+        for name in LOGIN_PARAMS.iter().chain(LOGIN_PARAMS.iter().rev()) {
+            let encoded: Vec<_> = name.bytes().map(|b| format!("%{b:02x}")).collect();
+            for (written, login) in [
+                ((*name).to_owned(), true),
+                (encoded.concat(), true),
+                (format!("x{name}"), false),
+                (format!("{name}x"), false),
+            ] {
+                let value = format!("https://h.invalid/r/?a=b&{written}=x");
+                let seen = holds_login("NPM_CONFIG_REGISTRY", &value);
+                assert_eq!(seen, login, "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unquoted_failure_names_the_command_and_how_it_ended() {
+        let npm = Manager::Npm {
+            prefix: "/p".into(),
+        };
+        let bun = Manager::Bun { home: "/b".into() };
+        for (exit, how) in [
+            (Exit::Code(1), "exit status 1"),
+            (Exit::Signal(9), "signal 9"),
+            (Exit::Unknown, "no exit status"),
+        ] {
+            for (manager, command, look) in [
+                (
+                    &npm,
+                    "npm install --global cataly@0.3.0",
+                    "those settings and npm's debug log (`_logs` in its cache folder)",
+                ),
+                (&bun, "bun add --global cataly@0.3.0", "those settings"),
+            ] {
+                assert_eq!(
+                    manager.failed_unquoted("0.3.0", exit),
+                    format!(
+                        "`{command}` failed with {how}; its output is not shown because a registry \
+                         or proxy setting holds a login; to see why, check {look} on this \
+                         computer and keep what you find private"
+                    )
+                );
             }
         }
     }

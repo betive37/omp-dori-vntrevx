@@ -232,9 +232,10 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     `cataly rollback` nor marked manual-only after a failed automatic switch or package downgrade, and with no voice
     call winding down) starts `cataly update --tag v<version>` in its own detached process or transient user unit;
     busy sessions hold that attempt until the next daily check. Turning `[update] check` off makes no network
-    request and starts no automatic update. For an npm or Bun install, the update process gets the package
-    manager's settings (its XDG folders, npm user config and registry, extra CA certificates, proxies) only when
-    they are in the running daemon's own environment; Cataly never writes the npm, certificate or proxy settings
+    request and starts no automatic update. For an npm or Bun install, the daemon forwards only the package
+    manager settings in its own environment (XDG folders, npm user config and registry, extra CA certificates,
+    proxies); under systemd the transient unit also inherits the user manager's environment unless overridden.
+    Cataly never writes the npm, certificate or proxy settings
     into the user service, and a `cataly update` run from the shell uses that shell's values. The values never
     appear on a command line, in a log or in an error: under systemd 250 or newer the transient unit gets them
     by name (`--setenv=NAME`) from `systemd-run`'s environment; before 250, or when `systemctl --version` cannot
