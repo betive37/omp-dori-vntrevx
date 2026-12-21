@@ -2140,6 +2140,29 @@ impl Reads {
             .collect()
     }
 
+    /// Only the failed child's own receipts can select a room for its notice.
+    pub(crate) fn room_of_deliveries(
+        &self,
+        relay: &str,
+        target: &str,
+        handle: &str,
+        deliveries: &[String],
+    ) -> rusqlite::Result<Option<String>> {
+        let deliveries = serde_json::to_string(deliveries)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        self.0
+            .query_row(
+                "SELECT h.room FROM handoffs h JOIN receipts r \
+                 ON (r.target, r.request_id) = (h.target, h.request_id) \
+                 JOIN inbox i ON i.id = r.inbox_id WHERE h.relay = ?1 AND h.target = ?2 \
+                 AND r.session = ?3 AND i.owner = 1 \
+                 AND i.delivery_id IN (SELECT value FROM json_each(?4)) ORDER BY i.id DESC LIMIT 1",
+                params![relay, target, handle, deliveries],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
     /// Recheck just before the reaction: a newer answer, deletion or reset wins.
     pub(crate) fn failure_current(
         &self,
@@ -2307,6 +2330,12 @@ mod tests {
             }
             tx.commit().unwrap();
         }
+        // An old child must not use a newer child's receipt to route a refusal notice.
+        let room = store
+            .read(|r| r.room_of_deliveries("discord", "lane", "earlier", &["b".into()]))
+            .await
+            .unwrap();
+        assert_eq!(room, None);
         let claim = RelayWrite::FailedTurn {
             relay: "discord".into(),
             room: "thread".into(),

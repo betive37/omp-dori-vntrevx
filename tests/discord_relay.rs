@@ -16,6 +16,8 @@
 mod category_answer_restart;
 #[path = "discord_relay/decisions.rs"]
 mod decisions;
+#[path = "discord_relay/fresh_restart.rs"]
+mod fresh_restart;
 #[path = "discord_relay/lane_questions.rs"]
 mod lane_questions;
 #[path = "discord_relay/migration.rs"]
@@ -24,6 +26,8 @@ mod migration;
 mod phone;
 #[path = "discord_relay/proof.rs"]
 mod proof;
+#[path = "discord_relay/restart_safety.rs"]
+mod restart_safety;
 mod support;
 
 use std::io::{BufRead, BufReader, Write};
