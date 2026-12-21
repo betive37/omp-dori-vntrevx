@@ -42,14 +42,13 @@ fn expected(caller: &Caller, source: Source, same: bool, op: &str, rec: &Record)
     }
     let intent = rec.intent.as_ref().map(|i| i.outcome.as_str());
     match (op, intent, rec.state) {
-        ("clean", _, _) => Ordinary,
         ("stop", _, State::Closed) => AlreadyStopped,
-        ("stop", Some("completed"), _) | ("reopen", Some("completed"), _) => FinishFirst,
+        ("stop" | "reopen", Some("completed"), _) => FinishFirst,
         ("stop", _, _) | ("close", Some("parked"), _) => Park,
         ("close", Some("completed"), _) => Complete,
         ("close", _, State::Starting | State::Closing | State::Closed) => WrongState,
         ("close", _, _) if override_allowed => Complete,
-        ("close", _, _) => Ordinary,
+        ("clean" | "close", _, _) => Ordinary,
         ("reopen", Some("parked"), _) | ("reopen", _, State::Closed) => NeedsSession,
         ("reopen", _, _) if override_allowed => NeedsSession,
         ("reopen", _, _) => WrongState,
@@ -182,7 +181,7 @@ async fn thread_owner_dispatch_table() {
             step: "cleaned".into(),
             receipt: vec![],
             lesson: None,
-            quiescence: Default::default(),
+            quiescence: crate::host::startup::Cleanup::default(),
         });
         db.execute("UPDATE lanes SET state=?1, record=?2, outcome=NULL, closed_ms=NULL WHERE key='registration'", params![state.name(), serde_json::to_string(&rec).unwrap()]).unwrap();
         let mut input = json!({"op":op,"key":rec.key});
