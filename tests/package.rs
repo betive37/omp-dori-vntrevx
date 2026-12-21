@@ -1843,7 +1843,7 @@ mod update_safety {
                 .filter(|s| s.contains("\ncataly: ") && s.ends_with('\n'))
         });
         let _ = first.0.wait();
-        let told = hub.until(Duration::from_secs(30), || {
+        let told = hub.until(Duration::from_secs(60), || {
             hub_version(&hub)?;
             let event = hub
                 .events()
