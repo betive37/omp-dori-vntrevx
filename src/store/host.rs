@@ -787,13 +787,17 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
          AND NOT EXISTS (SELECT 1 FROM lead_bindings b WHERE b.handle = s.handle)",
         [now - ONCE_KEEP_MS],
     )?;
-    // Receipts go with their session record (HOST req. 60), unless still open.
+    // Work session handles have no row in sessions. Keep a confirmed thread receipt
+    // through normal retention, still subject to the per-session cap (HOST req. 59-60).
     tx.execute(
         &format!(
             "DELETE FROM receipts AS r WHERE r.session IS NOT NULL \
-             AND NOT EXISTS (SELECT 1 FROM sessions WHERE handle = r.session) AND {SETTLED_RECEIPT}"
+             AND NOT EXISTS (SELECT 1 FROM sessions WHERE handle = r.session) AND {SETTLED_RECEIPT} \
+             AND (r.created_ms < ?1 OR (r.target, r.request_id) NOT IN (\
+                 SELECT target, request_id FROM handoffs \
+                 WHERE state = 'delivered' AND thread_owner_text IS NOT NULL))"
         ),
-        [],
+        [finished],
     )
     .map(drop)
 }
@@ -1673,7 +1677,7 @@ mod receipt_cap {
                     target: "lead".into(),
                     request_id: rid(n),
                     digest: format!("d-{n}"),
-                    owed: None,
+                    words: None,
                 }
             });
             relay_all(&store, handed.collect()).await;

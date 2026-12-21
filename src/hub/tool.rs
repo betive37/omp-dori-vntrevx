@@ -117,6 +117,8 @@ const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (m
     work.stop (key, message: the owner's request, reason?), work.submit (key, evidence?), \
     work.close (key, note?, message?: close on owner's word despite unsent work or failing checks), \
     work.reopen (key, note?, message?: restart now even while live, keeping the session and work), \
+    for stop, close and reopen only, message may also cite the owner's own request delivered \
+    directly to that work session in its thread, never a category assignment or another session; \
     work.clean (key, message: the owner's word; removes a closed session's kept worktree when only ignored files \
     such as build caches remain, deleting them with it), \
     work.send (key, text, id?, steer?, workflow?), work.read (key, count?), work.answer (key, dialog, answer). \

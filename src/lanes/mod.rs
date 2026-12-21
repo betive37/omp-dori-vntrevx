@@ -33,6 +33,8 @@ mod starts;
 mod startup;
 mod status;
 mod supervisor;
+#[cfg(test)]
+mod thread_owner_tests;
 mod workspace;
 
 use std::collections::HashMap;
@@ -863,7 +865,7 @@ impl<R: Runtime> Lanes<R> {
                 let key = key()?;
                 if caller != Caller::Owner {
                     let word = self
-                        .owner_word(input)
+                        .lifecycle_word(&caller, input, key)
                         .await?
                         .ok_or("stopping work requires the owner's message")?;
                     crate::hub::owner::once(&self.env.store, &word, &format!("work.stop:{key}"))
@@ -879,18 +881,17 @@ impl<R: Runtime> Lanes<R> {
                 )
             }
             "submit" => text(self.submit(key()?, None, p::EVIDENCE.text(input)).await?),
-            "close" => text(
-                self.close(
-                    key()?,
-                    p::NOTE.text(input).unwrap_or("closed by Cataly"),
-                    self.owner_word(input).await?,
-                )
-                .await?,
-            ),
-            "reopen" => text(
-                self.reopen(key()?, p::NOTE.text(input), self.owner_word(input).await?)
-                    .await?,
-            ),
+            "close" => {
+                let key = key()?;
+                let word = self.lifecycle_word(&caller, input, key).await?;
+                let note = p::NOTE.text(input).unwrap_or("closed by Cataly");
+                text(self.close(key, note, word).await?)
+            }
+            "reopen" => {
+                let key = key()?;
+                let word = self.lifecycle_word(&caller, input, key).await?;
+                text(self.reopen(key, p::NOTE.text(input), word).await?)
+            }
             "clean" => {
                 let word = self
                     .owner_word(input)
@@ -1295,6 +1296,22 @@ impl<R: Runtime> Lanes<R> {
             (false, "No command ran: built-in shell rule 0 refuses spending through omp usage reset. Only an owner-bound op can spend.".into())
         } else {
             (true, String::new())
+        }
+    }
+
+    /// Only the lead's stop, close and reopen may use a message delivered to this key.
+    async fn lifecycle_word(
+        &self,
+        caller: &Caller,
+        input: &Value,
+        key: &str,
+    ) -> Result<Option<crate::hub::owner::Word>, String> {
+        if *caller == Caller::Lead && p::MESSAGE.raw(input).is_some() {
+            crate::hub::owner::lifecycle_word(&self.env.store, input, key)
+                .await
+                .map(Some)
+        } else {
+            self.owner_word(input).await
         }
     }
 
@@ -2899,7 +2916,7 @@ struct OpenChecked {
 mod tests {
     use super::*;
 
-    async fn registration_lane(
+    pub(super) async fn registration_lane(
         store: Store,
         dir: &Path,
     ) -> (Arc<Lanes<crate::host::headless::Headless>>, Record) {

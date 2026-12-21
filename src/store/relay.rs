@@ -120,19 +120,22 @@ pub(crate) struct OwedRow {
     pub(crate) settled_ms: Option<i64>,
 }
 
-/// A new lead hand-off's owed words and strictly scoped proof for a Superkit citation.
+/// What the relay can attest at the first hand-off. A work thread never owes a lead reply.
 #[derive(Debug, Clone)]
-pub(crate) struct OwedReply {
-    pub(crate) text: String,
-    pub(crate) original_owner_sent_ms: Option<i64>,
-    /// Only present if the relay removed its own address from the words.
-    pub(crate) superkit_text: Option<String>,
+pub(crate) enum OwnerWords {
+    Lead {
+        text: String,
+        original_owner_sent_ms: Option<i64>,
+        /// Only present if the relay removed its own address from the words.
+        superkit_text: Option<String>,
+    },
+    Thread(String),
 }
 
 #[cfg(test)]
-impl From<&str> for OwedReply {
+impl From<&str> for OwnerWords {
     fn from(text: &str) -> Self {
-        Self {
+        Self::Lead {
             text: text.into(),
             original_owner_sent_ms: None,
             superkit_text: None,
@@ -225,7 +228,7 @@ pub(crate) enum RelayWrite {
         target: String,
         request_id: String,
         digest: String,
-        owed: Option<OwedReply>,
+        words: Option<OwnerWords>,
     },
     /// Takes the queued control, commits the setting if admitted, and queues its receipt.
     SuperkitCommand {
@@ -867,15 +870,24 @@ fn write_rows(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite::
             target,
             request_id,
             digest,
-            owed,
+            words,
         } => {
+            let thread_text = match words {
+                Some(OwnerWords::Thread(text)) => Some(text),
+                _ => None,
+            };
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO handoffs (relay, room, message, seq, target, request_id, digest, \
-                 state, answer, created_ms, updated_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'handed', 'waiting', ?8, ?8)",
-                params![relay, room, message, seq, target, request_id, digest, now],
+                 state, answer, created_ms, updated_ms, thread_owner_text) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'handed', 'waiting', ?8, ?8, ?9)",
+                params![relay, room, message, seq, target, request_id, digest, now, thread_text],
             )?;
-            if let Some(owed) = owed {
+            if let Some(OwnerWords::Lead {
+                text,
+                original_owner_sent_ms,
+                superkit_text,
+            }) = words
+            {
                 tx.execute(
                     "INSERT OR IGNORE INTO owed_replies
                      (relay, room, message, admitted_ms, text, original_owner_sent_ms, superkit_text) \
@@ -885,9 +897,9 @@ fn write_rows(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite::
                         room,
                         message,
                         now,
-                        owed.text,
-                        owed.original_owner_sent_ms.filter(|_| inserted != 0),
-                        owed.superkit_text.as_ref().filter(|_| inserted != 0)
+                        text,
+                        original_owner_sent_ms.filter(|_| inserted != 0),
+                        superkit_text.as_ref().filter(|_| inserted != 0)
                     ],
                 )?;
                 // When the owner last wrote, for the away digest (OJ req. 50).
@@ -952,7 +964,7 @@ fn write_superkit(
             target: SUPERKIT_TARGET.into(),
             request_id: request_id.clone(),
             digest: digest.clone(),
-            owed: None,
+            words: None,
         },
         now,
     )?;
@@ -1823,6 +1835,38 @@ impl Reads {
             .optional()
     }
 
+    /// Only the original direct route can supply the text. The relay records its target
+    /// before delivery, so require the owner's confirmed inbox entry for that exact request.
+    pub(crate) fn thread_owner_word(
+        &self,
+        relay: &str,
+        room: &str,
+        message: &str,
+        key: &str,
+    ) -> rusqlite::Result<Option<(String, i64)>> {
+        self.0
+            .query_row(
+                "SELECT h.thread_owner_text, h.created_ms, r.digest, i.text FROM handoffs h \
+                 JOIN receipts r ON r.target = h.target AND r.request_id = h.request_id \
+                 JOIN inbox i ON i.id = r.inbox_id AND i.target = h.target \
+                 WHERE h.relay = ?1 AND h.room = ?2 AND h.message = ?3 AND h.target = ?4 \
+                 AND h.state IN ('handed', 'delivered') AND h.thread_owner_text IS NOT NULL \
+                 AND i.owner = 1 AND i.sender = 'owner' AND i.state = 'delivered'",
+                params![relay, room, message, key],
+                |r| {
+                    // Retention can remove an inbox row before an open receipt. SQLite
+                    // may reuse its ID; the receipt must still match the delivered envelope.
+                    let digest = inbox::prompt_digest("owner", &r.get::<_, String>(3)?);
+                    if digest != r.get::<_, String>(2)? {
+                        return Ok(None);
+                    }
+                    Ok(Some((r.get(0)?, r.get(1)?)))
+                },
+            )
+            .optional()
+            .map(Option::flatten)
+    }
+
     /// An original, platform-authenticated owner message eligible to authorize a control.
     /// Legacy owed replies and messages containing examples never carry this proof.
     pub(crate) fn original_owner_word(
@@ -2296,6 +2340,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn thread_owner_requires_the_exact_confirmed_delivery_and_original_route() {
+        let (store, _writer, dir) = open_temp("thread-evidence");
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        let hand = |id: &str, words: Option<&str>| RelayWrite::Handed {
+            relay: "discord".into(),
+            room: "room".into(),
+            message: id.into(),
+            seq: 1,
+            target: "work".into(),
+            request_id: id.into(),
+            digest: "d".into(),
+            words: words.map(|s| OwnerWords::Thread(s.into())),
+        };
+        for (id, first) in [("1", Some("first")), ("2", None)] {
+            store.relay(hand(id, first)).await.unwrap();
+            store.relay(hand(id, Some("retry"))).await.unwrap();
+        }
+        let now = crate::sys::now_ms();
+        db.execute(
+            "INSERT INTO inbox (id,target,sender,text,urgent,owner,state,created_ms,updated_ms)
+            VALUES (1,'work','owner','body',1,1,'delivered',?1,?1),
+                   (2,'work','owner','body',1,1,'delivered',?1,?1)",
+            [now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO receipts (target,request_id,digest,inbox_id,created_ms,session)
+            VALUES ('work','1',?1,1,?2,'lane-handle'), ('work','2',?1,2,?2,'lane-handle')",
+            params![inbox::prompt_digest("owner", "body"), now],
+        )
+        .unwrap();
+        let reads = Reads(db);
+        let get = |id| {
+            reads
+                .thread_owner_word("discord", "room", id, "work")
+                .unwrap()
+                .map(|w| w.0)
+        };
+        assert_eq!(get("1").as_deref(), Some("first"));
+        assert_eq!(get("2"), None);
+        assert!(
+            reads
+                .owner_word("discord", "room", "1", inbox::LEAD)
+                .unwrap()
+                .is_none()
+        );
+        for change in [
+            "UPDATE inbox SET target='other'",
+            "UPDATE inbox SET sender='lead'",
+            "UPDATE inbox SET owner=0",
+            "UPDATE inbox SET state='in_doubt'",
+            "UPDATE inbox SET state='failed'",
+            "UPDATE inbox SET state='pending'",
+            "DELETE FROM inbox;
+             INSERT INTO inbox (target,sender,text,urgent,owner,state,created_ms,updated_ms)
+             VALUES ('work','owner','different message',1,1,'delivered',2,2)",
+            "UPDATE receipts SET inbox_id=NULL",
+            "DELETE FROM receipts",
+            "DELETE FROM inbox",
+            "DELETE FROM handoffs",
+        ] {
+            reads.0.execute_batch("SAVEPOINT missing").unwrap();
+            reads.0.execute_batch(change).unwrap();
+            assert_eq!(get("1"), None, "{change}");
+            reads
+                .0
+                .execute_batch("ROLLBACK TO missing; RELEASE missing")
+                .unwrap();
+        }
+        // A lane handle isn't a lead session. A sweep one minute later must not
+        // discard the direct receipt, but must still retire the ordinary one.
+        reads
+            .0
+            .execute("UPDATE handoffs SET state='delivered'", [])
+            .unwrap();
+        for age in [60_000, 60_000, KEEP_MS] {
+            store.maintain(now + age).await.unwrap();
+            assert_eq!(get("1").as_deref(), Some("first"));
+            assert!(reads.receipt("work", "2").unwrap().is_none());
+        }
+        store.maintain(now + KEEP_MS + 86_400_000).await.unwrap();
+        assert_eq!(get("1"), None);
+        assert!(reads.receipt("work", "1").unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn a_failed_turn_only_claims_waiting_messages_from_its_own_delivery_once() {
         let (store, _writer, dir) = open_temp("relay-failed-turn");
         {
@@ -2480,7 +2610,7 @@ mod tests {
             target: "lead".into(),
             request_id: "discord:c:12".into(),
             digest: "d".into(),
-            owed: Some("hi".into()),
+            words: Some("hi".into()),
         })
         .await
         .unwrap();
@@ -2530,7 +2660,7 @@ mod tests {
             target: "lead".into(),
             request_id: "slack:c:12".into(),
             digest: "d".into(),
-            owed: Some("hi".into()),
+            words: Some("hi".into()),
         })
         .await
         .unwrap();
@@ -2642,7 +2772,7 @@ mod tests {
             target: "lead".into(),
             request_id: "discord:c:12".into(),
             digest: "d".into(),
-            owed: Some("hi".into()),
+            words: Some("hi".into()),
         })
         .await
         .unwrap();
@@ -2720,7 +2850,7 @@ mod tests {
             target: "lead".into(),
             request_id: "discord:c:12".into(),
             digest: "d".into(),
-            owed: Some("hi".into()),
+            words: Some("hi".into()),
         })
         .await
         .unwrap();
@@ -2884,7 +3014,7 @@ mod tests {
                 target: target.into(),
                 request_id: format!("discord:c:{seq}"),
                 digest: "d".into(),
-                owed: None,
+                words: None,
             })
             .await
             .unwrap();
@@ -3051,7 +3181,7 @@ mod tests {
                 target: "lead".into(),
                 request_id: format!("discord:c:{seq}"),
                 digest: "d".into(),
-                owed: Some("hi".into()),
+                words: Some("hi".into()),
             })
             .await
             .unwrap();
@@ -3295,7 +3425,7 @@ mod tests {
                 target: inbox::LEAD.into(),
                 request_id: format!("discord:c:{seq}"),
                 digest: "d".into(),
-                owed: None,
+                words: None,
             })
             .await
             .unwrap();
@@ -3391,7 +3521,7 @@ mod tests {
                         target: inbox::LEAD.into(),
                         request_id: format!("{relay}:c:12"),
                         digest: "d".into(),
-                        owed: Some("hi".into()),
+                        words: Some("hi".into()),
                     },
                     old,
                 )
@@ -3604,7 +3734,7 @@ mod tests {
             target: "lead".into(),
             request_id: format!("discord:{room}:{seq}"),
             digest: "d".into(),
-            owed: None,
+            words: None,
         };
         store.relay(handed).await.unwrap();
         let doubt = RelayWrite::Doubt {

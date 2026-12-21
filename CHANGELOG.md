@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Cataly can now stop, close or reopen a work session on the owner's request in
+  that session's thread. Only a confirmed direct delivery to that session counts.
+  Older messages and requests routed by category do not qualify. Schema 25 adds
+  a nullable column. Rolling back to 0.2.31 needs no database restore. That
+  version ignores the column and leaves it empty for new messages.
 - `cataly status` and `cataly health` now distinguish a connected Discord Gateway from
   a working message handler. The hub warns about unreadable channels and processing delays
   even with no scheduled jobs. Temporarily inaccessible channels are checked again automatically

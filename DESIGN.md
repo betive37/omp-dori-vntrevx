@@ -635,7 +635,7 @@ inviting the bot.
   passed in a separate data field (OPC-08, OPC-11).
 - **The owner's word** is `hub::owner::word`: the op's `message` must name an owner message the relay
   admitted and handed to Cataly with words of his own. A non-owner's message, `[data]`, a replied-to or
-  forwarded message, an attachment alone, a work session's thread message, a tool result, a page or memory is not
+  forwarded message, an attachment alone, a tool result, a page or memory is not
   one. The store admits a disruptive act once per owner message and a reset once per account in that message.
   Timeouts, silence and recommendations never authorise (OPC-05, OPC-09, OPC-51).
 - Owner-bound ops on the `cataly` tool: `update.install`, `hub.restart`, `chat.restart`, `config.reload`,
@@ -650,6 +650,9 @@ inviting the bot.
   following a PR only reads it and reports to the owner, and unfollowing undoes it.
 - Work session overrides with `message` use the same `word` and `once`: `work.open` past the session or
   worker cap, `work.close` despite unsent work or open checks, and `work.reopen` of a live work session.
+  Only for `work.stop`, `work.close` and `work.reopen`, the lead can also cite the owner's own message
+  delivered directly to that work session in its thread. The original route and a confirmed inbox
+  receipt must agree on the key. A category assignment never grants this authority.
   Worktree preservation, session identity, spending and proven writer-exit boundaries still hold.
 - Work session tools cannot open, close, post to the owner or lift their own limits (OPC-57).
 - Cataly's goal tool may not create goals (Cataly idles without one, OPC-36); work session goals are set by the

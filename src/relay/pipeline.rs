@@ -34,7 +34,7 @@ use crate::omp::transcript::{self, Reply};
 use crate::store::Store;
 use crate::store::lead::SuperkitSource;
 use crate::store::relay::{
-    Arrived, FINAL_SUFFIX, HandoffRow, OWED_WINDOW_MS, OwedReply, PROGRESS_SUFFIX, PartRow,
+    Arrived, FINAL_SUFFIX, HandoffRow, OWED_WINDOW_MS, OwnerWords, PROGRESS_SUFFIX, PartRow,
     QueueKey, QueueRow, RESTART_RESULT_SUFFIX, Recall, RelayDone, RelayWrite, STOP_TARGET,
     SUPERKIT_TARGET, done_mark,
 };
@@ -80,11 +80,40 @@ pub(crate) enum Step {
     Deferred,
 }
 
+pub(crate) enum HandoffSource<'a> {
+    Room,
+    /// A new message in a Discord thread verified by the intake.
+    Thread,
+    Retry(&'a HandoffRow),
+}
+
 enum LaneRoute {
     Lead,
+    /// A new hand-off in the work session's own thread, never a category assignment or retry.
+    Thread(String),
     Work(String),
     Hold(String),
     Deferred,
+}
+
+fn bounded_words(text: &str) -> String {
+    let mut units = 0;
+    text.chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= OWED_UNITS
+        })
+        .collect()
+}
+
+impl LaneRoute {
+    fn thread_words(&self, inbound: &Inbound, source: &HandoffSource<'_>) -> Option<OwnerWords> {
+        (matches!(self, Self::Thread(_))
+            && matches!(source, HandoffSource::Thread)
+            && inbound.authenticated_owner
+            && !inbound.edited)
+            .then(|| OwnerWords::Thread(bounded_words(&inbound.text)))
+    }
 }
 
 /// An owner message for the arrival queue, live or found by a catch-up read.
@@ -1362,7 +1391,10 @@ impl<T: Runtime> Core<T> {
                 Step::Done
             }
             Some(h) if h.state == "handed" => self.recheck(row, &h, inbound).await?,
-            Some(h) => self.hand_off(row, inbound, read_at, Some(&h)).await?,
+            Some(h) => {
+                self.hand_off(row, inbound, read_at, HandoffSource::Retry(&h))
+                    .await?
+            }
             None => return Ok(None),
         }))
     }
@@ -1580,16 +1612,7 @@ impl<T: Runtime> Core<T> {
             .map_err(|e| e.to_string())
     }
 
-    fn owed_reply(&self, row: &QueueRow, inbound: &Inbound) -> OwedReply {
-        let bounded = |text: &str| -> String {
-            let mut units = 0;
-            text.chars()
-                .take_while(|c| {
-                    units += c.len_utf16();
-                    units <= OWED_UNITS
-                })
-                .collect()
-        };
+    fn owed_reply(&self, row: &QueueRow, inbound: &Inbound) -> OwnerWords {
         let proof = if inbound.authenticated_owner && !inbound.edited {
             self.relay
                 .control_text(row, &inbound.text)
@@ -1597,25 +1620,28 @@ impl<T: Runtime> Core<T> {
         } else {
             None
         };
-        OwedReply {
-            text: bounded(&inbound.text),
+        OwnerWords::Lead {
+            text: bounded_words(&inbound.text),
             original_owner_sent_ms: proof.map(|(_, sent)| sent),
             superkit_text: proof
                 .filter(|(control, _)| *control != inbound.text.as_str())
-                .map(|(control, _)| bounded(control)),
+                .map(|(control, _)| bounded_words(control)),
         }
     }
 
-    /// Hands a queued owner message to the lead (DISC-IN req. 46-47). `read_at` is its frame's read
-    /// time when it came live, for the wake latency; `found` is its hand-off record as the caller
-    /// just read it (`None`: it has none).
+    /// Hands a queued owner message to the lead or work session (DISC-IN req. 46-47).
+    /// `read_at` is its frame's read time when it came live, for the wake latency.
     pub(crate) async fn hand_off(
         self: &Arc<Self>,
         row: &QueueRow,
         inbound: &Inbound,
         read_at: Option<Instant>,
-        found: Option<&HandoffRow>,
+        source: HandoffSource<'_>,
     ) -> Result<Step, String> {
+        let found = match source {
+            HandoffSource::Retry(h) => Some(h),
+            HandoffSource::Room | HandoffSource::Thread => None,
+        };
         let digest = inbox::digest("relay", &inbound.stable);
         if let Some(h) = found {
             // Never handed again, whatever its content now.
@@ -1657,11 +1683,13 @@ impl<T: Runtime> Core<T> {
             |h| h.request_id.clone(),
         );
         // Only a message handed to Cataly needs a lead reminder (OPC-57).
-        let lane = match self.lane_route(&row.room, &mut text, saved).await? {
+        let route = self.lane_route(&row.room, &mut text, saved).await?;
+        let words = route.thread_words(inbound, &source);
+        let (lane, words) = match route {
             LaneRoute::Deferred => return Ok(Step::Deferred),
             LaneRoute::Hold(why) => return self.hold(&row.room, &row.message, &why).await,
-            LaneRoute::Lead => None,
-            LaneRoute::Work(key) => Some(key),
+            LaneRoute::Lead => (None, Some(self.owed_reply(row, inbound))),
+            LaneRoute::Work(key) | LaneRoute::Thread(key) => (Some(key), words),
         };
         let handed = RelayWrite::Handed {
             relay: self.name.into(),
@@ -1671,7 +1699,7 @@ impl<T: Runtime> Core<T> {
             target: lane.clone().unwrap_or_else(|| inbox::LEAD.into()),
             request_id: request_id.clone(),
             digest,
-            owed: lane.is_none().then(|| self.owed_reply(row, inbound)),
+            words,
         };
         if let Some(key) = lane {
             if saved.is_none() {
@@ -1764,7 +1792,7 @@ impl<T: Runtime> Core<T> {
             return Ok(LaneRoute::Work(key));
         }
         Ok(match route {
-            Some(Ok(key)) => LaneRoute::Work(key),
+            Some(Ok(key)) => LaneRoute::Thread(key),
             Some(Err(why)) => LaneRoute::Hold(why),
             None => LaneRoute::Lead,
         })
@@ -1918,7 +1946,7 @@ impl<T: Runtime> Core<T> {
             target: STOP_TARGET.into(),
             request_id: self.request_id(&row.room, &row.message),
             digest: inbox::digest("relay", &inbound.stable),
-            owed: None,
+            words: None,
         };
         self.store.relay(taken).await.map_err(|e| e.to_string())?;
         self.finish(&row.room, &row.message, Some("delivered"))
@@ -2198,7 +2226,10 @@ impl<T: Runtime> Core<T> {
         };
         match receipt {
             Some(r) => self.apply(row, &r, &h.target).await,
-            None => self.hand_off(row, inbound, None, Some(h)).await,
+            None => {
+                self.hand_off(row, inbound, None, HandoffSource::Retry(h))
+                    .await
+            }
         }
     }
 
@@ -3674,6 +3705,71 @@ fn lane_line(owner: Result<String, String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_owner_input_table() {
+        let saved = HandoffRow {
+            room: "room".into(),
+            message: "msg".into(),
+            seq: 1,
+            target: "w-3".into(),
+            request_id: "discord:room:msg".into(),
+            digest: "d".into(),
+            state: "handed".into(),
+            answer: "waiting".into(),
+            created_ms: 1,
+        };
+        let sources = [
+            HandoffSource::Room,
+            HandoffSource::Thread,
+            HandoffSource::Retry(&saved),
+        ];
+        let routes = [
+            LaneRoute::Lead,
+            LaneRoute::Thread("w-3".into()),
+            LaneRoute::Work("w-3".into()),
+            LaneRoute::Hold("conflict".into()),
+            LaneRoute::Deferred,
+        ];
+        let mut cases = Vec::new();
+        for (index, route) in routes.iter().enumerate() {
+            for auth in [true, false] {
+                for edit in [true, false] {
+                    for source in 0..sources.len() {
+                        for text in ["own", "", "  "] {
+                            cases.push((index, route, auth, edit, source, text));
+                        }
+                    }
+                }
+            }
+        }
+        for &(index, route, auth, edit, source, text) in cases.iter().chain(cases.iter().rev()) {
+            let inbound = Inbound {
+                room: "room".into(),
+                parent: None,
+                message: "msg".into(),
+                seq: 1,
+                reply_to: Some("earlier".into()),
+                text: text.into(),
+                data: vec!["not the owner".into()],
+                attachments: vec!["file".into()],
+                plain: false,
+                authenticated_owner: auth,
+                edited: edit,
+                stable: String::new(),
+            };
+            let actual = match route.thread_words(&inbound, &sources[source]) {
+                Some(OwnerWords::Thread(value)) => Some(value),
+                None => None,
+                Some(OwnerWords::Lead { .. }) => panic!("thread input cannot owe a lead reply"),
+            };
+            let expected = match (index, auth, edit, source) {
+                (1, true, false, 1) => Some(text),
+                _ => None,
+            };
+            assert_eq!(actual.as_deref(), expected);
+        }
+    }
 
     #[test]
     fn stuck_deliveries_are_forgotten_once_settled() {
