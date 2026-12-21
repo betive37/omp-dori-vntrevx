@@ -33,8 +33,6 @@ mod starts;
 mod startup;
 mod status;
 mod supervisor;
-#[cfg(test)]
-mod thread_owner_tests;
 mod workspace;
 
 use std::collections::HashMap;
@@ -2911,6 +2909,9 @@ struct OpenChecked {
     kickoff: Option<String>,
     owner_tag: Option<String>,
 }
+
+#[cfg(test)]
+mod thread_owner_tests;
 
 #[cfg(test)]
 mod tests {
