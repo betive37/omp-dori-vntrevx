@@ -1012,7 +1012,7 @@ mod tests {
                 read_frame(&mut peer).await.unwrap().unwrap(),
                 Frame::new(id, Kind::Close, Vec::new())
             );
-            assert!(send_data(&mut peer, id, 1).await.is_empty());
+            assert_eq!(send_data(&mut peer, id, 1).await, Vec::<Frame>::new());
             assert!(!mux.is_closed());
         }
     }
