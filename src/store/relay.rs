@@ -1587,16 +1587,15 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
             FINAL_SUFFIX
         ],
     )?;
-    // A failed hand-off cannot be retried, even before the room is released.
-    // Removing a watch can leave a 'handed' row with no queue entry. The
-    // inbox may still deliver it; host retention runs first and keeps recent
-    // deliveries. Admission timestamps distinguish reused inbox row IDs.
+    // Routing can outlive the proof. Only a queued 'handed' row can retry.
+    // Host retention runs first and keeps open or recently delivered inbox
+    // rows. Admission timestamps distinguish reused inbox row IDs.
     tx.execute(
         "UPDATE handoffs AS h SET thread_owner_text = NULL \
          WHERE h.thread_owner_text IS NOT NULL AND h.updated_ms < ?1 \
-         AND (h.state = 'failed' OR (h.state = 'handed' AND NOT EXISTS (\
+         AND (h.state <> 'handed' OR NOT EXISTS (\
              SELECT 1 FROM arrival_queue q WHERE q.relay = h.relay \
-             AND q.room = h.room AND q.message = h.message))) \
+             AND q.room = h.room AND q.message = h.message)) \
          AND NOT EXISTS (SELECT 1 FROM receipts r JOIN inbox i ON i.id = r.inbox_id \
              AND i.target = r.target AND i.created_ms = r.created_ms \
              WHERE r.target = h.target AND r.request_id = h.request_id AND i.state <> 'failed')",
@@ -2358,14 +2357,13 @@ mod tests {
     fn thread_owner_retention_keeps_retries_but_forgets_finished_words() {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
         crate::store::schema::migrate(&mut db, std::path::Path::new("")).unwrap();
-        // Same message number in different rooms. Only a failed hand-off is
-        // terminal even while the room still holds its queue entry.
+        // Same message number in different rooms. A held failure is not a retry.
         let cases = [
             ("held", "failed", true, false),
             ("released", "failed", false, false),
             ("removed", "handed", false, false),
             ("deferred", "handed", true, true),
-            ("doubt", "in_doubt", false, true),
+            ("doubt", "in_doubt", false, false),
         ];
         for delta in [-1, 0, 1] {
             for reverse in [false, true] {
@@ -2460,6 +2458,13 @@ mod tests {
                 matches!(state, "pending" | "sent" | "in_doubt"),
                 "{state}"
             );
+            if state == "in_doubt" {
+                tx.execute("UPDATE handoffs SET state='in_doubt'", [])
+                    .unwrap();
+                assert_eq!(sweep(KEEP_MS + 5).as_deref(), Some("words"));
+                tx.execute("UPDATE inbox SET state='failed'", []).unwrap();
+                assert_eq!(sweep(KEEP_MS + 6), None);
+            }
         }
     }
 
@@ -2467,11 +2472,16 @@ mod tests {
     async fn thread_owner_requires_the_exact_confirmed_delivery_and_original_route() {
         let (store, _writer, dir) = open_temp("thread-evidence");
         let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        // An earlier item prevents the position advancing past message 1.
+        // Its delivered hand-off must survive for routing, not as proof.
+        for seq in [0, 1, 2] {
+            store.relay(arrive("room", seq)).await.unwrap();
+        }
         let hand = |id: &str, words: Option<&str>| RelayWrite::Handed {
             relay: "discord".into(),
             room: "room".into(),
             message: id.into(),
-            seq: 1,
+            seq: id.parse().unwrap(),
             target: "work".into(),
             request_id: id.into(),
             digest: "d".into(),
@@ -2535,10 +2545,17 @@ mod tests {
         }
         // A lane handle isn't a lead session. A sweep one minute later must not
         // discard the direct receipt, but must still retire the ordinary one.
-        reads
-            .0
-            .execute("UPDATE handoffs SET state='delivered'", [])
-            .unwrap();
+        for id in ["1", "2"] {
+            store
+                .relay(RelayWrite::Finish {
+                    relay: "discord".into(),
+                    room: "room".into(),
+                    message: id.into(),
+                    state: Some("delivered".into()),
+                })
+                .await
+                .unwrap();
+        }
         for age in [60_000, 60_000, KEEP_MS] {
             store.maintain(now + age).await.unwrap();
             assert_eq!(get("1").as_deref(), Some("first"));
@@ -2547,6 +2564,16 @@ mod tests {
         store.maintain(now + KEEP_MS + 86_400_000).await.unwrap();
         assert_eq!(get("1"), None);
         assert!(reads.receipt("work", "1").unwrap().is_none());
+        let words = reads
+            .0
+            .query_row(
+                "SELECT thread_owner_text FROM handoffs WHERE relay='discord' AND room='room' \
+                 AND message='1' AND target='work' AND state='delivered'",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap();
+        assert_eq!(words, None);
     }
 
     #[tokio::test]
