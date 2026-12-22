@@ -328,6 +328,7 @@ fn publish(
     written: impl FnOnce(File),
 ) -> Result<(), FsError> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let replace = !matches!(mode, Publication::Create);
     #[cfg(windows)]
     let (absolute, _parents) = windows::publication_path(path, replace)?;
     #[cfg(windows)]
@@ -351,7 +352,7 @@ fn publish(
         file.sync_all().map_err(|e| FsError::io(&tmp, e))?;
         written(file);
         #[cfg(windows)]
-        return windows::publish_move(&tmp, path, replace).map_err(|e| FsError::io(path, e));
+        return windows::publish_move(&tmp, path, mode).map_err(|e| FsError::io(path, e));
         #[cfg(unix)]
         {
             if replace {
