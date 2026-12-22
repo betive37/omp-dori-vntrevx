@@ -708,33 +708,36 @@ impl<R: Runtime> Lanes<R> {
         // The thread shows the end while the close is still recorded: a hub that stops in between
         // finishes the close again at its start, and sets the same tag again.
         self.status_word(&rec).await;
-        self.save(
+        // A reopen replaces closed_ms. Commit the end event with this run's receipt so
+        // neither a crash nor the next run can erase the trigger for a promised reply.
+        let note = format!("closed {}: {}", intent.outcome, intent.note);
+        let save = Self::record_save(&rec, Some(rev), Some(note), None)?;
+        let reason = if intent.outcome == "completed" {
+            "finished"
+        } else {
+            "stopped"
+        };
+        let emit = Emit::new(
+            EventKind::WorkEnded,
+            Severity::Info,
+            rec.desk_draft.is_none(),
+            &rec.key,
+        )
+        .with("lane", &rec.key)
+        .with("reason", reason);
+        self.commit_record(
             &rec,
-            Some(rev),
-            Some(format!("closed {}: {}", intent.outcome, intent.note)),
+            super::LaneWrite::SaveWithNotice {
+                save: Box::new(save),
+                notice: crate::jobs::event::build("hub", emit, &[], false, &[], now_ms()),
+            },
         )
         .await?;
+        self.env.event_stream.wake_after_commit();
         self.spend
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&rec.key);
-        self.emit(
-            Emit::new(
-                EventKind::WorkEnded,
-                Severity::Info,
-                rec.desk_draft.is_none(),
-                &rec.key,
-            )
-            .with("lane", &rec.key)
-            .with(
-                "reason",
-                if intent.outcome == "completed" {
-                    "finished"
-                } else {
-                    "stopped"
-                },
-            ),
-        );
         Ok(super::preservation::close_answer(
             &intent.outcome,
             &rec.receipt,

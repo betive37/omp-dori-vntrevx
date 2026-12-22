@@ -674,7 +674,6 @@ fn capital(os: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tokio::sync::{Notify, watch};
@@ -709,12 +708,7 @@ mod tests {
         expected_outcome: Option<&'static str>,
     }
 
-    fn test_lanes(
-        store: Store,
-        dir: &Path,
-        events: Arc<Mutex<Vec<(String, EventKind)>>>,
-        starts: Arc<AtomicUsize>,
-    ) -> Arc<Lanes<Headless>> {
+    fn test_lanes(store: Store, dir: &Path, starts: Arc<AtomicUsize>) -> Arc<Lanes<Headless>> {
         let cfg = crate::config::parse(
             "[workers.box]\ndestination = \"dev@box\"\n\
              [workers.other]\ndestination = \"dev@other\"\n",
@@ -731,11 +725,12 @@ mod tests {
             event_stream: crate::jobs::Stream::new(store.clone(), Arc::new(Notify::new())),
             store,
             state_dir: dir.to_path_buf(),
-            events: Arc::new(move |emit| {
-                events
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push((emit.subject, emit.kind));
+            events: Arc::new(|emit| {
+                assert_ne!(
+                    emit.kind,
+                    EventKind::WorkEnded,
+                    "close must commit its own event"
+                );
             }),
             make: Box::new(move |_, _, _| {
                 starts.fetch_add(1, Ordering::SeqCst);
@@ -855,25 +850,24 @@ mod tests {
         }
     }
 
-    async fn assert_case_outcome(
-        lanes: &Lanes<Headless>,
-        store: &Store,
-        events: &Mutex<Vec<(String, EventKind)>>,
-        case: &Case,
-    ) {
+    async fn assert_case_outcome(lanes: &Lanes<Headless>, store: &Store, case: &Case) {
         assert_eq!(
             std::fs::read_to_string(case.dir.join("keep.txt")).unwrap(),
             "retained"
         );
         let (saved, rev) = lanes.load(&case.key).await.unwrap();
         let key = case.key.clone();
-        let history = store.read(move |r| r.lane_history(&key)).await.unwrap();
-        let ended = events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(subject, kind)| subject == &case.key && *kind == EventKind::WorkEnded)
-            .count();
+        let (history, ended) = store
+            .read(move |r| {
+                let ended = r
+                    .events_after(0, 1000)?
+                    .iter()
+                    .filter(|e| e.subject == key && e.kind == EventKind::WorkEnded.name())
+                    .count();
+                Ok((r.lane_history(&key)?, ended))
+            })
+            .await
+            .unwrap();
         if let Some(outcome) = case.expected_outcome {
             assert_eq!(saved.state, State::Closed, "{}", case.key);
             assert_eq!(saved.outcome.as_deref(), Some(outcome), "{}", case.key);
@@ -906,14 +900,8 @@ mod tests {
         ];
         for reverse in [false, true] {
             let (store, _writer, dir) = crate::store::tests::open_temp("worker-close-table");
-            let events = Arc::new(Mutex::new(Vec::new()));
             let starts = Arc::new(AtomicUsize::new(0));
-            let lanes = test_lanes(
-                store.clone(),
-                &dir,
-                Arc::clone(&events),
-                Arc::clone(&starts),
-            );
+            let lanes = test_lanes(store.clone(), &dir, Arc::clone(&starts));
             let mut cases = Vec::new();
             let mut idx = 0;
             for worker in [None, Some("box"), Some("other")] {
@@ -944,7 +932,10 @@ mod tests {
             for case in &cases {
                 lanes.finish_worker_close(&case.key, "box").await;
             }
-            let ended_after_first = events.lock().unwrap().len();
+            let ended_after_first = store
+                .read(crate::store::Reads::last_event_id)
+                .await
+                .unwrap();
             // Repeated sweeps (in both orders) must neither re-save held failures nor re-close.
             for case in &cases {
                 lanes.finish_worker_close(&case.key, "box").await;
@@ -953,9 +944,15 @@ mod tests {
                 lanes.finish_worker_close(&case.key, "box").await;
             }
             assert_eq!(starts.load(Ordering::SeqCst), 0);
-            assert_eq!(events.lock().unwrap().len(), ended_after_first);
+            assert_eq!(
+                store
+                    .read(crate::store::Reads::last_event_id)
+                    .await
+                    .unwrap(),
+                ended_after_first
+            );
             for case in &cases {
-                assert_case_outcome(&lanes, &store, &events, case).await;
+                assert_case_outcome(&lanes, &store, case).await;
             }
         }
     }
@@ -965,13 +962,7 @@ mod tests {
         use crate::host::lead::ownership::{Ownership, held_on};
 
         let (store, _writer, dir) = crate::store::tests::open_temp("worker-close-match");
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let lanes = test_lanes(
-            store.clone(),
-            &dir,
-            Arc::clone(&events),
-            Arc::new(AtomicUsize::new(0)),
-        );
+        let lanes = test_lanes(store.clone(), &dir, Arc::new(AtomicUsize::new(0)));
         let mut case = build_case(
             &dir,
             0,
@@ -1004,7 +995,7 @@ mod tests {
         assert_eq!(held_on(&dir, "box").unwrap(), 2);
         lanes.finish_worker_close(&case.key, "box").await;
         case.expected_outcome = Some("completed");
-        assert_case_outcome(&lanes, &store, &events, &case).await;
+        assert_case_outcome(&lanes, &store, &case).await;
         assert_eq!(held_on(&dir, "box").unwrap(), 1);
         assert_eq!(
             crate::host::lead::ownership::reconcile(&dir, "other-attempt")
@@ -1019,14 +1010,8 @@ mod tests {
         use crate::host::lead::ownership::{Ownership, held_on, recorded};
 
         let (store, _writer, dir) = crate::store::tests::open_temp("worker-close-proof");
-        let events = Arc::new(Mutex::new(Vec::new()));
         let starts = Arc::new(AtomicUsize::new(0));
-        let lanes = test_lanes(
-            store.clone(),
-            &dir,
-            Arc::clone(&events),
-            Arc::clone(&starts),
-        );
+        let lanes = test_lanes(store.clone(), &dir, Arc::clone(&starts));
         for (idx, intent_case, outcome) in [
             (0, IntentCase::CloseIntent, "completed"),
             (1, IntentCase::StopIntent, "parked"),
@@ -1061,7 +1046,7 @@ mod tests {
                 })
                 .await;
             assert_eq!(lookups.load(Ordering::SeqCst), 1, "{}", case.key);
-            assert_case_outcome(&lanes, &store, &events, &case).await;
+            assert_case_outcome(&lanes, &store, &case).await;
             let (saved, _) = lanes.load(&case.key).await.unwrap();
             assert_eq!(saved.startup_cleanup, Some(Cleanup::WorkerReaped));
             assert!(recorded(&dir, handle).unwrap());
