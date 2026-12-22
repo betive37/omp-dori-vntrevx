@@ -699,6 +699,372 @@ fn a_new_watch_catches_up_its_active_threads_from_the_reload() {
     assert!(hub.stop().success());
 }
 
+/// Config is already live, but the new parent's initial probe is still running.
+/// Neither active discovery nor history can rescue the Gateway-only message.
+#[test]
+fn a_thread_lookup_waits_for_its_new_parent_to_finish_reloading() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    hub.start();
+    ready(&hub, &fake);
+    fake.channel(THIRD, 11, Some(NEW));
+    fake.channel(CATEGORY, 0, None);
+    let release = fake.hold_history(NEW);
+    let id = std::thread::scope(|scope| {
+        scope.spawn(|| reload_without_jobs(&hub, &[CH, NEW]));
+        fake.wait(WAIT, |f| {
+            f.calls("GET", &format!("/channels/{NEW}/messages")).pop()
+        });
+        let id = fresh(1);
+        fake.gw(Gw::Dispatch(
+            "MESSAGE_CREATE",
+            FakeDiscord::message(THIRD, id, OWNER, "during parent probe"),
+        ));
+        // The resolver handles one lookup at a time. A second one proves the first
+        // has made its eligibility decision before the parent can enter the watch.
+        fake.wait(WAIT, |f| {
+            f.calls("GET", &format!("/channels/{THIRD}")).pop()
+        });
+        fake.say(FakeDiscord::message(CATEGORY, id + 1, OWNER, "outside"));
+        fake.wait(WAIT, |f| {
+            f.calls("GET", &format!("/channels/{CATEGORY}")).pop()
+        });
+        release.send(()).unwrap();
+        id
+    });
+    answered(&fake, THIRD, id);
+    assert_eq!(fake.connections().len(), 1);
+    assert!(replies_to(&fake, CATEGORY, id + 1).is_empty());
+    assert!(hub.stop().success());
+}
+
+/// The first lookup exhausts the REST client's three tries. A later pass and RESUMED
+/// must not move the cursor beyond the owner message that prompted the lookup.
+#[test]
+fn a_failed_thread_lookup_survives_a_live_pass_and_resume() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    hub.start();
+    ready(&hub, &fake);
+    let lookup = format!("/channels/{THIRD}");
+    fake.fail_reads_times(&lookup, 503, 3);
+    let first = fresh(1);
+    fake.say(FakeDiscord::message(
+        THIRD,
+        first,
+        OWNER,
+        "before discovery",
+    ));
+    fake.wait(WAIT, |f| (f.calls("GET", &lookup).len() >= 3).then_some(()));
+    fake.start_thread(CH, THIRD, OWNER);
+    fake.say(FakeDiscord::message(THIRD, first + 1, OTHER, "later pass"));
+    fake.gw(Gw::Op7);
+    fake.wait_connections(2, WAIT);
+    fake.wait(WAIT, |f| {
+        f.calls("GET", &format!("{lookup}/messages")).pop()
+    });
+    answered(&fake, THIRD, first);
+    ready(&hub, &fake);
+    assert_eq!(replies_to(&fake, THIRD, first).len(), 1);
+    assert!(replies_to(&fake, THIRD, first + 1).is_empty());
+    assert!(hub.stop().success());
+}
+
+/// The first response never arrives; the next says the thread is not visible yet.
+/// No history, active listing, later message or reconnect can rescue this request.
+#[test]
+fn a_timed_out_thread_lookup_retries_without_discovery() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    hub.start();
+    let panel = ready(&hub, &fake);
+    fake.channel(THIRD, 11, Some(CH));
+    let lookup = format!("/channels/{THIRD}");
+    let held = fake.hold("GET", &lookup);
+    let first = fresh(1);
+    let text = "private pending request";
+    fake.fail_reads(&format!("{lookup}/messages"), 404);
+    fake.fail_reads(&format!("{lookup}/messages/{first}"), 404);
+    fake.say(FakeDiscord::message(THIRD, first, OWNER, text));
+    fake.wait(WAIT, |f| f.calls("GET", &lookup).pop());
+    fake.fail_reads_times(&lookup, 404, 1);
+
+    // Discord invalidates an interaction if its initial callback takes three seconds.
+    let sent = std::time::Instant::now();
+    assert_eq!(press(&fake, OWNER, &panel)["type"], 4);
+    let callback = fake.calls("POST", "/callback").pop().unwrap();
+    assert!(callback.received_at.duration_since(sent) < Duration::from_secs(3));
+    let status = hub.until(WAIT, || {
+        let s = hub.json(&["status", "discord", "--json"]);
+        s["health"]["last_error"]
+            .as_str()?
+            .contains(&first.to_string())
+            .then_some(s)
+    });
+    assert!(!status.to_string().contains(text));
+    answered(&fake, THIRD, first);
+    drop(held);
+    assert_eq!(fake.bot_messages(THIRD).len(), 1);
+    assert_eq!(replies_to(&fake, THIRD, first).len(), 1);
+    assert_eq!(fake.connections().len(), 1);
+    assert!(hub.stop().success());
+}
+
+/// No thread event or active listing rescues this message. A stalled lookup must
+/// not stall other Gateway traffic; after a crash only the watched parent qualifies.
+#[test]
+fn a_pending_thread_lookup_survives_a_crash_without_blocking_other_rooms() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    hub.start();
+    ready(&hub, &fake);
+    fake.channel(THIRD, 11, Some(CH));
+    fake.channel(CATEGORY, 11, Some(NEW));
+    let lookup = format!("/channels/{THIRD}");
+    let held = fake.hold("GET", &lookup);
+    let first = fresh(1);
+    fake.say(FakeDiscord::message(THIRD, first, OWNER, "while hidden"));
+    fake.wait(WAIT, |f| f.calls("GET", &lookup).pop());
+    fake.say(FakeDiscord::message(CATEGORY, first + 1, OWNER, "outside"));
+    let other = fresh(3);
+    fake.say(FakeDiscord::message(CH, other, OWNER, "unrelated"));
+    answered(&fake, CH, other);
+    assert!(replies_to(&fake, THIRD, first).is_empty());
+    hub.crash();
+    drop(held);
+    hub.start();
+    answered(&fake, THIRD, first);
+    fake.wait(WAIT, |f| {
+        f.calls("GET", &format!("/channels/{CATEGORY}")).pop()
+    });
+    ready(&hub, &fake);
+    assert!(
+        fake.calls("GET", &format!("/channels/{CATEGORY}/messages"))
+            .is_empty()
+    );
+    assert!(replies_to(&fake, CATEGORY, first + 1).is_empty());
+    assert_eq!(replies_to(&fake, THIRD, first).len(), 1);
+    assert!(hub.stop().success());
+}
+
+/// Leave a real cursor, then take the thread out of the active listing. The older
+/// owner is visible only to history; the next one starts an asynchronous lookup.
+fn missed_thread_owner(
+    fake: &FakeDiscord,
+    hub: &mut TestHub,
+    base: u64,
+) -> tokio::sync::oneshot::Sender<()> {
+    fake.thread(THIRD, CH);
+    fake.put(FakeDiscord::message(THIRD, base, OTHER, "already read"));
+    hub.start();
+    ready(hub, fake);
+    fake.hide_thread(THIRD);
+    fake.gw(Gw::Dispatch("THREAD_DELETE", json!({"id": THIRD})));
+    let lookup = format!("/channels/{THIRD}");
+    let calls = || {
+        fake.calls("GET", &lookup)
+            .iter()
+            .filter(|s| s.path == lookup)
+            .count()
+    };
+    let before = calls();
+    let held = fake.hold("GET", &lookup);
+    fake.put(FakeDiscord::message(THIRD, base + 1, OWNER, "history only"));
+    fake.say(FakeDiscord::message(
+        THIRD,
+        base + 2,
+        OWNER,
+        "live original",
+    ));
+    fake.wait(WAIT, |_| (calls() > before).then_some(()));
+    fake.thread(THIRD, CH);
+    held
+}
+
+fn snowflake(row: &rusqlite::Row<'_>) -> rusqlite::Result<u64> {
+    Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap())
+}
+
+fn thread_deliveries(db: &rusqlite::Connection) -> Vec<u64> {
+    db.prepare(
+        "SELECT seq FROM handoffs WHERE relay = 'discord' AND room = ?1 \
+         AND state = 'delivered' ORDER BY rowid",
+    )
+    .unwrap()
+    .query_map([THIRD], snowflake)
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+#[test]
+fn a_resumed_lookup_cannot_finish_ahead_of_failed_history() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    let base = fresh(100);
+    let held = missed_thread_owner(&fake, &mut hub, base);
+    let history = format!("/channels/{THIRD}/messages");
+    fake.fail_reads(&history, 503);
+    let reads = fake.calls("GET", &history).len();
+    fake.gw(Gw::Op7);
+    fake.wait_connections(2, WAIT);
+    hub.until(WAIT, || {
+        let status = hub.json(&["status", "discord", "--json"]);
+        (status["health"]["last_error"] == "catch-up read: catch-up remains owed").then_some(())
+    });
+    held.send(()).unwrap();
+    fake.wait(WAIT, |f| {
+        (f.calls("GET", &history).len() >= reads + 3).then_some(())
+    });
+    fake.say(FakeDiscord::message(THIRD, base + 3, OTHER, "later pass"));
+    fake.say(FakeDiscord::message(CH, base + 4, OWNER, "independent"));
+    answered(&fake, CH, base + 4);
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    let cursor: u64 = db
+        .query_row(
+            "SELECT position FROM positions WHERE relay = 'discord' AND room = ?1",
+            [THIRD],
+            snowflake,
+        )
+        .unwrap();
+    assert_eq!(cursor, base);
+    assert_eq!(thread_deliveries(&db), Vec::<u64>::new());
+    fake.allow_reads(&history);
+    ready(&hub, &fake);
+    let delivered = hub.until(WAIT, || {
+        let delivered = thread_deliveries(&db);
+        delivered.contains(&(base + 2)).then_some(delivered)
+    });
+    assert_eq!(delivered, [base + 1, base + 2]);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn a_crash_after_admission_needs_no_message_recovery() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    hub.tool_answers();
+    hub.env
+        .push(("CATALY_FAULT".into(), "relay_after_arrival".into()));
+    hub.start();
+    ready(&hub, &fake);
+    fake.channel(THIRD, 11, Some(CH));
+    let first = fresh(1);
+    fake.say(FakeDiscord::message(THIRD, first, OWNER, "committed"));
+    assert!(!hub.wait_exit(WAIT).success());
+    hub.env.clear();
+    let exact = format!("/channels/{THIRD}/messages/{first}");
+    fake.fail_reads(&exact, 503);
+    fake.thread(THIRD, CH);
+    fake.put(FakeDiscord::message(THIRD, first + 1, OWNER, "following"));
+    hub.start();
+    ready(&hub, &fake);
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    hub.until(WAIT, || {
+        thread_deliveries(&db).contains(&(first + 1)).then_some(())
+    });
+    assert_eq!(thread_deliveries(&db), [first, first + 1]);
+    assert!(fake.calls("GET", &exact).is_empty());
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn a_rejected_edit_is_not_admitted_again_from_history() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    let base = fresh(100);
+    let held = missed_thread_owner(&fake, &mut hub, base);
+    hub.crash();
+    drop(held);
+    let edited = base + 2;
+    fake.remove(THIRD, &edited.to_string());
+    let mut copy = FakeDiscord::message(THIRD, edited, OWNER, "edited while down");
+    copy["edited_timestamp"] = json!("2026-01-01T00:00:00Z");
+    fake.put(copy);
+    fake.put(FakeDiscord::message(THIRD, base + 3, OWNER, "after edit"));
+    hub.start();
+    ready(&hub, &fake);
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    hub.until(WAIT, || {
+        thread_deliveries(&db).contains(&(base + 3)).then_some(())
+    });
+    assert!(
+        !fake
+            .calls("GET", &format!("/channels/{THIRD}/messages/{edited}"))
+            .is_empty()
+    );
+    assert_eq!(thread_deliveries(&db), [base + 1, base + 3]);
+    assert!(replies_to(&fake, THIRD, edited).is_empty());
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn a_lookup_retries_persistence_before_reading_the_thread() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    hub.start();
+    ready(&hub, &fake);
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_lookup BEFORE INSERT ON relay_state
+         WHEN NEW.relay = 'discord'
+         BEGIN SELECT RAISE(ABORT, 'cannot save lookup'); END;",
+    )
+    .unwrap();
+    fake.channel(THIRD, 11, Some(CH));
+    let id = fresh(1);
+    fake.say(FakeDiscord::message(THIRD, id, OWNER, "must persist"));
+    hub.until(WAIT, || {
+        let s = hub.json(&["status", "discord", "--json"]);
+        s["health"]["last_error"]
+            .as_str()?
+            .contains("cannot save lookup")
+            .then_some(())
+    });
+    let other = fresh(2);
+    fake.say(FakeDiscord::message(CH, other, OWNER, "independent"));
+    answered(&fake, CH, other);
+    assert!(fake.calls("GET", &format!("/channels/{THIRD}")).is_empty());
+    db.execute_batch("DROP TRIGGER refuse_lookup;").unwrap();
+    answered(&fake, THIRD, id);
+    hub.until(WAIT, || (thread_deliveries(&db) == [id]).then_some(()));
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn a_lookup_commit_failure_does_not_abort_an_unrelated_post() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    hub.start();
+    ready(&hub, &fake);
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_retirement BEFORE UPDATE ON relay_state
+         WHEN NEW.relay = 'discord' AND NEW.doc = '[]'
+         BEGIN SELECT RAISE(ABORT, 'cannot retire lookup'); END;",
+    )
+    .unwrap();
+    let held = fake.hold_create(CH);
+    let first = fresh(1);
+    fake.say(FakeDiscord::message(CH, first, OWNER, "posting now"));
+    answered(&fake, CH, first);
+    fake.channel(THIRD, 11, Some(CH));
+    fake.say(FakeDiscord::message(THIRD, first + 1, OWNER, "new thread"));
+    hub.until(WAIT, || {
+        let s = hub.json(&["status", "discord", "--json"]);
+        s["health"]["last_error"]
+            .as_str()?
+            .contains("cannot retire lookup")
+            .then_some(())
+    });
+    held.send(()).unwrap();
+    db.execute_batch("DROP TRIGGER refuse_retirement;").unwrap();
+    answered(&fake, THIRD, first + 1);
+    assert_eq!(fake.connections().len(), 1);
+    assert_eq!(replies_to(&fake, CH, first).len(), 1);
+    assert!(hub.stop().success());
+}
+
 /// Losing history on one resume does not end a continuous watch or reset its position.
 #[test]
 fn the_next_resume_recovers_a_watch_after_a_history_404() {

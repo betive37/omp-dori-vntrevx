@@ -1751,6 +1751,38 @@ impl Reads {
         stmt.query_map([relay], position_from_row)?.collect()
     }
 
+    pub(crate) fn position(
+        &self,
+        relay: &str,
+        room: &str,
+    ) -> rusqlite::Result<Option<PositionRow>> {
+        self.0
+            .query_row(
+                &format!("SELECT {POSITION_COLUMNS} FROM positions WHERE relay = ?1 AND room = ?2"),
+                params![relay, room],
+                position_from_row,
+            )
+            .optional()
+    }
+
+    /// A lookup can outlive the arrival commit, even the hand-off. Never fetch another
+    /// copy of a message already admitted or passed by this room's cursor.
+    pub(crate) fn admitted(
+        &self,
+        relay: &str,
+        room: &str,
+        message: &str,
+        seq: i64,
+    ) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM arrival_queue WHERE relay = ?1 AND room = ?2 AND message = ?3) \
+             OR EXISTS (SELECT 1 FROM handoffs WHERE relay = ?1 AND room = ?2 AND message = ?3) \
+             OR EXISTS (SELECT 1 FROM positions WHERE relay = ?1 AND room = ?2 AND position >= ?4)",
+            params![relay, room, message, seq],
+            |r| r.get(0),
+        )
+    }
+
     /// The queue's order, lowest message first (DISC-IN req. 26), without the messages.
     pub(crate) fn queue_keys(&self, relay: &str) -> rusqlite::Result<Vec<QueueKey>> {
         let mut stmt = self.0.prepare(
@@ -1790,6 +1822,17 @@ impl Reads {
         self.0
             .prepare_cached("SELECT COUNT(*), MIN(created_ms) FROM arrival_queue WHERE relay = ?1")?
             .query_row([relay], |r| Ok((r.get(0)?, r.get(1)?)))
+    }
+
+    /// Include threads absent from the active listing in the restart history read.
+    pub(crate) fn queued_rooms(
+        &self,
+        relay: &str,
+    ) -> rusqlite::Result<Vec<(String, Option<String>)>> {
+        self.0
+            .prepare("SELECT DISTINCT room, parent FROM arrival_queue WHERE relay = ?1")?
+            .query_map([relay], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
     }
 
     /// Whether any message waits in the queue.
@@ -2991,6 +3034,38 @@ mod tests {
         assert_eq!(
             r(arrive("c", 12)).await.unwrap(),
             RelayDone::Arrived(Arrived::Handled)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lookup_recognizes_queued_and_handled_messages_with_a_lagging_cursor() {
+        let (store, _w, _dir) = open_temp("relay-admitted");
+        store.relay(arrive("c", 11)).await.unwrap();
+        store.relay(arrive("c", 12)).await.unwrap();
+        let admitted = || store.read(|q| q.admitted("discord", "c", "12", 12));
+        assert!(admitted().await.unwrap());
+        handoff(&store, "c", 12, "handed", None).await;
+        store
+            .relay(RelayWrite::Finish {
+                relay: "discord".into(),
+                room: "c".into(),
+                message: "12".into(),
+                state: Some("delivered".into()),
+            })
+            .await
+            .unwrap();
+        assert!(admitted().await.unwrap());
+        assert!(
+            !store
+                .read(|q| q.admitted("discord", "c", "13", 13))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .read(|q| q.admitted("discord", "d", "12", 12))
+                .await
+                .unwrap()
         );
     }
 
