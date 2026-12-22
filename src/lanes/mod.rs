@@ -2702,10 +2702,7 @@ fn thread_status(state: State, others: usize) -> Option<ThreadStatus> {
 
 /// The turn lock of `key`. Locks that nobody holds or waits for are dropped first (a new one is
 /// made when their key is used again), so the map holds only locks in use and the one returned.
-fn turn_lock(
-    turns: &Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
-    key: &str,
-) -> Arc<AsyncMutex<()>> {
+fn turn_lock<T: Default>(turns: &Mutex<HashMap<String, Arc<T>>>, key: &str) -> Arc<T> {
     let mut map = turns.lock().unwrap_or_else(PoisonError::into_inner);
     map.retain(|k, lock| k == key || Arc::strong_count(lock) > 1);
     Arc::clone(map.entry(key.to_string()).or_default())
@@ -2778,16 +2775,37 @@ impl Drop for Threading<'_> {
 /// or delivery, never while its notes are acted on ([`Lanes::noted`]), so the lock order is always
 /// the lane's turn, then its inbox.
 #[derive(Default)]
-struct Inboxes(Mutex<HashMap<String, Arc<AsyncMutex<()>>>>);
+struct Inboxes(Mutex<HashMap<String, Arc<InboxGate>>>);
+
+#[derive(Default)]
+struct InboxGate {
+    writer: AsyncMutex<()>,
+    sent: Notify,
+}
+
+impl InboxGate {
+    fn wake_after_send(&self, notes: &[Note]) {
+        if notes.iter().any(|note| matches!(note, Note::Sent { .. })) {
+            self.sent.notify_one();
+        }
+    }
+}
 
 impl Inboxes {
+    fn gate(&self, key: &str) -> Arc<InboxGate> {
+        turn_lock(&self.0, key)
+    }
+
     async fn flush<S: Control>(
         &self,
         mailbox: &Mailbox,
         session: Option<&S>,
     ) -> Result<Vec<Note>, StoreError> {
-        let _one = turn_lock(&self.0, &mailbox.target).lock_owned().await;
-        mailbox.flush(session, false).await
+        let gate = self.gate(&mailbox.target);
+        let _one = gate.writer.lock().await;
+        let notes = mailbox.flush(session, false).await?;
+        gate.wake_after_send(&notes);
+        Ok(notes)
     }
 
     async fn deliver<S: Control>(
@@ -2796,8 +2814,11 @@ impl Inboxes {
         message: &Message,
         session: Option<&S>,
     ) -> Result<(Receipt, Option<i64>, Vec<Note>), String> {
-        let _one = turn_lock(&self.0, &mailbox.target).lock_owned().await;
-        mailbox.deliver(message, session, false).await
+        let gate = self.gate(&mailbox.target);
+        let _one = gate.writer.lock().await;
+        let result = mailbox.deliver(message, session, false).await?;
+        gate.wake_after_send(&result.2);
+        Ok(result)
     }
 }
 
@@ -3309,7 +3330,7 @@ mod tests {
     /// Closed lanes leave no turn lock behind, and a lock in use is never replaced.
     #[tokio::test]
     async fn turn_locks_of_finished_lanes_are_dropped() {
-        let turns = Mutex::new(HashMap::new());
+        let turns = Mutex::new(HashMap::<String, Arc<AsyncMutex<()>>>::new());
         for n in 0..1000 {
             let _turn = turn_lock(&turns, &format!("lane-{n}")).lock_owned().await;
         }
