@@ -6,6 +6,13 @@
   unchanged. Previously the unknown model was saved, and after a chat restart Cataly
   stopped before it was ready and could not answer.
 
+- Cataly can now stop, close or reopen a work session on the owner's request in
+  that session's thread. Only a confirmed direct delivery to that session counts.
+  Older messages and requests routed by category do not qualify. Schema 25 adds
+  a nullable column and retires pending owner messages if a fresh launch is
+  rolled back. Rolling back to 0.2.32 needs no database restore. That version
+  ignores the column and leaves it empty for new messages.
+
 ## 0.2.32 (2026-12-21)
 
 - `cataly status` and `cataly health` now distinguish a connected Discord Gateway from
