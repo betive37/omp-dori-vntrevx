@@ -1843,6 +1843,45 @@ impl Reads {
             .optional()
     }
 
+    /// A proposal is one exact, confirmed answer part. Bind the actual destination, including
+    /// any thread the answer followed, not just the room the owner asked in.
+    pub(crate) fn guidance_destination(
+        &self,
+        relay: &str,
+        room: &str,
+        request: &str,
+        text: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        self.0
+            .query_row(
+                "SELECT destination FROM outbox_parts WHERE relay = ?1 AND room = ?2 \
+                 AND (source = ?3 OR source BETWEEN ?3 || '~' AND ?3 || '~~') AND idx = 0 \
+                 AND state = 'confirmed' AND destination IS NOT NULL AND text = ?4",
+                params![relay, room, request, text],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// Another selection for this proposal at or after the cited one invalidates it.
+    /// Equal platform times cannot prove which selection was last.
+    pub(crate) fn guidance_superseded(
+        &self,
+        relay: &str,
+        room: &str,
+        message: &str,
+        sent_ms: i64,
+        prefix: &str,
+    ) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM owed_replies WHERE relay = ?1 AND room = ?2 \
+             AND message != ?3 AND original_owner_sent_ms >= ?4 \
+             AND instr(ltrim(COALESCE(superkit_text, text)), ?5) = 1)",
+            params![relay, room, message, sent_ms, prefix],
+            |r| r.get(0),
+        )
+    }
+
     pub(crate) fn controls_posting(&self, relay: &str) -> rusqlite::Result<Vec<HandoffRow>> {
         let mut stmt = self.0.prepare(&format!(
             "SELECT {HANDOFF_COLUMNS} FROM handoffs WHERE relay = ?1 AND target = ?2 \

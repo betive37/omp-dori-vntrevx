@@ -834,6 +834,27 @@ mod tests {
         assert_eq!(timers.list().await.unwrap(), "no timers");
     }
 
+    /// The weekly guidance review: a hub down over three Mondays runs it once, then the next one.
+    #[tokio::test]
+    async fn a_weekly_timer_missed_for_weeks_fires_once() {
+        const WEEK: i64 = 7 * 86_400_000;
+        let (timers, store, _dir) = timers("timers-weekly");
+        timers
+            .set(
+                &json!({"name": "guidance-review", "text": "Run op guidance.review",
+                "cron": "0 9 * * 1", "zone": "Asia/Seoul"}),
+            )
+            .await
+            .unwrap();
+        let first = kept(&store).await[0].due_ms;
+        let again = Timers::new(timers.jobs.clone(), store.clone());
+        for now in [first + 2 * WEEK + 60_000, first + 2 * WEEK + 120_000] {
+            again.fire_due(now).await;
+            assert_eq!(fired(&store).await.len(), 1);
+        }
+        assert_eq!(kept(&store).await[0].due_ms, first + 3 * WEEK);
+    }
+
     #[tokio::test]
     async fn a_cron_timer_moves_on_and_a_late_one_says_so() {
         let (timers, store, _dir) = timers("timers-cron");

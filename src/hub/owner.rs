@@ -52,7 +52,7 @@ const CHILD_OUTPUT: u64 = 8 * 1024;
 
 /// The owner-bound ops besides `update.install` (`hub::updater`).
 /// `pr.follow` and `pr.unfollow` are not among them ([`follow`]).
-pub(crate) const OPS: [&str; 15] = [
+pub(crate) const OPS: [&str; 16] = [
     "hub.restart",
     "chat.restart",
     "config.reload",
@@ -65,6 +65,7 @@ pub(crate) const OPS: [&str; 15] = [
     "category.clear",
     "persona.set",
     "avatar.set",
+    "guidance.apply",
     "worker.add",
     "omp.reset",
     "superkit.set",
@@ -132,7 +133,7 @@ pub(crate) async fn original_word(store: &Store, input: &Value) -> Result<Word, 
         .map(|(word, _)| word)
 }
 
-async fn original_word_at(store: &Store, named: &str) -> Result<(Word, i64), String> {
+pub(super) async fn original_word_at(store: &Store, named: &str) -> Result<(Word, i64), String> {
     let (relay, room, message) = cited(named).ok_or(CITE)?;
     let (relay, room, message) = (relay.to_string(), room.to_string(), message.to_string());
     let proof = {
@@ -252,6 +253,15 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
     match op {
         "voice.reply" => return voice_reply(hub, input).await,
         "superkit.set" => return superkit(hub, input).await,
+        "guidance.apply" => {
+            if input.as_object().is_none_or(|args| args.len() != 2) {
+                return Err("guidance.apply takes only op and message, never edits".into());
+            }
+            let (word, sent) = original_word_at(&hub.store, p::MESSAGE.some(input)?).await?;
+            let done = Box::pin(super::guidance::apply(hub, &word, sent)).await?;
+            record(hub, op, &word, &done, false).await;
+            return Ok(done);
+        }
         _ => {}
     }
     let word = match word(&hub.store, input).await {

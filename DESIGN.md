@@ -644,10 +644,22 @@ inviting the bot.
   `[cataly] instructions` file; the name must be a word of his message and the text whole sentences or whole lines of it, verbatim, shown back to him after saving), `avatar.set` (the
   bot's avatar and the application icon from the one image attached to the owner's own message: the hub
   reads the message from Discord and downloads the image only from Discord's CDN, every redirect checked,
-  under one deadline), `worker.add` (with optional `work` capacity), `omp.reset` (one reset per
+  under one deadline), `guidance.apply` (edits to a reviewed guidance file; see below), `worker.add` (with optional `work` capacity), `omp.reset` (one reset per
   account the owner requests), and `secret.show` (text unmasked, to the owner alone by Discord
   direct message). `pr.follow`/`pr.unfollow` need no `message` (owner decision of 2026-12-07):
   following a PR only reads it and reports to the owner, and unfollowing undoes it.
+- `guidance.review` returns the fixed review procedure (`assets/guidance-review.md`) and the digests of
+  `[cataly] instructions` and `guidance_files`. A timer requests a review and counts only. On a
+  fresh, explicit owner request to see the text here, `guidance.propose` validates and posts one numbered
+  list of exact replacements per file with a fresh approval code. Only a confirmed post counts.
+  `guidance.apply` takes a citation only: an original owner message sent and admitted after the post
+  in its actual room must say `approve guidance <code> <numbers>` and nothing else. A newer selection
+  supersedes an earlier one. The hub applies those numbered items once, while the same configured
+  file and digest still match. A replacement proposal, 24 hours or a hub restart ends the old one.
+  Every `old` text must occur exactly once, the persona block stays as it is and a copy of the
+  original is kept beside the file. This is not a sandbox: Cataly's ordinary file tools can still
+  write these files. The weekly run is one of
+  Cataly's timers, so a missed Monday fires once at the next start.
 - Work session overrides with `message` use the same `word` and `once`: `work.open` past the session or
   worker cap, `work.close` despite unsent work or open checks, and `work.reopen` of a live work session.
   Worktree preservation, session identity, spending and proven writer-exit boundaries still hold.
