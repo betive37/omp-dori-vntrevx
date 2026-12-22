@@ -1587,6 +1587,21 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
             FINAL_SUFFIX
         ],
     )?;
+    // A failed hand-off cannot be retried, even before the room is released.
+    // Removing a watch can leave a 'handed' row with no queue entry. The
+    // inbox may still deliver it; host retention runs first and keeps recent
+    // deliveries. Admission timestamps distinguish reused inbox row IDs.
+    tx.execute(
+        "UPDATE handoffs AS h SET thread_owner_text = NULL \
+         WHERE h.thread_owner_text IS NOT NULL AND h.updated_ms < ?1 \
+         AND (h.state = 'failed' OR (h.state = 'handed' AND NOT EXISTS (\
+             SELECT 1 FROM arrival_queue q WHERE q.relay = h.relay \
+             AND q.room = h.room AND q.message = h.message))) \
+         AND NOT EXISTS (SELECT 1 FROM receipts r JOIN inbox i ON i.id = r.inbox_id \
+             AND i.target = r.target AND i.created_ms = r.created_ms \
+             WHERE r.target = h.target AND r.request_id = h.request_id AND i.state <> 'failed')",
+        [old],
+    )?;
     // A surviving hand-off needs the answer's route and every follow-up's deduplication key.
     // As in outbox_posted_part, only a follow-up suffix contains '~', never the message ID.
     tx.execute(
@@ -2336,6 +2351,115 @@ mod tests {
             seq,
             parent: None,
             raw: "{}".into(),
+        }
+    }
+
+    #[test]
+    fn thread_owner_retention_keeps_retries_but_forgets_finished_words() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::store::schema::migrate(&mut db, std::path::Path::new("")).unwrap();
+        // Same message number in different rooms. Only a failed hand-off is
+        // terminal even while the room still holds its queue entry.
+        let cases = [
+            ("held", "failed", true, false),
+            ("released", "failed", false, false),
+            ("removed", "handed", false, false),
+            ("deferred", "handed", true, true),
+            ("doubt", "in_doubt", false, true),
+        ];
+        for delta in [-1, 0, 1] {
+            for reverse in [false, true] {
+                let tx = db.transaction().unwrap();
+                let now = 10 + KEEP_MS + delta;
+                let mut rows = cases;
+                if reverse {
+                    rows.reverse();
+                }
+                for (room, state, queued, _) in rows {
+                    if queued {
+                        write(&tx, &arrive(room, 12), 10).unwrap();
+                    }
+                    tx.execute(
+                        "INSERT INTO handoffs (relay,room,message,seq,target,request_id,digest,state, \
+                         answer,created_ms,updated_ms,thread_owner_text) \
+                         VALUES ('discord',?1,'12',12,'work',?1,'d',?2,'waiting',1,10,'words')",
+                        params![room, state],
+                    )
+                    .unwrap();
+                }
+                let words = |room: &str| {
+                    tx.query_row(
+                        "SELECT thread_owner_text FROM handoffs WHERE room=?1",
+                        [room],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .unwrap()
+                };
+                for _ in 0..2 {
+                    maintain(&tx, now).unwrap();
+                    for (room, _, _, keep) in rows {
+                        assert_eq!(
+                            words(room).as_deref(),
+                            (keep || delta <= 0).then_some("words"),
+                            "{room} {delta}"
+                        );
+                    }
+                }
+                for outcome in [None, Some("delivered")] {
+                    tx.execute_batch("SAVEPOINT retry").unwrap();
+                    let finish = RelayWrite::Finish {
+                        relay: "discord".into(),
+                        room: "deferred".into(),
+                        message: "12".into(),
+                        state: outcome.map(str::to_string),
+                    };
+                    write(&tx, &finish, now).unwrap();
+                    maintain(&tx, now + 2).unwrap();
+                    assert_eq!(words("deferred").as_deref(), outcome.map(|_| "words"));
+                    tx.execute_batch("ROLLBACK TO retry; RELEASE retry")
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn thread_owner_retention_waits_for_the_inbox_after_the_watch_is_removed() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::store::schema::migrate(&mut db, std::path::Path::new("")).unwrap();
+        for state in ["pending", "sent", "in_doubt", "delivered", "failed"] {
+            let tx = db.transaction().unwrap();
+            tx.execute_batch(
+                "INSERT INTO handoffs (relay,room,message,seq,target,request_id,digest,state, \
+                 answer,created_ms,updated_ms,thread_owner_text) VALUES \
+                 ('discord','c','12',12,'work','req','d','handed','waiting',1,1,'words'); \
+                 INSERT INTO receipts (target,request_id,digest,inbox_id,created_ms) \
+                 VALUES ('work','req','d',1,2);",
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO inbox (id,target,sender,text,urgent,owner,state,created_ms,updated_ms) \
+                 VALUES (1,'work','owner','body',1,1,?1,2,3)",
+                [state],
+            ).unwrap();
+            let sweep = |now| {
+                host::maintain(&tx, now).unwrap();
+                maintain(&tx, now).unwrap();
+                tx.query_row("SELECT thread_owner_text FROM handoffs", [], |r| {
+                    r.get::<_, Option<String>>(0)
+                })
+                .unwrap()
+            };
+            assert_eq!(
+                sweep(KEEP_MS + 3).as_deref(),
+                (state != "failed").then_some("words"),
+                "{state}"
+            );
+            assert_eq!(
+                sweep(KEEP_MS + 4).is_some(),
+                matches!(state, "pending" | "sent" | "in_doubt"),
+                "{state}"
+            );
         }
     }
 
