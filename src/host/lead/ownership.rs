@@ -20,6 +20,9 @@ const EXIT_POLL: Duration = Duration::from_millis(50);
 struct Evidence {
     pid: Option<u32>,
     birth: Option<String>,
+    /// The process's image file name (Windows), for when its PID can no longer be queried.
+    #[serde(default)]
+    image: Option<String>,
     reaped: bool,
     #[serde(default)]
     created_ms: i64,
@@ -79,6 +82,7 @@ impl Ownership {
         let evidence = Evidence {
             pid: None,
             birth: None,
+            image: None,
             reaped: false,
             created_ms: crate::sys::now_ms(),
             session: None,
@@ -107,12 +111,21 @@ impl Ownership {
             Some(pid) => birth(pid).await?,
             None => None,
         };
+        #[cfg(windows)]
+        let image = match pid {
+            // Only extra evidence: without it an unreadable PID stays unknown.
+            Some(pid) => crate::sys::ancestry::image(pid).await.unwrap_or_default(),
+            None => None,
+        };
+        #[cfg(not(windows))]
+        let image = None;
         let mut evidence = self
             .evidence
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         evidence.pid = pid;
         evidence.birth = birth;
+        evidence.image = image;
         self.save(&evidence)
     }
 
@@ -165,14 +178,19 @@ impl Ownership {
     }
 
     pub(crate) async fn exited(&self) -> Result<Cleanup, String> {
-        let (pid, saved, reaped) = {
+        let (pid, saved, image, reaped) = {
             let evidence = self
                 .evidence
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (evidence.pid, evidence.birth.clone(), evidence.reaped)
+            (
+                evidence.pid,
+                evidence.birth.clone(),
+                evidence.image.clone(),
+                evidence.reaped,
+            )
         };
-        process_exit(pid, saved.as_deref(), reaped).await
+        process_exit(pid, saved.as_deref(), image.as_deref(), reaped).await
     }
 
     /// The recorded process's exit, polled for at most `wait`; at once without its identity.
@@ -312,25 +330,57 @@ pub(crate) async fn reconcile(state: &Path, handle: &str) -> Result<Cleanup, Str
         };
         return owner.close_terminal(Duration::ZERO).await;
     }
-    process_exit(evidence.pid, evidence.birth.as_deref(), evidence.reaped).await
+    process_exit(
+        evidence.pid,
+        evidence.birth.as_deref(),
+        evidence.image.as_deref(),
+        evidence.reaped,
+    )
+    .await
 }
 
 async fn process_exit(
     pid: Option<u32>,
     saved: Option<&str>,
+    image: Option<&str>,
     reaped: bool,
 ) -> Result<Cleanup, String> {
     if reaped {
         return Ok(Cleanup::LocalReaped);
     }
     match (pid, saved) {
-        (Some(pid), Some(saved)) => match birth(pid).await? {
-            None => Ok(Cleanup::LocalReaped),
-            Some(current) if current != saved => Ok(Cleanup::LocalReaped),
-            Some(_) => Ok(Cleanup::Unknown),
+        (Some(pid), Some(saved)) => match birth(pid).await {
+            Ok(None) => Ok(Cleanup::LocalReaped),
+            Ok(Some(current)) if current != saved => Ok(Cleanup::LocalReaped),
+            Ok(Some(_)) => Ok(Cleanup::Unknown),
+            Err(_) if replaced(pid, image).await => Ok(Cleanup::LocalReaped),
+            Err(why) => Err(why),
         },
         _ => Ok(Cleanup::Unknown),
     }
+}
+
+/// Whether `pid` is free or now runs another image than the recorded one. Windows reuses PIDs, and
+/// a service of another account that got this one refuses the query for its birth. A process keeps
+/// its image name for life, so a different name proves the recorded process gone; the same name, or
+/// none recorded, proves nothing.
+#[cfg(windows)]
+async fn replaced(pid: u32, image: Option<&str>) -> bool {
+    let Some(image) = image else {
+        return false;
+    };
+    crate::sys::ancestry::image(pid)
+        .await
+        .is_ok_and(|now| now.is_none_or(|now| !now.eq_ignore_ascii_case(image)))
+}
+
+#[cfg(not(windows))]
+#[expect(
+    clippy::unused_async,
+    reason = "the Windows check reads the process table"
+)]
+async fn replaced(_pid: u32, _image: Option<&str>) -> bool {
+    false
 }
 
 /// Reconciles attempt `handle`: from its journal here when `worker` is `None`, else by asking the

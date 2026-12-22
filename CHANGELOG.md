@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- On Windows, Cataly no longer stays held after a hub restart because the PID of its ended OMP
+  now belongs to a process it may not query. A different program name proves the old OMP gone.
+
 ## 0.2.32 (2026-12-21)
 
 - `cataly status` and `cataly health` now distinguish a connected Discord Gateway from

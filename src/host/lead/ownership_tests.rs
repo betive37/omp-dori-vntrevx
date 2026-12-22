@@ -30,6 +30,32 @@ async fn prebind_crash_reconciliation_requires_the_recorded_process_to_exit() {
     );
 }
 
+/// Windows gave the recorded PID to a service that refuses to be queried: its image name still
+/// proves the recorded process gone. PID 4 is always `System`, which a standard user cannot open.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_pid_reused_by_an_inaccessible_process_proves_the_exit() {
+    let exit = |image| process_exit(Some(4), Some("windows:0"), image, false);
+    assert_eq!(exit(Some("omp.exe")).await, Ok(Cleanup::LocalReaped));
+    // An elevated run can read the birth itself, which already differs.
+    if birth(4).await.is_err() {
+        assert!(exit(Some("system")).await.is_err());
+        assert!(exit(None).await.is_err());
+    }
+}
+
+/// The journal names the image of the process it records.
+#[cfg(windows)]
+#[tokio::test]
+async fn the_journal_records_the_process_image() {
+    let dir = crate::sys::fs::tests::scratch("startup-owner-image");
+    let owner = Ownership::prepare(&dir, "attempt").unwrap();
+    owner.spawned(Some(std::process::id())).await.unwrap();
+    let recorded = owner.evidence.lock().unwrap().image.clone().unwrap();
+    let own = std::env::current_exe().unwrap();
+    assert!(recorded.eq_ignore_ascii_case(own.file_name().unwrap().to_str().unwrap()));
+}
+
 #[tokio::test]
 async fn only_a_worker_reap_confirms_a_remote_attempt() {
     use crate::host::lead::Lease;

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use winsafe::{HPROCESS, HPROCESSLIST, co, guard::CloseHandleGuard};
+use winsafe::{HPROCESS, HPROCESSLIST, PROCESSENTRY32, co, guard::CloseHandleGuard};
 
 use super::{Chain, ChainEnd, MAX_DEPTH};
 
@@ -67,18 +67,43 @@ pub(crate) async fn birth(pid: u32) -> Result<Option<String>, String> {
         .map_err(|e| format!("process identity task: {e}"))?
 }
 
+/// The image file name of the process now using `pid`, `None` when the process table has no such
+/// PID. The table needs no access to the process, so this also answers where [`birth`] is refused.
+pub(crate) async fn image(pid: u32) -> Result<Option<String>, String> {
+    let inspect = move || {
+        let mut found = None;
+        each_process(|entry| {
+            if entry.th32ProcessID == pid {
+                found = Some(entry.szExeFile());
+            }
+        })?;
+        Ok(found)
+    };
+    tokio::time::timeout(BIRTH_TIMEOUT, tokio::task::spawn_blocking(inspect))
+        .await
+        .map_err(|_| "process table query timed out".to_string())?
+        .map_err(|e| format!("process table task: {e}"))?
+}
+
 fn parent_pids() -> Result<HashMap<u32, u32>, String> {
+    let mut parents = HashMap::new();
+    each_process(|entry| {
+        parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+    })?;
+    Ok(parents)
+}
+
+fn each_process(mut visit: impl FnMut(&PROCESSENTRY32)) -> Result<(), String> {
     let mut snapshot = HPROCESSLIST::CreateToolhelp32Snapshot(co::TH32CS::SNAPPROCESS, None)
         .map_err(|err| format!("CreateToolhelp32Snapshot: {err}"))?;
-    let mut parents = HashMap::new();
     for (n, entry) in snapshot.iter_processes().enumerate() {
         if n == MAX_PROCESSES {
             return Err("Toolhelp process table exceeds its limit".into());
         }
         let entry = entry.map_err(|err| format!("read Toolhelp process entry {n}: {err}"))?;
-        parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+        visit(entry);
     }
-    Ok(parents)
+    Ok(())
 }
 
 pub(super) fn snapshot(pid: u32) -> Chain {
