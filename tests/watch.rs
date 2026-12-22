@@ -1061,9 +1061,20 @@ fn a_startup_lookup_cannot_drain_a_queued_owner_ahead_of_missed_history() {
     hub.until(WAIT, || thread_deliveries(&db).contains(&c).then_some(()));
     assert_eq!(thread_deliveries(&db), [a, b, c]);
     let prompts = std::fs::read_to_string(hub.root.join("bin/omp-data/prompts")).unwrap();
-    let mut requests = prompts.lines().filter(|l| l.contains("[discord "));
-    for text in ["history only", "queued before crash", "live on restart"] {
-        assert!(requests.next().unwrap().contains(text), "{prompts}");
+    // One RPC may batch several owners while the lead resumes. Check the
+    // individual Discord envelopes, not the number of transport frames.
+    let mut requests = prompts.split("[discord ").skip(1);
+    for (id, text) in [
+        (a, "history only"),
+        (b, "queued before crash"),
+        (c, "live on restart"),
+    ] {
+        assert!(
+            requests.next().is_some_and(|request| {
+                request.starts_with(&format!("{THIRD}/{id}]")) && request.contains(text)
+            }),
+            "{prompts}"
+        );
     }
     assert!(requests.next().is_none(), "{prompts}");
     assert!(hub.stop().success());
