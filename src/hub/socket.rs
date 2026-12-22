@@ -148,7 +148,7 @@ pub(crate) async fn serve(hub: Arc<Hub>, listener: Arc<Listener>) -> Result<(), 
 pub(super) use crate::proto::Line;
 
 /// Reads one line of at most `MAX_LINE` bytes.
-pub(super) async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> Line {
+pub(super) async fn read_line(reader: &mut (dyn AsyncBufRead + Unpin + Send)) -> Line {
     crate::proto::read_line(reader, MAX_LINE).await
 }
 

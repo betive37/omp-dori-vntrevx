@@ -841,8 +841,8 @@ pub(crate) enum Line {
 }
 
 /// Reads one line of at most `cap` bytes.
-pub(crate) async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
+pub(crate) async fn read_line(
+    reader: &mut (dyn tokio::io::AsyncBufRead + Unpin + Send),
     cap: usize,
 ) -> Line {
     use tokio::io::AsyncBufReadExt;

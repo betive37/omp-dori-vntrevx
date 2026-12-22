@@ -962,7 +962,7 @@ impl<T: Runtime> Intake<T> {
         mut config: watch::Receiver<Arc<Config>>,
     ) -> Stop {
         let _cards = self.cards.running();
-        let _notices = self.pipeline.promise_notices();
+        let _notices = self.pipeline.core.start_notices();
         let mut presence = (self.settings().presence == crate::config::Presence::Auto)
             .then(|| Presence::new(self.lead.state(), config.borrow().hub.language));
         let gateway = Gateway {
@@ -1117,10 +1117,10 @@ impl<T: Runtime> Intake<T> {
         if let Err(e) = self.drain().await {
             log::warn("Discord queue not drained", &[("error", &e)]);
         }
-        self.pipeline.lead_answers(&self.shared).await;
+        self.pipeline.core.lead_answers(&self.shared).await;
         let turn_over =
             !self.turn_running.load(Ordering::Acquire) && self.turn_ended.load(Ordering::Acquire);
-        if let Err(e) = self.pipeline.answers(turn_over).await {
+        if let Err(e) = self.pipeline.core.answers(turn_over).await {
             log::warn("Discord answers not posted", &[("error", &e)]);
         }
         self.sync_cards().await;
@@ -1935,7 +1935,7 @@ impl<T: Runtime> Intake<T> {
     }
 
     async fn handle(self: &Arc<Self>, row: &QueueRow) -> Result<Step, String> {
-        let (inbound, read_at) = match self.pipeline.prepare_inbound(row).await? {
+        let (inbound, read_at) = match self.pipeline.core.prepare_inbound(row).await? {
             std::ops::ControlFlow::Break(step) => return Ok(step),
             std::ops::ControlFlow::Continue(ready) => ready,
         };

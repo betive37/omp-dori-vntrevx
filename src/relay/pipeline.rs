@@ -437,14 +437,14 @@ struct PostPolicy {
 pub(crate) struct Core<T: Runtime> {
     relay: Arc<dyn super::AnyRelay>,
     /// [`Relay::NAME`].
-    name: &'static str,
+    pub(super) name: &'static str,
     post: PostPolicy,
     /// [`Relay::LIVE_ONCE`].
     live_once: bool,
     /// [`Relay::POSITION_DEDUPE`].
     position_dedupe: bool,
-    store: Store,
-    lead: Arc<Lead<T>>,
+    pub(super) store: Store,
+    pub(super) lead: Arc<Lead<T>>,
     /// The owning lane of a thread takes its owner messages (DISC-IN-14).
     lanes: Arc<crate::lanes::Lanes<T>>,
     spill_dir: PathBuf,
@@ -496,9 +496,17 @@ pub(crate) struct Parts<T: Runtime> {
 
 impl<R: Relay, T: Runtime> Pipeline<R, T> {
     pub(crate) fn new(relay: Arc<R>, parts: Parts<T>, shared: &Shared) -> Self {
-        let any: Arc<dyn super::AnyRelay> = Arc::<R>::clone(&relay);
-        let core = Core {
-            relay: any,
+        Self {
+            core: Core::new(Arc::clone(&relay), parts, shared),
+            relay,
+        }
+    }
+}
+
+impl<T: Runtime> Core<T> {
+    pub(super) fn new<R: Relay>(relay: Arc<R>, parts: Parts<T>, shared: &Shared) -> Arc<Self> {
+        Arc::new(Self {
+            relay,
             name: R::NAME,
             post: PostPolicy {
                 repeatable: R::REPEATABLE,
@@ -527,17 +535,48 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             marking_failed: AtomicBool::new(false),
             stop: parts.stop,
             tries: Arc::clone(&shared.tries),
+        })
+    }
+
+    /// Finish replays and local controls before any relay routes a new owner message.
+    pub(super) async fn prepare_inbound(
+        self: &Arc<Self>,
+        row: &QueueRow,
+    ) -> Result<std::ops::ControlFlow<Step, (Inbound, Option<Instant>)>, String> {
+        use std::ops::ControlFlow::{Break, Continue};
+
+        // A live arrival still committing: the next round hands it off with its read time.
+        let Ok(read_at) = self.read_at(&row.room, &row.message) else {
+            return Ok(Break(Step::Deferred));
         };
-        Self {
-            relay,
-            core: Arc::new(core),
+        let inbound = match self.relay.normalise(row) {
+            Ok(i) => i,
+            Err(fault) => {
+                log::warn(
+                    "owner message unreadable; skipped",
+                    &[
+                        ("relay", &self.name),
+                        ("message", &row.message),
+                        ("fault", &fault),
+                    ],
+                );
+                self.finish(&row.room, &row.message, None).await?;
+                return Ok(Break(Step::Done));
+            }
+        };
+        if let Some(step) = self.resume(row, &inbound, read_at).await? {
+            return Ok(Break(step));
         }
+        if let Some(step) = self.superkit(row, &inbound).await? {
+            return Ok(Break(step));
+        }
+        Ok(Continue((inbound, read_at)))
     }
 
     /// Local controls precede question answers, lane routing and lead wakes. The source message
     /// has already gone through the relay's owner gate (Slack also admits allowlisted senders).
-    pub(super) async fn superkit(
-        &self,
+    async fn superkit(
+        self: &Arc<Self>,
         row: &QueueRow,
         inbound: &Inbound,
     ) -> Result<Option<Step>, String> {
@@ -553,36 +592,25 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         } else {
             Command::OwnerOnly
         };
-        self.core.superkit_message(row, inbound, command).await?;
+        self.superkit_message(row, inbound, command).await?;
         Ok(Some(Step::Done))
+    }
+
+    /// Delivers hub notices beside the answer loop, never through the lead's answer outbox.
+    pub(super) fn start_notices(self: &Arc<Self>) -> tokio::task::JoinSet<()> {
+        let mut task = tokio::task::JoinSet::new();
+        let core = Arc::clone(self);
+        task.spawn(crate::sys::boxed_task(async move {
+            core.promise_notices().await;
+        }));
+        task
     }
 
     /// Reads finished answers from the lead's session file and posts them (DISC-OUT req. 21-28),
     /// and after each answer the final text of every later turn OMP started by itself.
     /// `turn_over` is true when the lead's last turn ended and nothing started since, which the
     /// idle readback may not show yet ([`Core::store_answers`]).
-    pub(crate) async fn answers(self: &Arc<Self>, turn_over: bool) -> Result<(), String> {
-        self.core.answers(turn_over).await
-    }
-
-    /// Takes the answers the lead gave with its tool and tells it each outcome (DISC-OUT req. 21).
-    pub(crate) async fn lead_answers(self: &Arc<Self>, shared: &super::intake::Shared) {
-        self.core.lead_answers(shared).await;
-    }
-
-    /// Delivers hub notices beside the answer loop, never through the lead's answer outbox.
-    pub(crate) fn promise_notices(&self) -> tokio::task::JoinSet<()> {
-        let mut task = tokio::task::JoinSet::new();
-        let core = Arc::clone(&self.core);
-        task.spawn(crate::sys::boxed_task(async move {
-            core.promise_notices().await;
-        }));
-        task
-    }
-}
-
-impl<T: Runtime> Core<T> {
-    async fn answers(self: &Arc<Self>, turn_over: bool) -> Result<(), String> {
+    pub(super) async fn answers(self: &Arc<Self>, turn_over: bool) -> Result<(), String> {
         let relay = self.name;
         let reports = self
             .store
@@ -660,7 +688,7 @@ impl<T: Runtime> Core<T> {
     }
 
     /// Takes the answers the lead gave with its tool and tells it each outcome (DISC-OUT req. 21).
-    async fn lead_answers(self: &Arc<Self>, shared: &super::intake::Shared) {
+    pub(super) async fn lead_answers(self: &Arc<Self>, shared: &super::intake::Shared) {
         for a in shared.take_answers() {
             let outcome = self.lead_answer(&a).await;
             // The lead stopped waiting (its call timed out): the outcome is only logged.

@@ -85,18 +85,19 @@ fn kind_of(value: &Value) -> Kind {
     }
 }
 
-/// Reads logical frames from OMP's stdout.
-pub(crate) struct Frames<R> {
-    reader: BufReader<R>,
+// The task owns the concrete buffer; both transports borrow it for the same protocol futures.
+type Reader<'a> = dyn AsyncBufRead + Unpin + Send + 'a;
+
+/// Framing rules for OMP's stdout.
+struct Frames {
     physical: usize,
     logical: usize,
     chunking: bool,
 }
 
-impl<R: AsyncRead + Unpin> Frames<R> {
-    pub(crate) fn new(reader: R) -> Self {
+impl Frames {
+    fn new() -> Self {
         Self {
-            reader: BufReader::new(reader),
             physical: PHYSICAL_LIMIT,
             logical: LOGICAL_LIMIT,
             chunking: false,
@@ -104,7 +105,7 @@ impl<R: AsyncRead + Unpin> Frames<R> {
     }
 
     /// Applies the limits the ready frame advertised; never above OMP's documented caps.
-    pub(crate) fn set_limits(&mut self, physical: usize, logical: usize) -> Result<(), RpcError> {
+    fn set_limits(&mut self, physical: usize, logical: usize) -> Result<(), RpcError> {
         if physical == 0 || logical == 0 {
             return Err(protocol("OMP advertised invalid frame limits"));
         }
@@ -114,12 +115,12 @@ impl<R: AsyncRead + Unpin> Frames<R> {
     }
 
     /// Accepts `rpc_chunk` sequences from now on (after protocol 2 was negotiated).
-    pub(crate) fn enable_chunking(&mut self) {
+    fn enable_chunking(&mut self) {
         self.chunking = true;
     }
 
-    pub(crate) async fn read(&mut self) -> Result<Frame, RpcError> {
-        let line = read_line(&mut self.reader, self.physical).await?;
+    async fn read(&self, reader: &mut Reader<'_>) -> Result<Frame, RpcError> {
+        let line = read_line(reader, self.physical).await?;
         let value: Value =
             serde_json::from_slice(&line).map_err(|_| protocol("a frame is not JSON"))?;
         let kind = kind_of(&value);
@@ -143,7 +144,7 @@ impl<R: AsyncRead + Unpin> Frames<R> {
         let mut bytes = Vec::new();
         first.append(&mut bytes)?;
         for index in 1..first.count {
-            let line = read_line(&mut self.reader, self.physical).await?;
+            let line = read_line(reader, self.physical).await?;
             let value: Value =
                 serde_json::from_slice(&line).map_err(|_| protocol("a chunk is not JSON"))?;
             if kind_of(&value) != Kind::Chunk {
@@ -170,6 +171,35 @@ impl<R: AsyncRead + Unpin> Frames<R> {
             return Err(protocol("nested rpc_chunk sequence"));
         }
         Ok(Frame { kind, value })
+    }
+
+    async fn read_ready(
+        &mut self,
+        reader: &mut Reader<'_>,
+        within: Duration,
+        cancel: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Ready, RpcError> {
+        let first = tokio::select! {
+            result = timeout(within, self.read(reader)) => result.map_err(|_| RpcError::Timeout("ready frame"))??,
+            _ = cancel.wait_for(|stop| *stop) => return Err(RpcError::Closed),
+        };
+        if first.kind != Kind::Ready {
+            return Err(protocol("the first frame is not a ready frame"));
+        }
+        let ready = Ready::parse(&first.value)?;
+        if ready.protocol_version != 1 {
+            return Err(RpcError::Protocol(format!(
+                "OMP starts with rpc protocol {}, this hub needs 1",
+                ready.protocol_version
+            )));
+        }
+        let size =
+            |n: Option<u64>, default| n.and_then(|n| usize::try_from(n).ok()).unwrap_or(default);
+        self.set_limits(
+            size(ready.max_frame_bytes, PHYSICAL_LIMIT),
+            size(ready.max_reassembled_frame_bytes, LOGICAL_LIMIT),
+        )?;
+        Ok(ready)
     }
 }
 
@@ -216,10 +246,7 @@ impl<'a> Chunk<'a> {
     }
 }
 
-async fn read_line(
-    reader: &mut (impl AsyncBufRead + Unpin),
-    max: usize,
-) -> Result<Vec<u8>, RpcError> {
+async fn read_line(reader: &mut Reader<'_>, max: usize) -> Result<Vec<u8>, RpcError> {
     let mut bytes = Vec::new();
     loop {
         let available = reader
@@ -330,39 +357,19 @@ impl Rpc {
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let deadline = tokio::time::Instant::now() + ready_within;
-        let mut frames = Frames::new(reader);
-        let first = tokio::select! {
-            result = timeout(ready_within, frames.read()) => result.map_err(|_| RpcError::Timeout("ready frame")).and_then(|r| r),
-            _ = cancel.wait_for(|stop| *stop) => Err(RpcError::Closed),
-        };
-        let ready = first.and_then(|first| {
-            if first.kind != Kind::Ready {
-                return Err(protocol("the first frame is not a ready frame"));
-            }
-            let ready = Ready::parse(&first.value)?;
-            if ready.protocol_version != 1 {
-                return Err(RpcError::Protocol(format!(
-                    "OMP starts with rpc protocol {}, this hub needs 1",
-                    ready.protocol_version
-                )));
-            }
-            let size = |n: Option<u64>, default| {
-                n.and_then(|n| usize::try_from(n).ok()).unwrap_or(default)
-            };
-            frames.set_limits(
-                size(ready.max_frame_bytes, PHYSICAL_LIMIT),
-                size(ready.max_reassembled_frame_bytes, LOGICAL_LIMIT),
-            )?;
-            Ok(ready)
-        });
-        let ready = match ready {
+        let mut reader = BufReader::new(reader);
+        let mut frames = Frames::new();
+        let ready = match frames
+            .read_ready(&mut reader, ready_within, &mut cancel)
+            .await
+        {
             Ok(ready) => ready,
             Err(error) => {
                 // Keep draining even malformed output while the owning caller reaps its process.
                 crate::sys::spawn_detached(async move {
                     let _ = timeout(
                         Duration::from_secs(30),
-                        tokio::io::copy(&mut frames.reader, &mut tokio::io::sink()),
+                        tokio::io::copy(&mut reader, &mut tokio::io::sink()),
                     )
                     .await;
                 });
@@ -373,13 +380,12 @@ impl Rpc {
         let physical = frames.physical;
         let pending: Pending = Arc::default();
         let dropped_events = Arc::new(AtomicU64::new(0));
-        let reader = crate::sys::spawn(read_loop(
-            frames,
-            Arc::clone(&pending),
-            events,
-            Arc::clone(&dropped_events),
-        ));
-        let mut rpc = Self {
+        let waiters = Arc::clone(&pending);
+        let dropped = Arc::clone(&dropped_events);
+        let reader = crate::sys::spawn(async move {
+            read_loop(&mut reader, frames, waiters, events, dropped).await;
+        });
+        let rpc = Self {
             writer: AsyncMutex::new(Some(Box::new(writer))),
             pending,
             next_id: AtomicU64::new(0),
@@ -389,17 +395,25 @@ impl Rpc {
             ready,
             dropped_events,
         };
-        if rpc.ready.supported.contains(&2) {
+        rpc.negotiate(deadline, cancel).await
+    }
+
+    async fn negotiate(
+        mut self,
+        deadline: tokio::time::Instant,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Self, RpcError> {
+        if self.ready.supported.contains(&2) {
             let mut command = Map::new();
             command.insert("type".into(), "negotiate_protocol".into());
             command.insert("protocolVersion".into(), 2.into());
             let reply = tokio::select! {
-                reply = rpc.call(command, deadline.saturating_duration_since(tokio::time::Instant::now())) => reply,
+                reply = self.call(command, deadline.saturating_duration_since(tokio::time::Instant::now())) => reply,
                 _ = cancel.wait_for(|stop| *stop) => Err(RpcError::Closed),
             };
             let reply = match reply {
                 Ok(reply) => reply,
-                Err(error) => return Err(rpc.failed_handshake(error).await),
+                Err(error) => return Err(self.failed_handshake(error).await),
             };
             let confirmed = reply
                 .data
@@ -407,13 +421,13 @@ impl Rpc {
                 .and_then(|d| d.get("protocolVersion"))
                 .and_then(Value::as_u64);
             if !reply.success || confirmed != Some(2) {
-                return Err(rpc
+                return Err(self
                     .failed_handshake(protocol("OMP offered protocol 2 but did not confirm it"))
                     .await);
             }
-            rpc.negotiated = 2;
+            self.negotiated = 2;
         }
-        Ok(rpc)
+        Ok(self)
     }
 
     async fn failed_handshake(mut self, error: RpcError) -> RpcError {
@@ -576,14 +590,15 @@ impl Drop for Rpc {
     }
 }
 
-async fn read_loop<R: AsyncRead + Unpin>(
-    mut frames: Frames<R>,
+async fn read_loop(
+    reader: &mut Reader<'_>,
+    mut frames: Frames,
     pending: Pending,
     events: Option<mpsc::Sender<Value>>,
     dropped: Arc<AtomicU64>,
 ) {
     let failure = loop {
-        let frame = match frames.read().await {
+        let frame = match frames.read(reader).await {
             Ok(frame) => frame,
             Err(e) => break e,
         };
@@ -693,9 +708,9 @@ pub(crate) mod tests {
         let payload = r#"{"type":"response","text":"한글"}"#.as_bytes();
         let split = payload.iter().position(|b| !b.is_ascii()).unwrap() + 1;
         let stream = chunks(payload, split).concat();
-        let mut frames = Frames::new(stream.as_bytes());
+        let mut frames = Frames::new();
         frames.enable_chunking();
-        let frame = frames.read().await.unwrap();
+        let frame = frames.read(&mut stream.as_bytes()).await.unwrap();
         assert_eq!(frame.kind, Kind::Response);
         assert_eq!(frame.value["text"], "한글");
     }
@@ -704,14 +719,13 @@ pub(crate) mod tests {
     async fn rejects_an_event_between_chunks_and_chunks_before_negotiation() {
         let [first, second] = chunks(br#"{"type":"response"}"#, 4);
         let stream = format!("{first}{{\"type\":\"agent_end\"}}\n{second}");
-        let mut frames = Frames::new(stream.as_bytes());
+        let mut frames = Frames::new();
         frames.enable_chunking();
-        let error = frames.read().await.unwrap_err();
+        let error = frames.read(&mut stream.as_bytes()).await.unwrap_err();
         assert!(error.to_string().contains("interleaved"), "{error}");
-        let mut plain = Frames::new(first.as_bytes());
         assert!(
-            plain
-                .read()
+            Frames::new()
+                .read(&mut first.as_bytes())
                 .await
                 .unwrap_err()
                 .to_string()
@@ -722,15 +736,15 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn enforces_physical_and_reassembly_limits() {
         let plain = b"{\"type\":\"response\"}\n";
-        let mut frames = Frames::new(plain.as_slice());
+        let mut frames = Frames::new();
         frames.set_limits(plain.len() - 1, 128).unwrap();
-        let error = frames.read().await.unwrap_err();
+        let error = frames.read(&mut plain.as_slice()).await.unwrap_err();
         assert!(error.to_string().contains("physical"), "{error}");
         let stream = chunks(&plain[..plain.len() - 1], 4).concat();
-        let mut frames = Frames::new(stream.as_bytes());
+        let mut frames = Frames::new();
         frames.set_limits(1024, plain.len() - 2).unwrap();
         frames.enable_chunking();
-        let error = frames.read().await.unwrap_err();
+        let error = frames.read(&mut stream.as_bytes()).await.unwrap_err();
         assert!(error.to_string().contains("sequence bounds"), "{error}");
         assert!(frames.set_limits(0, 1).is_err());
     }
@@ -827,7 +841,8 @@ pub(crate) mod tests {
             let (tx, rx) = oneshot::channel();
             pending.lock().unwrap().insert("request".into(), tx);
             read_loop(
-                Frames::new(stream.as_bytes()),
+                &mut stream.as_bytes(),
+                Frames::new(),
                 pending,
                 None,
                 Arc::new(AtomicU64::new(0)),
@@ -856,7 +871,8 @@ pub(crate) mod tests {
         let (tx, rx) = oneshot::channel();
         pending.lock().unwrap().insert("request".into(), tx);
         read_loop(
-            Frames::new(stream.as_bytes()),
+            &mut stream.as_bytes(),
+            Frames::new(),
             pending,
             None,
             Arc::new(AtomicU64::new(0)),

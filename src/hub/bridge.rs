@@ -373,7 +373,7 @@ pub(super) async fn serve(
     hub: &Arc<Hub>,
     id: u64,
     params: Value,
-    mut reader: &mut (dyn AsyncBufRead + Unpin + Send),
+    reader: &mut (dyn AsyncBufRead + Unpin + Send),
     mut writer: Writer,
     pid: Option<i32>,
     worker: Option<&str>,
@@ -473,7 +473,7 @@ pub(super) async fn serve(
     }
     let writer_task = crate::sys::spawn(pump(writer, rx));
     loop {
-        let line = match tokio::time::timeout(SILENT, read_line(&mut reader)).await {
+        let line = match tokio::time::timeout(SILENT, read_line(reader)).await {
             Ok(Line::Text(line)) => line,
             Ok(Line::TooLong | Line::Closed) | Err(_) => break,
         };

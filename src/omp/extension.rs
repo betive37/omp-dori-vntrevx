@@ -16,14 +16,20 @@ const WORKER_MEMORY_FILE: &str = "cataly-worker-memory-v1.ts";
 /// The link's file name in OMP's extension folder.
 pub(crate) const LINK_NAME: &str = "cataly.ts";
 
+fn unpack(data: &[u8], capacity: usize) -> String {
+    let mut source = String::with_capacity(capacity);
+    let mut decoder = flate2::bufread::DeflateDecoder::new(data);
+    assert!(decoder.read_to_string(&mut source).is_ok());
+    source
+}
+
 /// The extension file this binary installs: the source with the product version filled in.
 pub(crate) fn file() -> &'static str {
     static FILE: LazyLock<String> = LazyLock::new(|| {
-        const BRIDGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cataly.ts.deflate"));
-        let mut source = String::with_capacity(SOURCE.len() + env!("CARGO_PKG_VERSION").len());
-        let mut decoder = flate2::bufread::DeflateDecoder::new(BRIDGE);
-        assert!(decoder.read_to_string(&mut source).is_ok());
-        source
+        unpack(
+            include_bytes!(concat!(env!("OUT_DIR"), "/cataly.ts.deflate")),
+            SOURCE.len() + env!("CARGO_PKG_VERSION").len(),
+        )
     });
     &FILE
 }
@@ -37,10 +43,15 @@ pub(crate) fn worker_memory_module(root: &Path) -> PathBuf {
 pub(crate) fn prepare_worker_memory_module(
     root: &Path,
 ) -> Result<PathBuf, crate::sys::fs::FsError> {
+    static MODULE: LazyLock<String> = LazyLock::new(|| {
+        unpack(
+            include_bytes!(concat!(env!("OUT_DIR"), "/worker-memory.ts.deflate")),
+            WORKER_MEMORY.len(),
+        )
+    });
     let path = worker_memory_module(root);
-    if crate::sys::fs::read_private(&path, 64 * 1024)?.as_deref() != Some(WORKER_MEMORY.as_bytes())
-    {
-        crate::sys::fs::write_atomic(&path, WORKER_MEMORY.as_bytes())?;
+    if crate::sys::fs::read_private(&path, 64 * 1024)?.as_deref() != Some(MODULE.as_bytes()) {
+        crate::sys::fs::write_atomic(&path, MODULE.as_bytes())?;
     }
     Ok(path)
 }
@@ -262,6 +273,14 @@ mod tests {
         std::fs::remove_file(&link).unwrap();
         std::fs::write(&link, expected).unwrap();
         assert!(check_at(&link).unwrap_err().contains("not the bridge link"));
+    }
+
+    #[test]
+    fn a_stale_worker_module_is_replaced_by_the_exact_shipped_file() {
+        let root = scratch("worker-extension");
+        crate::sys::fs::write_atomic(&worker_memory_module(&root), b"old").unwrap();
+        let installed = prepare_worker_memory_module(&root).unwrap();
+        assert_eq!(std::fs::read(installed).unwrap(), WORKER_MEMORY.as_bytes());
     }
 
     #[test]
