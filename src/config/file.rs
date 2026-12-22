@@ -52,6 +52,11 @@ fn size_error(path: &Path, limit: u64) -> String {
     }
 }
 
+/// Whether a result fits the bound its file was read under.
+pub(crate) fn check_fits(path: &Path, before: &Snapshot, bytes: &[u8]) -> Result<(), String> {
+    check_size(path, bytes, before.limit)
+}
+
 fn check_size(path: &Path, bytes: &[u8], limit: u64) -> Result<(), String> {
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
         return Err(size_error(path, limit));

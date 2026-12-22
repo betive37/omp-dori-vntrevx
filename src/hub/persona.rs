@@ -54,6 +54,7 @@ pub(crate) async fn set(hub: &Hub, word: &Word, input: &Value) -> Result<String,
         .clone();
     let fresh = configured.is_none();
     let path = configured.unwrap_or_else(|| hub.paths.state_dir.join(FILE_NAME));
+    let _one = super::guidance::WRITING.lock().await;
     let before = file::snapshot(&path)?;
     let old = match &before.bytes {
         Some(bytes) => String::from_utf8(bytes.clone())
@@ -242,7 +243,7 @@ fn remove_if(path: &Path, text: &str) {
 
 /// The name and the text of the block in `old`, and where it sits: from its opening line to the
 /// line after its closing one.
-fn find(old: &str) -> Option<(std::ops::Range<usize>, Option<String>, Option<String>)> {
+pub(super) fn find(old: &str) -> Option<(std::ops::Range<usize>, Option<String>, Option<String>)> {
     let close = old.find(CLOSE)?;
     let start = old.get(..close)?.rfind(OPEN)?;
     let mut end = close + CLOSE.len();

@@ -52,7 +52,7 @@ const CHILD_OUTPUT: u64 = 8 * 1024;
 
 /// The owner-bound ops besides `update.install` (`hub::updater`).
 /// `pr.follow` and `pr.unfollow` are not among them ([`follow`]).
-pub(crate) const OPS: [&str; 15] = [
+pub(crate) const OPS: [&str; 16] = [
     "hub.restart",
     "chat.restart",
     "config.reload",
@@ -65,6 +65,7 @@ pub(crate) const OPS: [&str; 15] = [
     "category.clear",
     "persona.set",
     "avatar.set",
+    "guidance.apply",
     "worker.add",
     "omp.reset",
     "superkit.set",
@@ -300,6 +301,7 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
         }
         "persona.set" => Box::pin(super::persona::set(hub, &word, input)).await?,
         "avatar.set" => Box::pin(super::avatar::set(hub, &word)).await?,
+        "guidance.apply" => Box::pin(super::guidance::apply(hub, &word, input)).await?,
         "worker.add" => worker_add(input).await?,
         "omp.reset" => reset(hub, &word, input).await?,
         other => return Err(format!("unknown op {other}; see the tool description")),

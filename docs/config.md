@@ -468,6 +468,7 @@ has no chat session to answer messages.
 | `cwd` | string | `~/cataly-lead` | absolute path | Working folder for a new chat session. Unset, Cataly works in its own folder `~/cataly-lead`, made (owner-only) when a new chat session first starts there, so its files, and what keys on the working folder (project rules, memory tools), never mix with your home folder's. On resume, Cataly keeps the folder recorded in its session (a real folder you own), even if this setting or the default has changed. Cataly's stream jobs run in this folder when set, else in the folder of the chat session Cataly resumes, else in `~/cataly-lead`. |
 | `session_id` | string | none | any non-blank | Cataly resumes exactly this earlier conversation, even behind newer ones; if it cannot, Cataly is held, never replaced. `cataly chat start --fresh` is refused while it is set. |
 | `instructions` | string | none | absolute path to an owner-only file | Role instructions appended to Cataly's system prompt. Cataly's name and personality, set in chat with `persona.set` on your message, live in one block of this file marked `<!-- cataly persona`; the rest of the file stays as you wrote it. The name must be a word of that message and the personality text whole sentences or whole lines of it, copied word for word (a fragment such as the part after a comma is refused), so Cataly adds nothing of its own; Cataly then shows you the saved words. They reach Cataly when its session next starts. |
+| `guidance_files` | list of strings | `[]` | at most 16 absolute paths, each once | More files a [guidance review](#guidance-review) covers besides `instructions`. Takes effect on reload. Remove this key before rolling back to a version that does not recognize it. |
 | `autostart` | boolean | `true` | | Start Cataly when the hub starts. |
 | `worker_memory` | boolean | `false` | requires `[sessions] memory_backend = "mnemopi"` | Opt in to private lexical worker memory for Cataly chat only. Applies after a hub restart. |
 | `work_threads` | string | `"work"` | `work`, `cataly` | Who takes your messages in a work session's Discord thread. `work`: the session that owns the thread; two sessions claiming it hold the message. `cataly`: Cataly receives it with a line naming the work session, answers you in the thread, and passes the session its part with `work.send`, even when it is busy. Replies and presses answering Cataly's questions go to Cataly either way. With `cataly` the thread is Cataly's: the hub posts none of the work session's reports or last words there; they wake Cataly instead, which decides what you read there. Cataly's answer to the message a work session's thread was started from goes into that thread after its kickoff, not into the channel as the reply. Every work session alert reaches Cataly too, besides those you are told. |
@@ -616,6 +617,36 @@ Starting and resuming Cataly. These limits are fixed, not settings:
   `cataly relay release <relay:room/message>`. Only the owner can do this. Later messages
   can proceed; a stale ID or a different kind of hold is refused. Send a new request if you
   still want that work done.
+
+### Guidance review
+
+Standing instructions grow. Ask Cataly to “review your guidance every Monday at 9” and it sets
+one of its timers for that. There is no review until you ask; “stop the guidance review” cancels it.
+You can also ask for a single review at any time. If the hub was off at that time, the review runs
+once when it starts again.
+
+A review covers the `instructions` file and `guidance_files`, nothing else. Cataly looks for
+duplicates, temporary rules that have ended and outdated reference, and posts numbered proposals
+in reply to the message you asked in: what to remove, merge or move, the original text, the reason and
+what keeps the same obligation. If a scheduled review finds nothing to propose, it posts nothing.
+
+Nothing changes until you answer with the items you want. Cataly then makes those edits with
+`guidance.apply`, which:
+
+- needs your own message, and takes it once for each file;
+- refuses if the file changed after the review, if a text to replace is missing or occurs more than
+  once, or if an edit would touch the persona block;
+- keeps the original beside the file as `<name>.<first 12 digits of its digest>.bak`. These copies are never deleted for you.
+
+Each file must be a regular file of yours with mode 0600 or stricter (`chmod go= <file>`), not a
+symlink. Cataly reads `instructions` when its session next starts. Listing a file in `guidance_files`
+only puts it under review; it does not load it into a session.
+
+Cataly decides which edits your answer means; the hub cannot check that they match the items you
+named. This is the safe way to make such changes, not a security boundary: Cataly's ordinary file
+tools can still write these files.
+
+Before rolling back to a version without this feature, cancel the timer and remove `guidance_files`.
 
 ### Promise classification
 

@@ -9,6 +9,7 @@ pub(crate) mod bridge;
 mod category;
 pub(crate) mod decisions;
 pub(crate) mod dispatch;
+mod guidance;
 #[cfg(test)]
 mod maintenance_tests;
 mod memory;
