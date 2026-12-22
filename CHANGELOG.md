@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- On Windows, startup recovery now treats an earlier OMP PID as gone when
+  `OpenProcess` returns `ERROR_ACCESS_DENIED` after the process has already left
+  the Toolhelp process table, so a lingering kernel handle no longer holds
+  `cataly chat start`. Control-pipe commands launched from a Windows service
+  ancestor (`svchost.exe`, `WmiPrvSE.exe`, `sshd.exe`) are also recognized as
+  the owner once every ancestor above the accessible prefix denies access up to
+  a root or exited system parent without re-entering an accessible or session
+  process.
+
 ## 0.2.32 (2026-12-21)
 
 - `cataly status` and `cataly health` now distinguish a connected Discord Gateway from

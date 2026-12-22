@@ -620,6 +620,14 @@ impl Links {
         self.place_instances(chain, |_| None)
     }
 
+    /// Whether any PID in `pids` is currently registered as a session process.
+    #[cfg(any(windows, test))]
+    pub(crate) fn has_any_pid(&self, pids: &[u32]) -> bool {
+        let inner = self.lock();
+        pids.iter()
+            .any(|pid| inner.pids.iter().any(|process| process.pid == *pid))
+    }
+
     /// Placement uses the observed process instance, never a recycled PID.
     pub(crate) fn place_instances<'a>(
         &self,
@@ -651,6 +659,8 @@ mod tests {
             links.place_instances(&[40], |_| Some("first")),
             Some(("h1".into(), Some(Role::Lead)))
         );
+        assert!(links.has_any_pid(&[99, 40]));
+        assert!(!links.has_any_pid(&[99, 100]));
     }
 
     #[test]

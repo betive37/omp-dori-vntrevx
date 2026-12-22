@@ -27,6 +27,8 @@ pub(crate) struct Chain {
     #[cfg(windows)]
     pub(crate) issue: Option<String>,
     #[cfg(windows)]
+    pub(crate) denied_pids: Vec<u32>,
+    #[cfg(windows)]
     births: std::collections::HashMap<u32, String>,
 }
 
@@ -39,6 +41,9 @@ pub(crate) enum ChainEnd {
     DeadParent,
     /// The previous parent PID is now occupied by a process created after its supposed child.
     ReusedParent,
+    /// Every ancestor above the verified prefix denied access up to a root or dead parent,
+    /// without re-entering any live accessible process.
+    ProtectedAncestor,
     /// No observation, permission to query, or evidence to distinguish process instances.
     #[default]
     Unverified,
