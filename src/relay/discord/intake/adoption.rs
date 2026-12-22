@@ -35,7 +35,8 @@ struct Candidate {
 enum Stage {
     Save,
     Lookup,
-    Pass,
+    /// The prefix was merged in this revision. A rejected key cannot pass it until it drains.
+    Pass(u64),
     Retire,
 }
 
@@ -60,8 +61,32 @@ impl Pending {
         self.first(room).is_some()
     }
 
+    fn oldest(&self, room: Snowflake) -> Option<(Snowflake, Stage)> {
+        self.0
+            .iter()
+            .find(|((r, _), _)| *r == room)
+            .map(|((_, id), entry)| (*id, entry.stage))
+    }
+
     pub(super) fn first(&self, room: Snowflake) -> Option<Snowflake> {
-        self.0.keys().find(|(r, _)| *r == room).map(|k| k.1)
+        self.oldest(room).map(|(id, _)| id)
+    }
+
+    pub(super) fn drain_before(
+        &self,
+        room: Snowflake,
+        history: Option<i64>,
+        snapshot: u64,
+    ) -> Option<i64> {
+        let Some((first, stage)) = self.oldest(room) else {
+            return history;
+        };
+        // A pending key can only narrow an outstanding read, except when its own
+        // history has merged the prefix and passing the key needs that prefix to drain.
+        Some(match stage {
+            Stage::Pass(merged) if merged <= snapshot => first.seq(),
+            _ => history.map_or(first.seq(), |before| before.min(first.seq())),
+        })
     }
 
     pub(super) fn discovered(&mut self, room: Snowflake) -> bool {
@@ -202,7 +227,7 @@ impl<T: Runtime> Intake<T> {
         }
         match stage {
             Stage::Lookup | Stage::Save => self.resolve(key).await?,
-            Stage::Pass => self.pass_rejected(key).await?,
+            Stage::Pass(_) => self.pass_rejected(key).await?,
             Stage::Retire => {}
         }
         if let Some(entry) = self.scope().pending.0.get_mut(&key) {
@@ -237,5 +262,47 @@ impl<T: Runtime> Intake<T> {
                 self.postpone_lookup(key, &reason);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Scope;
+    use super::*;
+
+    #[test]
+    fn only_a_merged_prefix_drains_through_a_renewed_read() {
+        let mut scope = Scope::default();
+        let room = Snowflake::parse("700000000000000007").unwrap();
+        let parent = Snowflake::parse("600000000000000001").unwrap();
+        let earlier = Snowflake::parse("800000000000000001").unwrap();
+        let pending = Snowflake::parse("800000000000000003").unwrap();
+        let key = (room, pending);
+        scope.threads.insert(room, parent);
+        scope.fence_scope();
+        scope.overflow(room, Some(parent), earlier, true);
+        assert_eq!(scope.drain_before(room, scope.revision), Some(0));
+
+        scope
+            .pending
+            .0
+            .insert(key, Candidate::new(Vec::new(), None));
+        let snapshot = scope.revision;
+        scope.overflow(room, Some(parent), earlier, false);
+        assert_eq!(scope.drain_before(room, snapshot), Some(0));
+        assert_eq!(
+            scope.drain_before(room, scope.revision),
+            Some(earlier.seq())
+        );
+
+        let snapshot = scope.revision;
+        let merged = scope.next_revision();
+        scope.pending.0.get_mut(&key).unwrap().stage = Stage::Pass(merged);
+        assert_eq!(scope.drain_before(room, snapshot), Some(earlier.seq()));
+        scope.fence_scope();
+        assert_eq!(
+            scope.drain_before(room, scope.revision),
+            Some(pending.seq())
+        );
     }
 }

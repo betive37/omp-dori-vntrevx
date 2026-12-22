@@ -156,8 +156,10 @@ operator who configures the daemon (in practice the same person).
     (req. 29), including while thread discovery fails before the catch-up history read begins.
     If history itself meets a full queue, that conversation stops before passing later messages.
     The read remains owed and retries with backoff until capacity returns. Until it completes,
-    newer live owners in that conversation are left to history, even after space returns; already
-    admitted items still drain to free capacity. A deferred owner or new overflow renews that
+    newer live owners in that conversation are left to history, even after space returns. Already
+    admitted items before the missing message can drain to free capacity. Adding or recovering
+    a watch is not an overflow: keep the original live message while reading history.
+    A deferred owner or new overflow renews that
     conversation's pending read, even if the current history snapshot missed it or the conversation
     was already read in the pass. A pending thread is still read if it disappears from the active
     listing while its parent remains watched; leaving the configured scope or losing read access
@@ -171,7 +173,8 @@ operator who configures the daemon (in practice the same person).
     newer than the read position stored with it. This covers a message seen live that a catch-up
     read missed because REST had not caught up yet.
 28. On start, if the queue is not empty, the daemon performs a full catch-up read first and then
-    drains the queue.
+    drains the queue. A later thread lookup does not release an earlier queued message until
+    the history preceding that message has been merged.
 
 ### Read positions and catch-up reads (DISC-IN-07, DISC-IN-08)
 

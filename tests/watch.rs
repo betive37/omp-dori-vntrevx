@@ -657,6 +657,52 @@ fn a_new_watch_recovers_after_reloading_to_zero_jobs() {
     assert!(hub.stop().success());
 }
 
+/// The first read checks access. Hold the history read *after* the room enters the
+/// watch, then make REST show only an edit of the message the Gateway delivered.
+#[test]
+fn a_new_watch_keeps_the_live_original_while_history_is_in_flight() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    hub.start();
+    let panel = ready(&hub, &fake);
+    let history = format!("/channels/{NEW}/messages");
+    let probe = fake.hold_history(NEW);
+    let release = std::thread::scope(|scope| {
+        scope.spawn(|| reload_without_jobs(&hub, &[CH, NEW]));
+        fake.wait(WAIT, |f| f.calls("GET", &history).pop());
+        fake.fail_reads(&history, 503);
+        let release = fake.hold_history(NEW);
+        probe.send(()).unwrap();
+        fake.wait(WAIT, |f| {
+            (f.calls("GET", &history).len() >= 2).then_some(())
+        });
+        release
+    });
+
+    let id = fresh(1);
+    let original = "owner request before edit";
+    fake.say(FakeDiscord::message(NEW, id, OWNER, original));
+    // The next ordered Gateway dispatch proves the original was seen before the edit.
+    assert_eq!(press(&fake, OWNER, &panel)["type"], 4);
+    fake.remove(NEW, &id.to_string());
+    let mut edit = FakeDiscord::message(NEW, id, OWNER, "replacement request");
+    edit["edited_timestamp"] = json!("2026-01-01T00:00:00Z");
+    fake.put(edit);
+    let other = fresh(2);
+    fake.say(FakeDiscord::message(CH, other, OWNER, "independent"));
+    release.send(()).unwrap();
+    answered(&fake, CH, other);
+
+    fake.allow_reads(&history);
+    answered(&fake, NEW, id);
+    ready(&hub, &fake);
+    let prompts = std::fs::read_to_string(hub.root.join("bin/omp-data/prompts")).unwrap();
+    assert_eq!(prompts.lines().filter(|l| l.contains(original)).count(), 1);
+    assert!(!prompts.contains("replacement request"));
+    assert_eq!(replies_to(&fake, NEW, id).len(), 1);
+    assert!(hub.stop().success());
+}
+
 /// Active threads of a newly watched parent share its start time, even when discovery is
 /// delayed. One vanished sibling must not stop the other rooms from catching up.
 #[test]
@@ -936,6 +982,90 @@ fn a_resumed_lookup_cannot_finish_ahead_of_failed_history() {
         delivered.contains(&(base + 2)).then_some(delivered)
     });
     assert_eq!(delivered, [base + 1, base + 2]);
+    assert!(hub.stop().success());
+}
+
+/// Leave A in history only and B in the durable queue above a saved thread cursor.
+fn crash_with_queued_thread_owner(fake: &FakeDiscord, hub: &mut TestHub) -> (u64, u64) {
+    hub.tool_answers();
+    hub.env
+        .push(("CATALY_FAULT".into(), "relay_after_arrival".into()));
+    let base = fresh(100);
+    fake.thread(THIRD, CH);
+    fake.put(FakeDiscord::message(THIRD, base, OTHER, "already read"));
+    hub.start();
+    ready(hub, fake);
+    let (a, b) = (base + 1, base + 2);
+    fake.put(FakeDiscord::message(THIRD, a, OWNER, "history only"));
+    fake.say(FakeDiscord::message(THIRD, b, OWNER, "queued before crash"));
+    assert!(!hub.wait_exit(WAIT).success());
+    hub.env.clear();
+    (a, b)
+}
+
+/// Restoring a parent must recover its queued thread's history even if the
+/// thread is absent from every active listing after the crash.
+#[test]
+fn a_restored_parent_recovers_missed_history_before_its_queued_thread_owner() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    let (a, b) = crash_with_queued_thread_owner(&fake, &mut hub);
+    fake.hide_thread(THIRD);
+    fake.deny(CH, 50001);
+    hub.start();
+    no_readable_watch(&hub);
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    assert_eq!(thread_deliveries(&db), Vec::<u64>::new());
+
+    fake.deny(CH, 0);
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    ready(&hub, &fake);
+    hub.until(WAIT, || thread_deliveries(&db).contains(&b).then_some(()));
+    assert_eq!(thread_deliveries(&db), [a, b]);
+    assert!(hub.stop().success());
+}
+
+/// Before discovery can restore B's thread, C arrives live and its lookup must
+/// merge the older, history-only A first.
+#[test]
+fn a_startup_lookup_cannot_drain_a_queued_owner_ahead_of_missed_history() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    let (a, b) = crash_with_queued_thread_owner(&fake, &mut hub);
+    let c = b + 1;
+
+    let discovery = fake.hold("GET", &format!("/guilds/{GUILD}/threads/active"));
+    let prefix = fake.hold_history(THIRD);
+    hub.start();
+    fake.wait_connections(2, WAIT);
+    fake.say(FakeDiscord::message(THIRD, c, OWNER, "live on restart"));
+    let history = format!("/channels/{THIRD}/messages");
+    let before = format!("before={c}");
+    fake.wait(WAIT, |f| {
+        f.calls("GET", &history)
+            .into_iter()
+            .find(|s| s.query.contains(&before))
+    });
+    discovery.send(()).unwrap();
+    // Let the startup round try to drain while C's history prefix is still blocked.
+    hub.until(WAIT, || {
+        let s = hub.json(&["status", "discord", "--json"]);
+        (s["health"]["last_error"] == "catch-up read: catch-up remains owed"
+            && s["health"]["last_round_ms"].is_i64())
+        .then_some(())
+    });
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    assert_eq!(thread_deliveries(&db), Vec::<u64>::new());
+    prefix.send(()).unwrap();
+    ready(&hub, &fake);
+    hub.until(WAIT, || thread_deliveries(&db).contains(&c).then_some(()));
+    assert_eq!(thread_deliveries(&db), [a, b, c]);
+    let prompts = std::fs::read_to_string(hub.root.join("bin/omp-data/prompts")).unwrap();
+    let mut requests = prompts.lines().filter(|l| l.contains("[discord "));
+    for text in ["history only", "queued before crash", "live on restart"] {
+        assert!(requests.next().unwrap().contains(text), "{prompts}");
+    }
+    assert!(requests.next().is_none(), "{prompts}");
     assert!(hub.stop().success());
 }
 

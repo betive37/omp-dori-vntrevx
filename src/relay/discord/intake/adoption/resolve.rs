@@ -96,8 +96,12 @@ impl<T: Runtime> Intake<T> {
     /// fails verification, pass that key before releasing it to ordinary history.
     async fn reject(&self, key: Key, reason: &str) -> Result<(), String> {
         self.lookup_error(key, reason);
-        if let Some(entry) = self.scope().pending.0.get_mut(&key) {
-            entry.stage = Stage::Pass;
+        {
+            let mut scope = self.scope();
+            let merged = scope.next_revision();
+            if let Some(entry) = scope.pending.0.get_mut(&key) {
+                entry.stage = Stage::Pass(merged);
+            }
         }
         self.pass_rejected(key).await
     }

@@ -287,8 +287,9 @@ struct Scope {
 struct PendingRoom {
     parent: Option<Snowflake>,
     revision: u64,
-    /// Until history recovers a rejected owner, newer live owners must not finish past it.
-    overflowed: bool,
+    /// Only a full queue defers live owners to REST. During overflow the queue can
+    /// drain strictly below this ID; zero means no prefix has been merged yet.
+    overflow_before: Option<i64>,
 }
 
 impl Scope {
@@ -299,21 +300,53 @@ impl Scope {
             .min_by_key(|(_, at)| *at)
     }
 
-    fn fence(&mut self, room: Snowflake, parent: Option<Snowflake>) {
+    fn next_revision(&mut self) -> u64 {
         self.revision = self.revision.wrapping_add(1);
+        self.revision
+    }
+
+    fn fence(&mut self, room: Snowflake, parent: Option<Snowflake>, overflow_before: Option<i64>) {
+        let revision = self.next_revision();
         self.catching_up.insert(
             room,
             PendingRoom {
                 parent,
-                revision: self.revision,
-                overflowed: true,
+                revision,
+                overflow_before,
             },
         );
     }
 
+    fn overflow(
+        &mut self,
+        room: Snowflake,
+        parent: Option<Snowflake>,
+        message: Snowflake,
+        live: bool,
+    ) {
+        // Ascending history merged everything before this rejection. A live event
+        // proves no such thing while a read is owed, even if it arrived later.
+        let before = if live && self.catching_up.contains_key(&room) {
+            0
+        } else {
+            message.seq()
+        };
+        self.fence(room, parent, Some(before));
+    }
+
+    /// A drain must not use a prefix merged after it took its queue snapshot:
+    /// that snapshot may still lack an older owner from the same room.
+    fn drain_before(&self, room: Snowflake, snapshot: u64) -> Option<i64> {
+        let history = self.catching_up.get(&room).map(|read| {
+            read.overflow_before
+                .filter(|_| read.revision <= snapshot)
+                .unwrap_or(0)
+        });
+        self.pending.drain_before(room, history, snapshot)
+    }
+
     fn fence_scope(&mut self) {
-        self.revision = self.revision.wrapping_add(1);
-        let revision = self.revision;
+        let revision = self.next_revision();
         for (room, parent) in self
             .listed
             .iter()
@@ -331,7 +364,7 @@ impl Scope {
                 .or_insert(PendingRoom {
                     parent,
                     revision,
-                    overflowed: false,
+                    overflow_before: None,
                 });
         }
     }
@@ -347,7 +380,7 @@ impl Scope {
             self.catching_up.entry(room).or_insert(PendingRoom {
                 parent,
                 revision: self.revision,
-                overflowed: false,
+                overflow_before: None,
             });
         }
         // A missing active-thread listing does not discard a pending read under a watched parent.
@@ -673,33 +706,47 @@ impl<T: Runtime> Intake<T> {
         }
         self.publish_scope();
         // A queue left from before is drained after a full catch-up read (DISC-IN req. 28).
+        if self.fence_queued(None).await? {
+            self.flag(true).await;
+        }
+        Ok(())
+    }
+
+    /// Queued threads can be absent from the active listing. Check all available
+    /// parents at startup, then only a returning parent before publishing its watch.
+    async fn fence_queued(&self, returning: Option<Snowflake>) -> Result<bool, Stop> {
+        let follow = self.settings().follow_threads;
+        if returning.is_some() && !follow {
+            return Ok(false);
+        }
         let waiting = self
             .store
             .read(|r| r.queued_rooms(NAME))
             .await
             .map_err(|e| Stop::Retry(e.to_string()))?;
-        if !waiting.is_empty() {
-            // A queued thread can be absent from the first active listing.
-            if self.settings().follow_threads {
-                let mut scope = self.scope();
-                for (room, parent) in waiting {
-                    if let Some(parent) = parent.as_deref().and_then(Snowflake::parse)
-                        && scope.listed.contains_key(&parent)
-                    {
-                        scope.catching_up.insert(
-                            id(&room).map_err(Stop::Fatal)?,
-                            PendingRoom {
-                                parent: Some(parent),
-                                revision: 0,
-                                overflowed: false,
-                            },
-                        );
-                    }
-                }
-            }
-            self.flag(true).await;
+        if waiting.is_empty() || !follow {
+            return Ok(!waiting.is_empty());
         }
-        Ok(())
+        let mut scope = self.scope();
+        let revision = scope.revision;
+        for (room, parent) in waiting {
+            let Some(parent) = parent.as_deref().and_then(Snowflake::parse) else {
+                continue;
+            };
+            let watched = match returning {
+                Some(channel) => channel == parent,
+                None => scope.listed.contains_key(&parent),
+            };
+            if watched {
+                let room = id(&room).map_err(Stop::Fatal)?;
+                scope.catching_up.entry(room).or_insert(PendingRoom {
+                    parent: Some(parent),
+                    revision,
+                    overflow_before: None,
+                });
+            }
+        }
+        Ok(true)
     }
 
     fn scope(&self) -> MutexGuard<'_, Scope> {
@@ -838,12 +885,15 @@ impl<T: Runtime> Intake<T> {
                 .map_err(Stop::Retry)?;
             }
         }
+        if retry.is_some() {
+            self.fence_queued(Some(channel)).await?;
+        }
         let mut scope = self.scope();
         scope.missing.remove(&channel);
         scope.listed.insert(channel, listed);
         // A live pass arriving between publication and flag(true) must not skip an older request.
         if !listed.forum() && (retry.is_some() || added_after.is_some()) {
-            scope.fence(channel, None);
+            scope.fence(channel, None, None);
         }
         scope.lookups.clear();
         Ok(true)
@@ -1628,10 +1678,11 @@ impl<T: Runtime> Intake<T> {
                 let admission = self.admission.lock().await;
                 if read_at.is_some() {
                     let mut scope = self.scope();
-                    if scope.catching_up.get(&room).is_some_and(|p| p.overflowed) {
+                    let overflow = scope.catching_up.get(&room).and_then(|p| p.overflow_before);
+                    if let Some(before) = overflow {
                         // Leave this owner to history, even after capacity returns. Renew the
                         // fence because an in-flight history snapshot may not include it yet.
-                        scope.fence(room, parent);
+                        scope.fence(room, parent, Some(before.min(message.seq())));
                         return false;
                     }
                 }
@@ -1650,7 +1701,8 @@ impl<T: Runtime> Intake<T> {
                 {
                     Ok(Arrived::Full) => {
                         // Renew even an existing fence: an in-progress read cannot finish it.
-                        self.scope().fence(room, parent);
+                        self.scope()
+                            .overflow(room, parent, message, read_at.is_some());
                         return false;
                     }
                     Err(e) => {
@@ -1752,13 +1804,14 @@ impl<T: Runtime> Intake<T> {
 
     /// Hands queued messages on, lowest first per room (DISC-IN req. 26-27, 40, 43, 49).
     async fn drain(self: &Arc<Self>) -> Result<(), String> {
+        let snapshot = self.scope().revision;
         let me = Arc::clone(self);
         self.pipeline
             .core
             .drain(move |row| {
                 let me = Arc::clone(&me);
                 async move {
-                    match me.queue_scope(&row) {
+                    match me.queue_scope(&row, snapshot) {
                         QueueScope::Listed => me.handle(&row).await,
                         QueueScope::Waiting => Ok(Step::Deferred),
                         QueueScope::Removed => {
@@ -1778,7 +1831,7 @@ impl<T: Runtime> Intake<T> {
     /// Whether the row's channel, or a thread's parent, is listed on this connection and watched by
     /// the config in force. A channel the owner dropped is out once that config is applied, when
     /// the picker reports the change, not only once [`Self::rewatch`] has followed it.
-    fn queue_scope(&self, row: &QueueRow) -> QueueScope {
+    fn queue_scope(&self, row: &QueueRow, snapshot: u64) -> QueueScope {
         let config = self.jobs.ctx().config.borrow();
         let scope = self.scope();
         let mut state = QueueScope::Removed;
@@ -1789,16 +1842,11 @@ impl<T: Runtime> Intake<T> {
         {
             if config.discord.channels.contains(&id) {
                 if scope.listed.contains_key(&id) {
-                    if let Some(room) = Snowflake::parse(&row.room) {
-                        // A snapshot may still lack an older owner. Only a merged prefix
-                        // or rows admitted before overflow can drain during recovery.
-                        let wait = match scope.pending.first(room) {
-                            Some(first) => row.seq >= first.seq(),
-                            None => scope.catching_up.get(&room).is_some_and(|p| !p.overflowed),
-                        };
-                        if wait {
-                            return QueueScope::Waiting;
-                        }
+                    if let Some(room) = Snowflake::parse(&row.room)
+                        && let Some(before) = scope.drain_before(room, snapshot)
+                        && row.seq >= before
+                    {
+                        return QueueScope::Waiting;
                     }
                     return QueueScope::Listed;
                 }
