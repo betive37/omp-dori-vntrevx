@@ -974,7 +974,7 @@ mod tests {
                 target: inbox::LEAD.into(),
                 request_id: "discord:c:13".into(),
                 digest: "d".into(),
-                owed: None,
+                words: None,
             })
             .await
             .unwrap();
@@ -1043,7 +1043,7 @@ mod tests {
                 target: inbox::LEAD.into(),
                 request_id: "discord:c:14".into(),
                 digest: "d".into(),
-                owed: None,
+                words: None,
             })
             .await
             .unwrap();
@@ -1073,7 +1073,7 @@ mod tests {
                 target: inbox::LEAD.into(),
                 request_id: "discord:c:13".into(),
                 digest: "d".into(),
-                owed: None,
+                words: None,
             })
             .await
             .unwrap();
