@@ -459,7 +459,7 @@ fn a_surviving_writer_blocks_resume_after_hub_sigkill() {
     std::fs::write(
         &wrapper,
         format!(
-            r#"#!/bin/sh
+            r#"#!/bin/bash
 d='{dir}'
 case " $* " in
 *' --no-session '*) ;;
@@ -468,7 +468,9 @@ case " $* " in
         exec 3<&0
         cat <&3 > "$d/input" &
         cat < "$d/output" 3<&- &
-        exec 3<&- < "$d/input" > "$d/output"
+        # Bun can miss EOF on a named FIFO on macOS. Use an anonymous
+        # pipe for RPC stdin, as the hub does.
+        exec 3<&- < <(cat < "$d/input") > "$d/output"
     fi
     echo $$ >> "$d/starts" ;;
 esac
