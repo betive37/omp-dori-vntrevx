@@ -558,3 +558,1405 @@ fn a_bun_install_updates_through_bun() {
     assert!(std::fs::symlink_metadata(extension_link(&hub)).is_err());
     assert!(binary.exists(), "the package manager's files are its own");
 }
+
+#[cfg(unix)]
+mod update_safety {
+    use std::ffi::OsStr;
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Output, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+
+    use super::{executable, fake_path, place_package};
+    use crate::support::discord::FakeDiscord;
+    use crate::support::github::FakeGithub;
+    use crate::support::release::{
+        V1, bump, hub_version, stop_hub, target, text, trust_test_key, with_env,
+    };
+    use crate::support::{BIN, LeadBridge, TestHub, patience, toml_path};
+
+    const OWNER: &str = "400000000000000001";
+    const CH: &str = "600000000000000001";
+
+    #[derive(Clone, Copy, Debug)]
+    enum StartupCase {
+        StopFails,
+        FloorUnknown,
+        FloorExceeded,
+        FloorCompatible,
+        /// The new hub crashed: no socket, a free lock, and its restart 5 s away.
+        PendingRestart,
+        /// As `PendingRestart`, with a service manager that no longer answers.
+        StopUnconfirmed,
+        /// The new hub crashed with no service of Cataly's to restart it.
+        Detached,
+        /// A replacement tries to start just as the service manager receives the stop request.
+        RacingRestart,
+        /// As `PendingRestart`, with a hub started in another terminal while npm puts the earlier
+        /// version back.
+        SecondTerminal,
+        /// As `PendingRestart`, with an npm that cannot put the earlier version back.
+        ReinstallFails,
+        /// The new version's `service refresh` refuses the config, naming its path and a proxy
+        /// whose value holds a line break.
+        RefreshRefused,
+        /// As `RefreshRefused`, with more output than is kept, cut inside the proxy's value.
+        RefreshCut,
+        PreStartBadReport,
+        NoRestart,
+    }
+
+    /// A package manager setting no output may show.
+    const PROXY: &str = "http://mask-u:mask-one@h.invalid:1\nmask-two";
+
+    /// Whether `case` leaves a failed new hub that still answers.
+    fn failed_hub_answers(case: StartupCase) -> bool {
+        matches!(
+            case,
+            StartupCase::StopFails
+                | StartupCase::FloorUnknown
+                | StartupCase::FloorExceeded
+                | StartupCase::FloorCompatible
+        )
+    }
+
+    #[derive(Clone, Copy)]
+    enum Trigger {
+        Auto,
+        Manual,
+    }
+
+    #[derive(Clone, Copy)]
+    struct HubEnvCase {
+        service: bool,
+        trigger: Trigger,
+        with_values: bool,
+    }
+
+    fn publish_metadata(github: &FakeGithub, root: &Path, version: &str) {
+        let dir = root.join("release-meta");
+        std::fs::create_dir_all(&dir).unwrap();
+        let assets = [
+            "SHA256SUMS".to_string(),
+            "SHA256SUMS.sig".to_string(),
+            format!("cataly-{version}-{}", target()),
+            format!("cataly-{version}.ts"),
+        ];
+        for name in assets {
+            std::fs::write(dir.join(name), []).unwrap();
+        }
+        github.publish(&format!("v{version}"), dir);
+    }
+
+    fn package_layout(hub: &TestHub) -> (PathBuf, PathBuf, PathBuf) {
+        let prefix = std::fs::canonicalize(&hub.root).unwrap().join("npm");
+        let rel = format!("lib/node_modules/cataly/node_modules/cataly-{}", target());
+        let dir = prefix.join(rel);
+        let binary = place_package(&dir);
+        (prefix, dir, binary)
+    }
+
+    fn spawn_hub(hub: &TestHub, binary: &Path, extra_env: &[(&str, &OsStr)]) -> Child {
+        let mut cmd = with_env(hub, binary);
+        cmd.env("PATH", fake_path(hub))
+            .arg("hub")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for &(key, val) in extra_env {
+            cmd.env(key, val);
+        }
+        cmd.spawn().unwrap()
+    }
+
+    fn hub_pid(hub: &TestHub) -> Option<u64> {
+        let reply = hub.try_request(r#"{"v":1,"id":1,"method":"status","params":{}}"#)?;
+        let v: Value = serde_json::from_str(&reply).ok()?;
+        v["ok"]["pid"].as_u64()
+    }
+
+    fn lines_of(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn count_arg(argv: &[String], want: &str) -> usize {
+        argv.iter().filter(|a| a.as_str() == want).count()
+    }
+
+    fn mark_service(hub: &TestHub) {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let root = hub.root.join("home/.local/share/cataly");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        std::fs::write(root.join("service"), "").unwrap();
+    }
+
+    /// Fakes of npm and of the service manager around a new version whose start always fails. Both
+    /// write what changes something to `events.log`, in order. The failed start leaves a restart
+    /// pending, as `Restart=on-failure` does: it counts as come (`restart`) when it is still
+    /// pending while npm puts the earlier version back.
+    fn install_startup_fakes(hub: &TestHub, prefix: &Path, dir: &Path, v2: &str, reported: &str) {
+        let candidate = hub.root.join("v2-bin");
+        let report = json!({
+            "version": reported,
+            "target": target(),
+            "commit": "test",
+            "omp_minimum": "",
+            "extension_protocol": 1,
+            "service_refresh": hub.root.join("refresh.err").exists(),
+        });
+        let root = hub.root.display();
+        let candidate_script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{root}/argv.log'\n\
+             case \"$1\" in\nversion) printf '%s\\n' '{report}' ;;\n\
+             service) cat '{root}/refresh.err' >&2; exit 1 ;;\n\
+             extension) printf 'export {{}};\\n' ;;\n*) exit 1 ;;\nesac\n"
+        );
+        executable(&candidate, &candidate_script);
+        std::fs::write(hub.root.join("installed-version"), V1).unwrap();
+        let pkg_dir = dir.display();
+        let cand = candidate.display();
+        let expect = format!("install --global --prefix {}", prefix.display());
+        // Has the hook start a hub, as another terminal would, once, when the file `$1` asks for it.
+        let other_hub = "other_hub() {\n\
+             if [ ! -e \"$root/$1\" ]; then return; fi\n\
+             mv \"$root/$1\" \"$root/other-ask\"\n\
+             while [ ! -e \"$root/other-done\" ]; do sleep 0.01; done\n\
+             }";
+        let npm_script = format!(
+            "#!/bin/sh\nset -eu\nroot='{root}'\ndir='{pkg_dir}'\n{other_hub}\n\
+             echo \"$*\" >> \"$root/argv.log\"\n\
+             case \"$*\" in\n'{expect} cataly@{V1}') ver='{V1}'; src='{BIN}' ;;\n\
+             '{expect} cataly@{v2}') ver='{v2}'; src='{cand}' ;;\n\
+             *) echo \"unexpected: $*\" >&2; exit 9 ;;\nesac\n\
+             if [ -e \"$root/restart-pending\" ]; then echo restart >> \"$root/events.log\"; fi\n\
+             if [ \"$ver\" = '{V1}' ]; then other_hub second-terminal; fi\n\
+             echo \"npm $ver\" >> \"$root/events.log\"\n\
+             printf '%s\\n' \"$ver\" >> \"$root/npm.log\"\n\
+             if [ \"$ver\" = '{V1}' ] && [ -e \"$root/reinstall-fails\" ]; then\n\
+                 echo 'registry down' >&2\n\
+                 exit 1\n\
+             fi\n\
+             printf '%s' \"$ver\" > \"$root/installed-version\"\n\
+             cp \"$src\" \"$dir/cataly.part\" && mv \"$dir/cataly.part\" \"$dir/cataly\"\n\
+             \"$dir/cataly\" extension > \"$dir/cataly.ts\"\n"
+        );
+        executable(&hub.root.join("bin/npm"), &npm_script);
+
+        mark_service(hub);
+        let svc_script = format!(
+            "#!/bin/sh\nset -eu\nroot='{root}'\n{other_hub}\n\
+             echo \"$*\" >> \"$root/argv.log\"\n\
+             refuse_if_down() {{\n\
+                 if [ ! -e \"$root/manager-down\" ]; then return; fi\n\
+                 echo 'Failed to connect to bus' >&2\n\
+                 exit 1\n\
+             }}\n\
+             case \"$*\" in\n'--user start '* | 'kickstart '*) ;;\n\
+             '--user stop '* | 'bootout '*)\n\
+                 other_hub racing-restart\n\
+                 echo stop >> \"$root/events.log\"\n\
+                 refuse_if_down\n\
+                 rm -f \"$root/restart-pending\"\n\
+                 exit 0 ;;\n\
+             '--user show '*)\n\
+                 refuse_if_down\n\
+                 state=inactive\n\
+                 if [ -e \"$root/restart-pending\" ]; then state=activating; fi\n\
+                 echo \"ActiveState=$state\"\n\
+                 exit 0 ;;\n\
+             'print '*)\n\
+                 refuse_if_down\n\
+                 if [ -e \"$root/restart-pending\" ]; then exit 0; fi\n\
+                 exit 113 ;;\n\
+             *' disable '* | 'disable '*) echo disable >> \"$root/events.log\"; exit 0 ;;\n\
+             *) exit 0 ;;\nesac\n\
+             ver=$(cat \"$root/installed-version\")\n\
+             echo \"start $ver\" >> \"$root/events.log\"\n\
+             printf '%s\\n' \"$ver\" >> \"$root/starts.log\"\n\
+             if [ \"$ver\" != '{V1}' ]; then\n\
+                 : > \"$root/restart-pending\"\n\
+                 : > \"$root/v2-ask\"\n\
+                 while [ ! -e \"$root/v2-done\" ]; do sleep 0.01; done\n\
+                 echo 'unit failed' >&2\n\
+                 exit 1\n\
+             fi\n\
+             : > \"$root/v1-ask\"\n\
+             while [ ! -e \"$root/v1-done\" ]; do sleep 0.01; done\n"
+        );
+        for manager in ["systemctl", "launchctl"] {
+            executable(&hub.root.join("bin").join(manager), &svc_script);
+        }
+    }
+
+    fn corrupt_store(db: &Path) {
+        // The stopped hub can leave its WAL behind, and SQLite reads page 1 from it over any bytes
+        // in the main file; only without it is the store unreadable.
+        for side in ["cataly.db-wal", "cataly.db-shm"] {
+            match std::fs::remove_file(db.with_file_name(side)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("{side}: {e}"),
+                _ => {}
+            }
+        }
+        std::fs::write(db, b"corrupt-sqlite").unwrap();
+    }
+
+    fn raise_floor(db: &Path) {
+        let sql = "UPDATE meta SET value = '999' WHERE key = 'min_reader'";
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute(sql, []).unwrap();
+    }
+
+    /// Accepts requests until `hub.stop`, recording each method in `log`; an end of input (the
+    /// hook's wake-up connection) ends it without a stop.
+    fn until_stop(listener: &UnixListener, log: &Path) -> Option<(UnixStream, Value)> {
+        for stream in listener.incoming() {
+            let stream = stream.ok()?;
+            let mut line = String::new();
+            if BufReader::new(&stream).read_line(&mut line).unwrap_or(0) == 0 {
+                return None;
+            }
+            let request: Value = serde_json::from_str(&line).unwrap_or_default();
+            let method = request["method"].as_str().unwrap_or("?").to_string();
+            let mut record = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+                .unwrap();
+            writeln!(record, "{method}").unwrap();
+            if method == "hub.stop" {
+                return Some((stream, request));
+            }
+        }
+        None
+    }
+
+    /// The failed new hub, still listening on `socket`. Asked to stop, it first runs `on_stop`
+    /// (what it writes to the store before it ends), so a floor read before that request sees the
+    /// store as it was; it then leaves its socket and accepts, or, unless `stops`, answers with a
+    /// broken reply and stays.
+    fn failed_v2_hub(
+        socket: &Path,
+        log: PathBuf,
+        stops: bool,
+        on_stop: impl FnOnce() + Send + 'static,
+    ) -> JoinHandle<()> {
+        let _ = std::fs::remove_file(socket);
+        let listener = UnixListener::bind(socket).unwrap();
+        let socket = socket.to_path_buf();
+        std::thread::spawn(move || {
+            let Some((mut stream, request)) = until_stop(&listener, &log) else {
+                return;
+            };
+            if !stops {
+                let _ = stream.write_all(b"not-json\n");
+                let _ = stream.flush();
+                return;
+            }
+            on_stop();
+            std::fs::remove_file(&socket).unwrap();
+            let reply = json!({"v": request["v"], "id": request["id"], "ok": {}});
+            let _ = writeln!(stream, "{reply}");
+            let _ = stream.flush();
+        })
+    }
+
+    fn apply_v2_hook(
+        case: StartupCase,
+        socket: &Path,
+        db: &Path,
+        log: PathBuf,
+    ) -> Option<JoinHandle<()>> {
+        let db = db.to_path_buf();
+        match case {
+            StartupCase::StopFails => Some(failed_v2_hub(socket, log, false, || {})),
+            StartupCase::FloorUnknown => {
+                Some(failed_v2_hub(socket, log, true, move || corrupt_store(&db)))
+            }
+            StartupCase::FloorExceeded => {
+                Some(failed_v2_hub(socket, log, true, move || raise_floor(&db)))
+            }
+            StartupCase::FloorCompatible => Some(failed_v2_hub(socket, log, true, || {})),
+            StartupCase::PendingRestart
+            | StartupCase::StopUnconfirmed
+            | StartupCase::Detached
+            | StartupCase::RacingRestart
+            | StartupCase::SecondTerminal
+            | StartupCase::ReinstallFails
+            | StartupCase::RefreshRefused
+            | StartupCase::RefreshCut
+            | StartupCase::PreStartBadReport
+            | StartupCase::NoRestart => None,
+        }
+    }
+
+    /// Waits until `hub`, started in another terminal, ends or answers on `socket`, and notes which in
+    /// `events`; returns it when it runs.
+    fn other_hub_settled(mut hub: Child, socket: &Path, events: &Path) -> Option<Child> {
+        let deadline = Instant::now() + patience(Duration::from_secs(30));
+        let ended = loop {
+            if let Some(status) = hub.try_wait().unwrap() {
+                break Some(status);
+            }
+            if UnixStream::connect(socket).is_ok() || Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(events)
+            .unwrap();
+        match ended {
+            Some(status) => writeln!(log, "other hub ended {:?}", status.code()).unwrap(),
+            None => writeln!(log, "other hub runs").unwrap(),
+        }
+        ended.is_none().then_some(hub)
+    }
+
+    /// Answers what the fakes ask for while `cataly update` runs; returns the hubs it left running.
+    fn spawn_startup_hook(
+        hub: &TestHub,
+        binary: PathBuf,
+        case: StartupCase,
+        watch_done: Arc<AtomicBool>,
+    ) -> JoinHandle<Vec<Child>> {
+        let root = hub.root.clone();
+        let socket = hub.socket();
+        let db = hub.state().join("cataly.db");
+        let path_for_hook = fake_path(hub);
+        let hub_env = hub.env.clone();
+        std::thread::spawn(move || {
+            let start_hub = |program: &Path| {
+                let mut cmd = std::process::Command::new(program);
+                cmd.env_clear()
+                    .env("PATH", &path_for_hook)
+                    .env("HOME", root.join("home"))
+                    .env("XDG_CONFIG_HOME", root.join("config"))
+                    .env("XDG_STATE_HOME", root.join("state"))
+                    .env("XDG_RUNTIME_DIR", root.join("run"))
+                    .arg("hub")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                for (k, v) in &hub_env {
+                    cmd.env(k, v);
+                }
+                cmd.spawn().unwrap()
+            };
+            let mut bad_hub = None;
+            let mut started = Vec::new();
+            while !watch_done.load(Ordering::Acquire) {
+                if root.join("v2-ask").exists() {
+                    let _ = std::fs::remove_file(root.join("v2-ask"));
+                    bad_hub = apply_v2_hook(case, &socket, &db, root.join("v2-requests.log"));
+                    std::fs::write(root.join("v2-done"), "").unwrap();
+                }
+                if root.join("v1-ask").exists() {
+                    let _ = std::fs::remove_file(root.join("v1-ask"));
+                    started.push(start_hub(&binary));
+                    std::fs::write(root.join("v1-done"), "").unwrap();
+                }
+                if root.join("other-ask").exists() {
+                    let _ = std::fs::remove_file(root.join("other-ask"));
+                    let other = start_hub(Path::new(BIN));
+                    started.extend(other_hub_settled(other, &socket, &root.join("events.log")));
+                    std::fs::write(root.join("other-done"), "").unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if let Some(handle) = bad_hub {
+                let _ = UnixStream::connect(socket);
+                handle.join().unwrap();
+            }
+            started
+        })
+    }
+
+    fn assert_startup_outcome(
+        case: StartupCase,
+        hub: &TestHub,
+        v2: &str,
+        out: &Output,
+        first: &mut Child,
+    ) {
+        let npm_calls = lines_of(&hub.root.join("npm.log"));
+        let starts = lines_of(&hub.root.join("starts.log"));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let detail = text(out);
+        let store = || {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+            rusqlite::Connection::open_with_flags(hub.state().join("cataly.db"), flags)
+        };
+        // The failed hub changes the store only once asked to stop (`failed_v2_hub`), so the floor
+        // outcomes below show that the stop request came before the floor was read.
+        let asked = lines_of(&hub.root.join("v2-requests.log"));
+        if failed_hub_answers(case) {
+            assert_eq!(
+                asked,
+                ["hub.stop"],
+                "{case:?}: the failed hub was not asked to stop: {detail}"
+            );
+        }
+        match case {
+            StartupCase::StopFails => {
+                assert_eq!(out.status.code(), Some(8), "{case:?}: {detail}");
+                assert!(stderr.contains("the hub did not stop"), "{stderr}");
+                assert_eq!(npm_calls, [v2]);
+                assert_eq!(starts, [v2]);
+                let _ = std::fs::remove_file(hub.socket());
+            }
+            StartupCase::FloorUnknown => {
+                let read = store()
+                    .and_then(|c| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)));
+                assert!(
+                    read.is_err(),
+                    "the corrupted store stayed readable: {read:?}"
+                );
+                assert_eq!(out.status.code(), Some(8), "{case:?}: {detail}");
+                assert!(stderr.contains("could not be read"), "{stderr}");
+                assert_eq!(npm_calls, [v2]);
+                assert_eq!(starts, [v2]);
+            }
+            StartupCase::FloorExceeded => {
+                let sql = "SELECT value FROM meta WHERE key = 'min_reader'";
+                let floor = store().and_then(|c| c.query_row(sql, [], |r| r.get::<_, String>(0)));
+                assert_eq!(
+                    floor.ok().as_deref(),
+                    Some("999"),
+                    "the raised floor was not stored"
+                );
+                assert_eq!(out.status.code(), Some(8), "{case:?}: {detail}");
+                assert!(stderr.contains("requires schema 999"), "{stderr}");
+                assert_eq!(npm_calls, [v2]);
+                assert_eq!(starts, [v2]);
+            }
+            StartupCase::StopUnconfirmed | StartupCase::ReinstallFails => {
+                assert_not_back(case, hub, v2, out);
+            }
+            StartupCase::Detached => {
+                assert_eq!(out.status.code(), Some(7), "{case:?}: {detail}");
+                assert_eq!(npm_calls, [v2, V1]);
+                assert_eq!(starts, Vec::<String>::new());
+                assert_eq!(hub_version(hub).as_deref(), Some(V1));
+                stop_hub(hub);
+            }
+            StartupCase::FloorCompatible
+            | StartupCase::PendingRestart
+            | StartupCase::RacingRestart
+            | StartupCase::SecondTerminal => {
+                assert_eq!(out.status.code(), Some(7), "{case:?}: {detail}");
+                assert!(stderr.contains(&format!("{V1} runs again")), "{stderr}");
+                assert_eq!(npm_calls, [v2, V1]);
+                assert_eq!(starts, [v2, V1]);
+                assert_eq!(hub_version(hub).as_deref(), Some(V1));
+                stop_hub(hub);
+            }
+            StartupCase::RefreshRefused
+            | StartupCase::RefreshCut
+            | StartupCase::PreStartBadReport => {
+                assert_eq!(out.status.code(), Some(7), "{case:?}: {detail}");
+                assert!(stderr.contains(&format!("{V1} runs again")), "{stderr}");
+                assert_eq!(npm_calls, [v2, V1]);
+                assert_eq!(starts, [V1]);
+                assert_eq!(hub_version(hub).as_deref(), Some(V1));
+                stop_hub(hub);
+            }
+            StartupCase::NoRestart => {
+                let stay = format!("the running hub stays on {V1}");
+                assert_eq!(out.status.code(), Some(0), "{case:?}: {detail}");
+                assert!(stdout.contains(&stay), "{stdout}");
+                assert_eq!(npm_calls, [v2]);
+                assert_eq!(starts, Vec::<String>::new());
+                assert_eq!(hub_version(hub).as_deref(), Some(V1));
+                stop_hub(hub);
+                let _ = first.wait();
+            }
+        }
+    }
+
+    /// The outcomes that leave the new version in place although the store allows the earlier one.
+    fn assert_not_back(case: StartupCase, hub: &TestHub, v2: &str, out: &Output) {
+        let detail = text(out);
+        assert_eq!(out.status.code(), Some(8), "{case:?}: {detail}");
+        let said: &[&str] = match case {
+            StartupCase::ReinstallFails => &["registry down", "if the hub is stopped, start it"],
+            _ => &["was not confirmed stopped", "Failed to connect to bus"],
+        };
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for said in said {
+            assert!(stderr.contains(said), "{case:?}: {stderr}");
+        }
+        let npm_calls = lines_of(&hub.root.join("npm.log"));
+        if matches!(case, StartupCase::ReinstallFails) {
+            assert_eq!(npm_calls, [v2, V1]);
+        } else {
+            assert_eq!(npm_calls, [v2]);
+        }
+        assert_eq!(lines_of(&hub.root.join("starts.log")), [v2]);
+        assert_eq!(hub_version(hub), None);
+    }
+
+    /// A refused `service refresh` is reported without the package manager's settings it quotes, and
+    /// no program got one of them as an argument.
+    fn assert_settings_hidden(hub: &TestHub, out: &Output) {
+        let detail = text(out);
+        assert!(detail.contains("was not rewritten: "), "{detail}");
+        assert!(detail.contains("[masked]"), "{detail}");
+        let argv = std::fs::read_to_string(hub.root.join("argv.log")).unwrap();
+        assert!(argv.contains("service refresh"), "{argv}");
+        let config = hub.root.join("config").display().to_string();
+        for secret in ["mask-u", "mask-one", "mask-two", &config] {
+            assert!(!detail.contains(secret), "{secret}: {detail}");
+            assert!(!argv.contains(secret), "{secret}: {argv}");
+        }
+    }
+
+    /// What npm and the service manager were asked to change, in order: the failed service is
+    /// stopped before the store is judged and npm puts the earlier version back, its pending
+    /// restart never comes, and it stays registered. A refusal says what is left and how to go on.
+    fn assert_startup_events(case: StartupCase, hub: &TestHub, v2: &str, out: &Output) {
+        let (npm_new, start_new) = (format!("npm {v2}"), format!("start {v2}"));
+        let (npm_old, start_old) = (format!("npm {V1}"), format!("start {V1}"));
+        // The earlier version's `service refresh` loads the agent again on macOS, unloading the
+        // loaded one first.
+        let mut old_starts = vec![start_old.as_str()];
+        if cfg!(target_os = "macos") {
+            old_starts.insert(0, "stop");
+        }
+        let mut expected = vec![npm_new.as_str()];
+        match case {
+            StartupCase::NoRestart => {}
+            StartupCase::StopFails => expected.push(&start_new),
+            StartupCase::FloorUnknown
+            | StartupCase::FloorExceeded
+            | StartupCase::StopUnconfirmed => expected.extend([start_new.as_str(), "stop"]),
+            StartupCase::FloorCompatible | StartupCase::PendingRestart => {
+                expected.extend([start_new.as_str(), "stop", npm_old.as_str()]);
+                expected.extend(old_starts);
+            }
+            // 4: neither a service retry nor another terminal could open the store.
+            StartupCase::RacingRestart | StartupCase::SecondTerminal => {
+                let refused = "other hub ended Some(4)";
+                let during_stop = matches!(case, StartupCase::RacingRestart);
+                expected.push(&start_new);
+                expected.extend(if during_stop {
+                    [refused, "stop"]
+                } else {
+                    ["stop", refused]
+                });
+                expected.push(&npm_old);
+                expected.extend(old_starts);
+            }
+            StartupCase::ReinstallFails => {
+                expected.extend([start_new.as_str(), "stop", npm_old.as_str()]);
+            }
+            StartupCase::RefreshRefused | StartupCase::RefreshCut => {
+                expected.extend(["stop", npm_old.as_str()]);
+                expected.extend(old_starts);
+            }
+            StartupCase::PreStartBadReport => {
+                expected.push(&npm_old);
+                expected.extend(old_starts);
+            }
+            StartupCase::Detached => expected.push(&npm_old),
+        }
+        let events = lines_of(&hub.root.join("events.log"));
+        assert_eq!(events, expected, "{case:?}: {}", text(out));
+
+        let marker = hub.root.join("home/.local/share/cataly/service");
+        assert_eq!(marker.exists(), !matches!(case, StartupCase::Detached));
+
+        let hub_left = match case {
+            StartupCase::FloorUnknown | StartupCase::FloorExceeded => "and its hub is stopped",
+            StartupCase::StopFails | StartupCase::StopUnconfirmed => "check its hub with",
+            _ => return,
+        };
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let start = if cfg!(target_os = "macos") {
+            "start it with `cataly service refresh`"
+        } else {
+            "start it with `systemctl --user start cataly.service`"
+        };
+        let left = format!("cataly {v2} stays installed");
+        for said in [left.as_str(), hub_left, start] {
+            assert!(stderr.contains(said), "{case:?}: {stderr}");
+        }
+        assert!(!stderr.contains("nothing changed"), "{case:?}: {stderr}");
+    }
+
+    /// Leaves the files the fakes of `install_startup_fakes` act on in `case`.
+    fn prepare_startup_case(case: StartupCase, hub: &TestHub) {
+        let (name, content) = match case {
+            StartupCase::StopUnconfirmed => ("manager-down", String::new()),
+            StartupCase::RacingRestart => ("racing-restart", String::new()),
+            StartupCase::SecondTerminal => ("second-terminal", String::new()),
+            StartupCase::ReinstallFails => ("reinstall-fails", String::new()),
+            StartupCase::RefreshRefused => {
+                let config = hub.root.join("config/cataly/config.toml");
+                let refused = format!("{} is not a valid config ({PROXY})\n", config.display());
+                ("refresh.err", refused)
+            }
+            // 64 KiB are kept: the cut falls after `http://mask-u:`.
+            StartupCase::RefreshCut => {
+                let cut = "http://mask-u:".len();
+                ("refresh.err", "x".repeat(64 * 1024 - cut) + PROXY)
+            }
+            _ => return,
+        };
+        std::fs::write(hub.root.join(name), content).unwrap();
+    }
+
+    fn run_startup_case(case: StartupCase) {
+        let v2 = bump(V1, 1);
+        let github = FakeGithub::start();
+        let cfg = format!(
+            "[hub]\nlanguage = \"en\"\n[update]\napi_base = \"{}\"\ncheck = false\n",
+            github.base()
+        );
+        let mut hub = TestHub::new(&cfg);
+        trust_test_key(&mut hub);
+        hub.install_fake("omp");
+        publish_metadata(&github, &hub.root, &v2);
+        let (prefix, dir, binary) = package_layout(&hub);
+        let reported = if matches!(case, StartupCase::PreStartBadReport) {
+            "0.0.0"
+        } else {
+            &v2
+        };
+        prepare_startup_case(case, &hub);
+        install_startup_fakes(&hub, &prefix, &dir, &v2, reported);
+        if matches!(case, StartupCase::Detached) {
+            std::fs::remove_file(hub.root.join("home/.local/share/cataly/service")).unwrap();
+        }
+
+        let mut first = Reaped(spawn_hub(&hub, &binary, &[]));
+        hub.until(Duration::from_secs(30), || {
+            (hub_version(&hub).as_deref() == Some(V1)).then_some(())
+        });
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let hook = spawn_startup_hook(&hub, binary.clone(), case, Arc::clone(&finished));
+        let args: &[&str] = if matches!(case, StartupCase::NoRestart) {
+            &["update", "--no-restart"]
+        } else {
+            &["update"]
+        };
+        let refreshes = matches!(case, StartupCase::RefreshRefused | StartupCase::RefreshCut);
+        let out = with_env(&hub, &binary)
+            .env("PATH", fake_path(&hub))
+            .envs(refreshes.then_some(("HTTPS_PROXY", PROXY)))
+            .args(args)
+            .output()
+            .unwrap();
+        finished.store(true, Ordering::Release);
+        let _started: Vec<Reaped> = hook.join().unwrap().into_iter().map(Reaped).collect();
+        assert_startup_events(case, &hub, &v2, &out);
+        if refreshes {
+            assert_settings_hidden(&hub, &out);
+        }
+        assert_startup_outcome(case, &hub, &v2, &out, &mut first.0);
+    }
+
+    /// A hub process waited for when dropped, and killed first when a failed assertion unwinds, so
+    /// the first failure leaves no hub running behind it.
+    struct Reaped(Child);
+
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let _ = self.0.kill();
+            }
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn package_update_startup_failures_check_stop_and_store_before_reinstalling() {
+        let cases = [
+            StartupCase::StopFails,
+            StartupCase::FloorUnknown,
+            StartupCase::FloorExceeded,
+            StartupCase::FloorCompatible,
+            StartupCase::PendingRestart,
+            StartupCase::StopUnconfirmed,
+            StartupCase::ReinstallFails,
+            StartupCase::PreStartBadReport,
+            StartupCase::NoRestart,
+        ];
+        let mut reversed = cases;
+        reversed.reverse();
+        for list in [&cases[..], &reversed[..]] {
+            for &case in list {
+                run_startup_case(case);
+            }
+        }
+    }
+
+    /// The hub lock excludes a retry even before the service stops, and a second terminal until
+    /// the reinstall finishes.
+    #[test]
+    fn a_hub_from_another_terminal_never_crosses_the_way_back() {
+        for case in [
+            StartupCase::RacingRestart,
+            StartupCase::SecondTerminal,
+            StartupCase::SecondTerminal,
+            StartupCase::RacingRestart,
+        ] {
+            run_startup_case(case);
+        }
+    }
+
+    #[test]
+    fn a_refused_service_refresh_hides_package_manager_settings() {
+        for case in [
+            StartupCase::RefreshRefused,
+            StartupCase::RefreshCut,
+            StartupCase::RefreshCut,
+            StartupCase::RefreshRefused,
+        ] {
+            run_startup_case(case);
+        }
+    }
+
+    /// Without a service Cataly created, the way back asks no service manager for anything.
+    #[test]
+    fn a_failed_package_start_without_a_service_leaves_the_manager_alone() {
+        run_startup_case(StartupCase::Detached);
+    }
+
+    fn install_env_fakes(hub: &TestHub, service: bool) -> PathBuf {
+        let real_omp = hub.install_fake("omp");
+        let moved_omp = hub.root.join("bin/real-omp");
+        std::fs::rename(&real_omp, &moved_omp).unwrap();
+        let root = hub.root.display();
+        let moved = moved_omp.display();
+        let omp_wrapper = format!(
+            "#!/bin/sh\ntmp='{root}/omp.env.'$$\n\
+             printf 'REG=%s\\nPROXY=%s\\nCA=%s\\n' \\\n\
+             \"${{NPM_CONFIG_REGISTRY-<unset>}}\" \"${{HTTPS_PROXY-<unset>}}\" \\\n\
+             \"${{NODE_EXTRA_CA_CERTS-<unset>}}\" > \"$tmp\" && mv \"$tmp\" '{root}/omp.env'\n\
+             exec '{moved}' \"$@\"\n"
+        );
+        executable(&real_omp, &omp_wrapper);
+        for f in ["rpc", "turns"] {
+            hub.fixture("omp", f, Some(""));
+        }
+        let npm_script = format!(
+            "#!/bin/sh\nroot='{root}'\n\
+             printf 'REG=%s\\nPROXY=%s\\nCA=%s\\nXDG=%s\\nNO=%s\\nHTTP=%s\\nOPENAI=%s\\n' \\\n\
+             \"${{NPM_CONFIG_REGISTRY-<unset>}}\" \"${{HTTPS_PROXY-<unset>}}\" \\\n\
+             \"${{NODE_EXTRA_CA_CERTS-<unset>}}\" \"${{XDG_CONFIG_HOME-<unset>}}\" \\\n\
+             \"${{NO_PROXY-<unset>}}\" \"${{http_proxy-<unset>}}\" \\\n\
+             \"${{OPENAI_API_KEY-<unset>}}\" > \"$root/npm.env\"\n\
+             msg=\"proxy ${{HTTPS_PROXY-}} reg ${{NPM_CONFIG_REGISTRY-}}\"\n\
+             echo \"npm ERR! $msg ca ${{NODE_EXTRA_CA_CERTS-}} failed\" >&2\n\
+             exit 1\n"
+        );
+        executable(&hub.root.join("bin/npm"), &npm_script);
+        if service {
+            mark_service(hub);
+            let svc_ctl = "#!/bin/sh\n\
+                if [ \"$*\" = --version ]; then echo 'systemd 250'; exit 0; fi\n\
+                case \"$*\" in '--user start '* | 'kickstart '*) echo down >&2; exit 1 ;; esac\n\
+                exit 0\n";
+            for manager in ["systemctl", "launchctl"] {
+                executable(&hub.root.join("bin").join(manager), svc_ctl);
+            }
+            let systemd_run = format!(
+                "#!/bin/sh\nset -eu\nroot='{root}'\nout_env=\"$root/systemd-run.env\"\n\
+                 printf '%s\\n' \"$@\" > \"$root/systemd-run.argv\"\n\
+                 printf 'REG=%s\\nPROXY=%s\\nCA=%s\\nXDG=%s\\nNO=%s\\nOPENAI=%s\\n' \\\n\
+                 \"${{NPM_CONFIG_REGISTRY-<unset>}}\" \"${{HTTPS_PROXY-<unset>}}\" \\\n\
+                 \"${{NODE_EXTRA_CA_CERTS-<unset>}}\" \"${{XDG_CONFIG_HOME-<unset>}}\" \\\n\
+                 \"${{NO_PROXY-<unset>}}\" \"${{OPENAI_API_KEY-<unset>}}\" > \"$out_env\"\n\
+                 log=''\n\
+                 while [ $# -gt 0 ]; do\n\
+                     case \"$1\" in\n\
+                     --property=StandardOutput=append:*)\n\
+                         log=${{1#--property=StandardOutput=append:}} ;;\n\
+                     --setenv=*=*) export \"${{1#--setenv=}}\" ;;\n\
+                     --setenv=*) name=${{1#--setenv=}}\n\
+                         eval \"[ \\\"\\${{$name+set}}\\\" = set ]\" ||\n\
+                             {{ echo \"missing-$name\" >&2; exit 21; }}\n\
+                         export \"$name\" ;;\n\
+                     --*) ;;\n\
+                     *) break ;;\n\
+                     esac\n\
+                     shift\n\
+                 done\n\
+                 (\n\
+                     set +e\n\
+                     \"$@\" >> \"$log\" 2>&1\n\
+                     code=$?\n\
+                     : > \"$root/unit.done\"\n\
+                     exit \"$code\"\n\
+                 ) < /dev/null > /dev/null 2>&1 &\n\
+                 wait \"$!\"\n"
+            );
+            executable(&hub.root.join("bin/systemd-run"), &systemd_run);
+        }
+        real_omp
+    }
+
+    fn discord_package_hub(
+        service: bool,
+        trigger: Trigger,
+    ) -> (FakeGithub, FakeDiscord, TestHub, PathBuf) {
+        let v2 = bump(V1, 1);
+        let github = FakeGithub::start();
+        let discord = FakeDiscord::start();
+        discord.channel(CH, 0, None);
+        let mut hub = TestHub::new("");
+        trust_test_key(&mut hub);
+        publish_metadata(&github, &hub.root, &v2);
+        let omp = install_env_fakes(&hub, service);
+        let token = hub.private_file("discord-token", "fake-token");
+        let work = hub.root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let api = github.base();
+        let update_cfg = match trigger {
+            Trigger::Manual => format!("[update]\napi_base = \"{api}\"\ncheck = false\n"),
+            Trigger::Auto => format!(
+                "[update]\napi_base = \"{api}\"\ncheck = true\nauto = true\nfirst_after = \"1s\"\n"
+            ),
+        };
+        let discord_cfg = discord.config(&token, OWNER, &[CH]);
+        let omp_toml = toml_path(&omp);
+        let work_toml = toml_path(&work);
+        hub.write_config(&format!(
+            "[hub]\nlanguage = \"en\"\n[omp]\npath = {omp_toml}\n{update_cfg}{discord_cfg}\
+             [cataly]\nmodel = \"fake/primary\"\ncwd = {work_toml}\n"
+        ));
+        let (_, _, binary) = package_layout(&hub);
+        (github, discord, hub, binary)
+    }
+
+    fn trigger_manual_update(hub: &TestHub, discord: &FakeDiscord, msg_id: u64) -> (String, bool) {
+        let omp_data = hub.root.join("bin/omp-data");
+        std::fs::write(omp_data.join("hold"), format!("{CH}/{msg_id}")).unwrap();
+        let (mut bridge, _) = LeadBridge::connect(hub);
+        discord.say(FakeDiscord::message(CH, msg_id, OWNER, "update cataly"));
+        let cite = format!("discord:{CH}/{msg_id}");
+        let input = json!({ "op": "update.install", "message": cite });
+        let reply = hub.until(Duration::from_secs(30), || {
+            let (said, err) = bridge.tool(&input);
+            (!said.contains("is not an owner message")).then_some((said, err))
+        });
+        drop(bridge);
+        std::fs::write(omp_data.join("release"), "").unwrap();
+        reply
+    }
+
+    fn assert_systemd_unit(hub: &TestHub, xdg: &str, with_values: bool) {
+        let argv = lines_of(&hub.root.join("systemd-run.argv"));
+        assert_eq!(count_arg(&argv, "--setenv=XDG_CONFIG_HOME"), 1, "{argv:?}");
+        assert!(!argv.iter().any(|a| a.contains(xdg)), "{argv:?}");
+        let has_openai = argv.iter().any(|a| a.contains("OPENAI_API_KEY"));
+        assert!(!has_openai, "{argv:?}");
+        let want = usize::from(with_values);
+        for key in [
+            "NPM_CONFIG_REGISTRY",
+            "HTTPS_PROXY",
+            "NODE_EXTRA_CA_CERTS",
+            "NO_PROXY",
+        ] {
+            let flag = format!("--setenv={key}");
+            assert_eq!(count_arg(&argv, &flag), want, "{argv:?}");
+        }
+        for secret in ["reg-sec", "prx-sec", "sec-ca.pem", "sk-do-not-forward"] {
+            assert!(!argv.iter().any(|a| a.contains(secret)), "{argv:?}");
+        }
+        let unit_env = std::fs::read_to_string(hub.root.join("systemd-run.env")).unwrap();
+        assert!(unit_env.contains("OPENAI=<unset>"), "{unit_env}");
+    }
+
+    /// What a failed install with a login in its settings is told as, whatever the manager said.
+    fn unquoted(manager: &str, status: i32) -> String {
+        let (add, look) = if manager == "npm" {
+            let log = "those settings and npm's debug log (`_logs` in its cache folder)";
+            ("install", log)
+        } else {
+            ("add", "those settings")
+        };
+        format!(
+            "`{manager} {add} --global cataly@{}` failed with exit status {status}; its output is \
+             not shown because a registry or proxy setting holds a login; to see why, check {look} \
+             on this computer and keep what you find private",
+            bump(V1, 1)
+        )
+    }
+
+    fn run_hub_env_case(case: HubEnvCase) {
+        let (_github, discord, hub, binary) = discord_package_hub(case.service, case.trigger);
+        let api_key = OsStr::new("sk-do-not-forward-1234567890");
+        let mut extra = vec![("OPENAI_API_KEY", api_key)];
+        if case.with_values {
+            let reg = OsStr::new("https://reg-sec@npm.invalid/");
+            let proxy = OsStr::new("http://prx-u:prx-sec@127.0.0.1:8080");
+            let ca = OsStr::new("/etc/ssl/sec-ca.pem");
+            extra.extend([
+                ("NPM_CONFIG_REGISTRY", reg),
+                ("HTTPS_PROXY", proxy),
+                ("NODE_EXTRA_CA_CERTS", ca),
+                ("NO_PROXY", OsStr::new("")),
+            ]);
+        }
+        let mut first = Reaped(spawn_hub(&hub, &binary, &extra));
+        hub.until(Duration::from_secs(30), || {
+            (hub_version(&hub).as_deref() == Some(V1)).then_some(())
+        });
+        if matches!(case.trigger, Trigger::Manual) {
+            hub.until(Duration::from_secs(30), || {
+                (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
+            });
+            let (said, err) = trigger_manual_update(&hub, &discord, 900_000_000_000_000_010);
+            assert!(!err, "{said}");
+            let omp_env = std::fs::read_to_string(hub.root.join("omp.env")).unwrap();
+            assert_eq!(omp_env, "REG=<unset>\nPROXY=<unset>\nCA=<unset>\n");
+        }
+
+        let update_log = hub.state().join("logs/update.log");
+        let logged = hub.until(Duration::from_secs(30), || {
+            if case.service && !hub.root.join("unit.done").exists() {
+                return None;
+            }
+            std::fs::read_to_string(&update_log)
+                .ok()
+                .filter(|s| s.contains("\ncataly: ") && s.ends_with('\n'))
+        });
+        hub.until(Duration::from_secs(30), || first.0.try_wait().unwrap());
+        if !case.service {
+            hub.until(Duration::from_secs(30), || {
+                (hub_version(&hub).as_deref() == Some(V1)).then_some(())
+            });
+            stop_hub(&hub);
+        }
+
+        let xdg = hub.root.join("config").display().to_string();
+        let npm_env = std::fs::read_to_string(hub.root.join("npm.env")).unwrap();
+        let expected_npm = if case.with_values {
+            format!(
+                "REG=https://reg-sec@npm.invalid/\nPROXY=http://prx-u:prx-sec@127.0.0.1:8080\n\
+                 CA=/etc/ssl/sec-ca.pem\nXDG={xdg}\nNO=\nHTTP=<unset>\nOPENAI=<unset>\n"
+            )
+        } else {
+            format!(
+                "REG=<unset>\nPROXY=<unset>\nCA=<unset>\nXDG={xdg}\n\
+                 NO=<unset>\nHTTP=<unset>\nOPENAI=<unset>\n"
+            )
+        };
+        assert_eq!(npm_env, expected_npm);
+        if case.service {
+            assert_systemd_unit(&hub, &xdg, case.with_values);
+        }
+        if case.with_values {
+            assert!(logged.contains(&unquoted("npm", 1)), "{logged}");
+            assert!(!logged.contains("npm ERR!"), "{logged}");
+        } else {
+            assert!(logged.contains("failed: npm ERR!"), "{logged}");
+        }
+        for secret in ["reg-sec", "prx-sec", "sec-ca.pem", "sk-do-not-forward"] {
+            assert!(!logged.contains(secret), "{logged}");
+        }
+    }
+
+    #[test]
+    fn hub_package_updates_forward_manager_env_and_hide_values() {
+        let services: &[bool] = if cfg!(target_os = "linux") {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        let mut cases = Vec::new();
+        for &service in services {
+            for trigger in [Trigger::Auto, Trigger::Manual] {
+                for with_values in [true, false] {
+                    cases.push(HubEnvCase {
+                        service,
+                        trigger,
+                        with_values,
+                    });
+                }
+            }
+        }
+        let mut reversed = cases.clone();
+        reversed.reverse();
+        for list in [&cases, &reversed] {
+            for &case in list {
+                run_hub_env_case(case);
+            }
+        }
+    }
+
+    /// The login in [`SETTINGS`]: as the setting holds it, encoded once more and decoded. Each part
+    /// holds `-zq`, which nothing else here does.
+    const USERINFO: &str = "user-zq:pass-zq%40xw";
+    const PASSWORD: &str = "pass-zq%40xw";
+    const ENCODED: &str = "pass-zq%2540xw";
+    const DECODED: &str = "pass-zq@xw";
+
+    /// One setting the package manager gets, and whether it holds a login.
+    type Setting = (&'static str, &'static str, bool);
+
+    const SETTINGS: [Setting; 10] = [
+        (
+            "NPM_CONFIG_REGISTRY",
+            "https://user-zq:pass-zq%40xw@npm.invalid/r/",
+            true,
+        ),
+        (
+            "NPM_CONFIG_REGISTRY",
+            "https://pass-zq%40xw@npm.invalid/",
+            true,
+        ),
+        (
+            "https_proxy",
+            "user-zq:pass-zq%40xw@proxy.invalid:8080",
+            true,
+        ),
+        (
+            "NPM_CONFIG_REGISTRY",
+            "https://npm.invalid/r/?auth=pass-zq%40xw",
+            true,
+        ),
+        (
+            "NPM_CONFIG_REGISTRY",
+            "https://npm.invalid/r/?job_token=pass-zq%40xw",
+            true,
+        ),
+        (
+            "NPM_CONFIG_REGISTRY",
+            "https://npm.invalid/r/?Expires=1&Signature=pass-zq%40xw",
+            true,
+        ),
+        ("NPM_CONFIG_REGISTRY", "https://npm.invalid/@scope/", false),
+        (
+            "NPM_CONFIG_REGISTRY",
+            "https://npm.invalid/r/?publictoken=a@b",
+            false,
+        ),
+        ("HTTPS_PROXY", "http://proxy.invalid:8080", false),
+        ("NPM_CONFIG_USERCONFIG", "/etc/npm/user@work.npmrc", false),
+    ];
+
+    /// What the failing manager says of its setting on its last line.
+    #[derive(Clone, Copy, Debug)]
+    enum Said {
+        Whole,
+        Userinfo,
+        Password,
+        Encoded,
+        Decoded,
+        /// The setting, with the kept output ending halfway through it.
+        Cut,
+    }
+
+    impl Said {
+        const ALL: [Self; 6] = [
+            Self::Whole,
+            Self::Userinfo,
+            Self::Password,
+            Self::Encoded,
+            Self::Decoded,
+            Self::Cut,
+        ];
+
+        /// The manager's output for the setting `value`, and its last line as shown when the
+        /// setting holds no login: the whole value, or the start left of it, is masked.
+        fn of(self, value: &str) -> (String, String) {
+            let (raw, shown) = match self {
+                Self::Whole | Self::Cut => (value, "[masked]"),
+                Self::Userinfo => (USERINFO, USERINFO),
+                Self::Password => (PASSWORD, PASSWORD),
+                Self::Encoded => (ENCODED, ENCODED),
+                Self::Decoded => (DECODED, DECODED),
+            };
+            let last = "ERR! via ";
+            // 256 KiB of each stream are kept.
+            let before = if matches!(self, Self::Cut) {
+                "x".repeat(256 * 1024 - 1 - last.len() - value.len() / 2) + "\n"
+            } else {
+                "ERR! first line\n".to_string()
+            };
+            (format!("{before}{last}{raw}\n"), format!("{last}{shown}"))
+        }
+    }
+
+    /// A fake npm or Bun that keeps the environment it got in `manager.env` and says the file
+    /// `said` on both streams. It installs `v2-bin` when there is one; else it fails with status 7,
+    /// having first removed the installed binary when `breaks` exists. The earlier version always
+    /// installs.
+    fn quoting_manager(hub: &TestHub, name: &str, dir: &Path) {
+        let script = format!(
+            "#!/bin/sh\nset -eu\nroot='{root}'\ndir='{dir}'\n\
+             case \"$*\" in *' cataly@{V1}')\n\
+                 cp '{BIN}' \"$dir/cataly.part\" && mv \"$dir/cataly.part\" \"$dir/cataly\"\n\
+                 exit 0 ;;\nesac\n\
+             env > \"$root/manager.env\"\n\
+             cat \"$root/said\"\n\
+             cat \"$root/said\" >&2\n\
+             if [ -e \"$root/v2-bin\" ]; then mv \"$root/v2-bin\" \"$dir/cataly\"; exit 0; fi\n\
+             if [ -e \"$root/breaks\" ]; then rm \"$dir/cataly\"; fi\n\
+             exit 7\n",
+            root = hub.root.display(),
+            dir = dir.display(),
+        );
+        executable(&hub.root.join("bin").join(name), &script);
+    }
+
+    /// The manager was really given `setting`.
+    fn assert_setting_passed(hub: &TestHub, (name, value, _): Setting) {
+        let env = lines_of(&hub.root.join("manager.env"));
+        assert!(env.contains(&format!("{name}={value}")), "{name}: {env:?}");
+    }
+
+    /// Each of `settings` with everything the manager can say of it, then the same in reverse.
+    fn quoting_cases(settings: &[Setting]) -> Vec<(Setting, Said)> {
+        let mut cases = Vec::new();
+        for &setting in settings {
+            cases.extend(Said::ALL.map(|said| (setting, said)));
+        }
+        let mut reversed = cases.clone();
+        reversed.reverse();
+        cases.append(&mut reversed);
+        cases
+    }
+
+    /// A hub's files with a package install of `manager` and its fake; no hub runs.
+    fn quoting_package(manager: &str) -> (FakeGithub, TestHub, PathBuf) {
+        let github = FakeGithub::start();
+        let mut hub = TestHub::new(&format!(
+            "[hub]\nlanguage = \"en\"\n[update]\napi_base = \"{}\"\ncheck = false\n",
+            github.base()
+        ));
+        trust_test_key(&mut hub);
+        hub.install_fake("omp");
+        publish_metadata(&github, &hub.root, &bump(V1, 1));
+        let (dir, binary) = if manager == "npm" {
+            let (_, dir, binary) = package_layout(&hub);
+            (dir, binary)
+        } else {
+            let home = std::fs::canonicalize(&hub.root).unwrap().join("bun");
+            let dir = home.join(format!("install/global/node_modules/cataly-{}", target()));
+            let binary = place_package(&dir);
+            (dir, binary)
+        };
+        quoting_manager(&hub, manager, &dir);
+        (github, hub, binary)
+    }
+
+    fn update_with(hub: &TestHub, binary: &Path, (name, value, _): Setting) -> Output {
+        with_env(hub, binary)
+            .env("PATH", fake_path(hub))
+            .env(name, value)
+            .arg("update")
+            .output()
+            .unwrap()
+    }
+
+    /// Given a login, npm or Bun can say any part of it in any form, so nothing it said is told;
+    /// without one its last line is told as before, the whole setting masked.
+    #[test]
+    fn a_failed_package_manager_given_a_login_is_not_quoted() {
+        let v2 = bump(V1, 1);
+        for (manager, add) in [("npm", "install"), ("bun", "add")] {
+            let (_github, hub, binary) = quoting_package(manager);
+            for (setting, said) in quoting_cases(&SETTINGS) {
+                let (raw, shown) = said.of(setting.1);
+                std::fs::write(hub.root.join("said"), raw).unwrap();
+                let out = update_with(&hub, &binary, setting);
+                let why = if setting.2 {
+                    unquoted(manager, 7)
+                } else {
+                    format!("`{manager} {add} --global cataly@{v2}` failed: {shown}")
+                };
+                let case = format!("{manager} {setting:?} {said:?}");
+                assert_eq!(out.status.code(), Some(6), "{case}: {}", text(&out));
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stderr),
+                    format!("cataly: held: {why}; nothing changed\n"),
+                    "{case}"
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout),
+                    format!("installing cataly {v2} with {manager}\n"),
+                    "{case}"
+                );
+                assert_setting_passed(&hub, setting);
+            }
+        }
+    }
+
+    #[test]
+    fn a_working_package_manager_given_a_login_is_not_quoted() {
+        let v2 = bump(V1, 1);
+        for manager in ["npm", "bun"] {
+            let (_github, hub, binary) = quoting_package(manager);
+            let report = json!({
+                "version": v2,
+                "target": target(),
+                "commit": "test",
+                "omp_minimum": "",
+                "extension_protocol": 1,
+                "service_refresh": false,
+            });
+            let [setting, ..] = SETTINGS;
+            for (setting, said) in quoting_cases(&[setting]) {
+                place_package(binary.parent().unwrap());
+                executable(
+                    &hub.root.join("v2-bin"),
+                    &format!("#!/bin/sh\nprintf '%s\\n' '{report}'\n"),
+                );
+                std::fs::write(hub.root.join("said"), said.of(setting.1).0).unwrap();
+                let out = update_with(&hub, &binary, setting);
+                let detail = format!("{manager} {said:?}: {}", text(&out));
+                assert!(out.status.success(), "{detail}");
+                assert!(detail.contains(&format!("{V1} -> {v2}")), "{detail}");
+                assert!(!detail.contains("ERR!"), "{detail}");
+                assert!(!detail.contains("-zq"), "{detail}");
+                assert_setting_passed(&hub, setting);
+            }
+        }
+    }
+
+    /// An update the hub starts, whose npm fails after it broke the install: the earlier version is
+    /// put back, and the hub started again tells the owner from `update.log` why.
+    fn run_told_case(setting: Setting, said: Said) {
+        let (name, value, login) = setting;
+        let (_github, _discord, hub, binary) = discord_package_hub(false, Trigger::Auto);
+        quoting_manager(&hub, "npm", binary.parent().unwrap());
+        std::fs::write(hub.root.join("breaks"), "").unwrap();
+        let (raw, shown) = said.of(value);
+        std::fs::write(hub.root.join("said"), raw).unwrap();
+        let mut first = Reaped(spawn_hub(&hub, &binary, &[(name, OsStr::new(value))]));
+
+        let update_log = hub.state().join("logs/update.log");
+        let logged = hub.until(Duration::from_secs(60), || {
+            std::fs::read_to_string(&update_log)
+                .ok()
+                .filter(|s| s.contains("\ncataly: ") && s.ends_with('\n'))
+        });
+        let _ = first.0.wait();
+        let told = hub.until(Duration::from_secs(60), || {
+            hub_version(&hub)?;
+            let event = hub
+                .events()
+                .into_iter()
+                .find(|e| e["kind"] == "update.auto")?;
+            Some(event["text"].as_str().unwrap_or_default().to_string())
+        });
+        stop_hub(&hub);
+
+        let case = format!("{setting:?} {said:?}");
+        let v2 = bump(V1, 1);
+        let why = if login {
+            unquoted("npm", 7)
+        } else {
+            format!("`npm install --global cataly@{v2}` failed: {shown}")
+        };
+        let ended = format!("switched back: {why}; {V1} runs again");
+        assert!(
+            logged.ends_with(&format!("\ncataly: {ended}\n")),
+            "{case}: {logged}"
+        );
+        assert_eq!(
+            told,
+            format!("The automatic update to {v2} did not install: {ended}"),
+            "{case}"
+        );
+        for seen in [&logged, &told] {
+            // The whole setting is masked as before, with a login or not; nothing at all is quoted
+            // with one.
+            assert!(!seen.contains(value), "{case}: {seen}");
+            if login {
+                assert!(!seen.contains("-zq"), "{case}: {seen}");
+                assert!(!seen.contains("ERR!"), "{case}: {seen}");
+            }
+        }
+        assert_setting_passed(&hub, setting);
+    }
+
+    #[test]
+    fn a_hub_update_logs_and_tells_no_login_its_package_manager_said() {
+        // Each switch back restarts a hub. Exercise the full output matrix in the CLI test.
+        let [login, _, _, _, job, signed, plain, ..] = SETTINGS;
+        run_told_case(login, Said::Decoded);
+        run_told_case(job, Said::Password);
+        run_told_case(signed, Said::Decoded);
+        run_told_case(plain, Said::Whole);
+    }
+
+    #[test]
+    fn unforwardable_package_env_fails_before_stopping_the_hub() {
+        for trigger in [Trigger::Auto, Trigger::Manual] {
+            let (_github, discord, hub, binary) = discord_package_hub(false, trigger);
+            let bad_proxy = OsStr::from_bytes(b"bad-proxy-\xff-secret");
+            let mut running = spawn_hub(&hub, &binary, &[("HTTPS_PROXY", bad_proxy)]);
+            hub.until(Duration::from_secs(30), || {
+                (hub_version(&hub).as_deref() == Some(V1)).then_some(())
+            });
+            let before_pid = hub_pid(&hub).unwrap();
+
+            match trigger {
+                Trigger::Manual => {
+                    hub.until(Duration::from_secs(30), || {
+                        let status = hub.json(&["status", "discord", "--json"]);
+                        (status["healthy"] == true).then_some(())
+                    });
+                    let msg_id = 900_000_000_000_000_020;
+                    let (said, err) = trigger_manual_update(&hub, &discord, msg_id);
+                    assert!(err, "{said}");
+                    assert!(said.contains("HTTPS_PROXY"), "{said}");
+                    assert!(!said.contains("bad-proxy"), "{said}");
+                    assert!(!said.contains("secret"), "{said}");
+
+                    let bad_reg = OsStr::from_bytes(b"bad-reg-\xfe-secret");
+                    let cli = with_env(&hub, &binary)
+                        .env("PATH", fake_path(&hub))
+                        .env("NPM_CONFIG_REGISTRY", bad_reg)
+                        .arg("update")
+                        .output()
+                        .unwrap();
+                    assert_eq!(cli.status.code(), Some(6), "{}", text(&cli));
+                    let cli_err = String::from_utf8_lossy(&cli.stderr);
+                    assert!(cli_err.contains("NPM_CONFIG_REGISTRY"), "{cli_err}");
+                    assert!(!cli_err.contains("bad-reg"), "{cli_err}");
+                    assert!(!cli_err.contains("secret"), "{cli_err}");
+                }
+                Trigger::Auto => {
+                    let event = hub.until(Duration::from_secs(20), || {
+                        hub.events()
+                            .into_iter()
+                            .find(|e| e["kind"] == "update.auto")
+                    });
+                    let note = event["text"].as_str().unwrap_or_default();
+                    assert!(note.contains("HTTPS_PROXY"), "{event}");
+                    assert!(!note.contains("bad-proxy"), "{event}");
+                    assert!(!note.contains("secret"), "{event}");
+                }
+            }
+
+            assert!(!hub.state().join("logs/update.log").exists());
+            assert!(!hub.root.join("npm.env").exists());
+            assert_eq!(hub_pid(&hub), Some(before_pid), "the hub kept running");
+            stop_hub(&hub);
+            let _ = running.wait();
+        }
+    }
+}

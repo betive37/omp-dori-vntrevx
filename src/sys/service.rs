@@ -42,10 +42,11 @@ use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 #[cfg(unix)]
-use super::command::{KILL_GRACE, Output, Spec, run};
-#[cfg(unix)]
+use super::command::{Exit, Finished, KILL_GRACE, Output, Spec, run};
 use super::install::Layout;
 
 #[cfg(windows)]
@@ -53,8 +54,8 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{
     ADOPT_ARG, STARTUP_ARG, SUPERVISE_ARG, adopt_registered, check_activation, disable,
-    disable_after_stop, enable, refresh, register_onboarding, restart, start_registered, supervise,
-    supervised,
+    disable_after_stop, enable, refresh, register_onboarding, restart, start_registered, stop,
+    supervise, supervised,
 };
 
 /// One Windows supervisor follows one activation. A minute of steady running earns a new
@@ -87,6 +88,12 @@ const UNIT: &str = "cataly.service";
 const LABEL: &str = "dev.cataly.hub";
 #[cfg(unix)]
 const MANAGER_TIMEOUT: Duration = Duration::from_secs(15);
+/// What `launchctl print` exits with for a job that is not loaded ("Could not find service").
+#[cfg(unix)]
+const LAUNCHD_NOT_LOADED: i32 = 113;
+/// How long [`stop`] waits to see the service at rest.
+#[cfg(unix)]
+const STOP_CONFIRM: Duration = Duration::from_secs(5);
 /// What the service manager's command line needs to reach this user's manager: systemd's user
 /// instance is found through these, and `systemctl --user` fails without them ("Failed to connect
 /// to bus"). Passed to the manager calls only, never to any other child.
@@ -464,10 +471,19 @@ impl Manager {
     }
 
     async fn call(&self, args: &[&str]) -> Result<(), String> {
+        let done = self.finish(args).await?;
+        if done.success() {
+            return Ok(());
+        }
+        Err(self.failure(args, &done))
+    }
+
+    /// Runs the manager with `args` to its end, whatever its exit status.
+    async fn finish(&self, args: &[&str]) -> Result<Finished, String> {
         let mut command = vec![self.program.clone()];
         command.extend(args.iter().map(ToString::to_string));
         let env: Vec<(&str, &str)> = self.env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let done = run(&Spec {
+        run(&Spec {
             argv: &command,
             cwd: None,
             env: &env,
@@ -477,20 +493,58 @@ impl Manager {
             output: Output::Capture,
         })
         .await
-        .map_err(|e| e.to_string())?;
-        if done.success() {
-            return Ok(());
-        }
+        .map_err(|e| e.to_string())
+    }
+
+    /// What a manager call that did not succeed said.
+    fn failure(&self, args: &[&str], done: &Finished) -> String {
         let said = String::from_utf8_lossy(&done.stderr);
         let mut message = format!(
-            "`{}` failed: {}",
-            command.join(" "),
+            "`{} {}` failed: {}",
+            self.program,
+            args.join(" "),
             said.lines().next().unwrap_or("no message")
         );
         if !cfg!(target_os = "macos") && self.env.is_empty() {
             message.push_str("; XDG_RUNTIME_DIR is not set, run this from your own login session");
         }
-        Err(message)
+        message
+    }
+
+    /// Whether the manager neither runs the service nor has a start of it pending. systemd calls a
+    /// unit waiting for its automatic restart `activating` and names a queued job. launchd's
+    /// printed job state is not a stable format, so only a job that is not loaded counts.
+    async fn at_rest(&self) -> Result<bool, String> {
+        if cfg!(target_os = "macos") {
+            let target = format!("{}/{LABEL}", gui_domain());
+            let args = ["print", &target];
+            let done = self.finish(&args).await?;
+            return match done.exit {
+                _ if done.success() => Ok(false),
+                Exit::Code(LAUNCHD_NOT_LOADED) => Ok(true),
+                _ => Err(self.failure(&args, &done)),
+            };
+        }
+        let args = [
+            "--user",
+            "show",
+            "--property=ActiveState",
+            "--property=Job",
+            UNIT,
+        ];
+        let done = self.finish(&args).await?;
+        if !done.success() {
+            return Err(self.failure(&args, &done));
+        }
+        let said = String::from_utf8_lossy(&done.stdout);
+        let queued = said
+            .lines()
+            .filter_map(|l| l.strip_prefix("Job="))
+            .any(|job| !matches!(job, "" | "0"));
+        let ended = said
+            .lines()
+            .any(|l| matches!(l, "ActiveState=inactive" | "ActiveState=failed"));
+        Ok(ended && !queued)
     }
 
     /// The manager's arguments, `--user` first for systemd.
@@ -667,6 +721,55 @@ async fn start_with(manager: &Manager) -> Result<(), String> {
         manager.user(&["kickstart", &target]).await
     } else {
         manager.user(&["start", UNIT]).await
+    }
+}
+
+/// Stops the service Cataly created and returns once the manager has it at rest, so a restart it had
+/// scheduled for a hub that failed (5 s later) does not come. Its registration and definition
+/// stay. Only launchd's `bootout` drops such a restart: it unloads the agent from this login, and
+/// [`refresh`] loads it again. A stop that cannot be confirmed is an error; without the service
+/// there is nothing to stop.
+#[cfg(unix)]
+pub(crate) async fn stop(layout: &Layout) -> Result<(), String> {
+    if !layout.service_marker().exists() {
+        return Ok(());
+    }
+    stop_with(&Manager::of_session(), STOP_CONFIRM).await
+}
+
+/// [`stop`] with an explicit manager and wait. The state decides: a stop that failed on a service
+/// already at rest is no failure.
+#[cfg(unix)]
+async fn stop_with(manager: &Manager, wait: Duration) -> Result<(), String> {
+    let asked = if cfg!(target_os = "macos") {
+        let target = format!("{}/{LABEL}", gui_domain());
+        manager.user(&["bootout", &target]).await
+    } else {
+        manager.user(&["stop", UNIT]).await
+    };
+    let deadline = Instant::now() + wait;
+    let why: String = loop {
+        match manager.at_rest().await {
+            Ok(true) => return Ok(()),
+            Ok(false) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok(false) => break "the service manager still runs it or will start it again".into(),
+            Err(e) => break e,
+        }
+    };
+    Err(asked.err().unwrap_or(why))
+}
+
+/// The command that starts the hub again once it was stopped for good: through the service Cataly
+/// created, which on macOS a [`stop`] left unloaded, else in the owner's terminal.
+pub(crate) fn start_hint(layout: &Layout) -> &'static str {
+    if cfg!(windows) || !layout.service_marker().exists() {
+        "cataly hub"
+    } else if cfg!(target_os = "macos") {
+        "cataly service refresh"
+    } else {
+        "systemctl --user start cataly.service"
     }
 }
 
@@ -1240,6 +1343,114 @@ mod tests {
         } else {
             assert_eq!(calls, "--user daemon-reload\n--user start cataly.service\n");
         }
+    }
+
+    /// A manager that logs its arguments to `log`, answers a stop with the `stop` status and a state
+    /// query with `state` and the `query` status.
+    fn stop_manager(at: &Path, log: &Path, (stop, state, query): (i32, &str, i32)) -> Manager {
+        std::fs::write(
+            at,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n\
+                 '--user stop '* | 'bootout '*) echo 'stop refused' >&2; exit {stop} ;;\nesac\n\
+                 printf '%b\\n' '{state}'\necho 'query refused' >&2\nexit {query}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        make_executable(at);
+        Manager::new(&at.display().to_string(), |_| None)
+    }
+
+    /// The calls of a stop: the stop itself, then the state query.
+    fn stop_calls() -> [String; 2] {
+        if cfg!(target_os = "macos") {
+            let target = format!("gui/{}/{LABEL}", super::super::own_uid());
+            [format!("bootout {target}"), format!("print {target}")]
+        } else {
+            [
+                "--user stop cataly.service".into(),
+                "--user show --property=ActiveState --property=Job cataly.service".into(),
+            ]
+        }
+    }
+
+    /// A service waiting for its automatic restart has no process, so only the manager's own word
+    /// that it is at rest ends a stop, whatever the stop call returned; and nothing but the stop
+    /// is asked of the manager.
+    #[tokio::test]
+    async fn a_stop_counts_only_once_the_manager_has_the_service_at_rest() {
+        type Case = ((i32, &'static str, i32), Option<&'static str>);
+        let still = Some("will start it again");
+        let cases: Vec<Case> = if cfg!(target_os = "macos") {
+            vec![
+                ((0, "", 113), None),
+                ((3, "", 113), None),
+                ((0, "state = spawn scheduled", 0), still),
+                ((36, "state = running", 0), Some("stop refused")),
+                ((0, "", 1), Some("query refused")),
+            ]
+        } else {
+            vec![
+                ((0, "ActiveState=inactive", 0), None),
+                ((0, "ActiveState=failed", 0), None),
+                ((5, "ActiveState=inactive", 0), None),
+                ((0, "ActiveState=activating", 0), still),
+                ((0, "Job=42\\nActiveState=inactive", 0), still),
+                ((0, "", 0), still),
+                ((1, "ActiveState=active", 0), Some("stop refused")),
+                ((0, "", 1), Some("query refused")),
+            ]
+        };
+        let dir = scratch("service-stop");
+        for (n, (answers, refused)) in cases.iter().chain(cases.iter().rev()).enumerate() {
+            let log = dir.join(format!("calls-{n}"));
+            let manager = stop_manager(&dir.join(format!("manager-{n}")), &log, *answers);
+            let stopped = stop_with(&manager, Duration::ZERO).await;
+            match (&stopped, refused) {
+                (Ok(()), None) => {}
+                (Err(e), Some(want)) => assert!(e.contains(*want), "{answers:?}: {e}"),
+                _ => panic!("{answers:?}: {stopped:?}"),
+            }
+            let calls = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(calls.lines().collect::<Vec<_>>(), stop_calls());
+        }
+    }
+
+    /// The manager may still be ending the service when the stop returns: the state is asked again.
+    #[tokio::test]
+    async fn a_stop_waits_for_the_service_to_come_to_rest() {
+        let dir = scratch("service-stop-wait");
+        let log = dir.join("calls");
+        let fake = dir.join("fake-manager");
+        let ending = dir.join("ending");
+        std::fs::write(&ending, "").unwrap();
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{log}'\ncase \"$*\" in\n\
+                 '--user stop '* | 'bootout '*) exit 0 ;;\nesac\n\
+                 if [ -e '{ending}' ]; then\n\
+                     rm '{ending}'\n\
+                     echo ActiveState=deactivating\n\
+                     exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = print ]; then exit 113; fi\n\
+                 echo ActiveState=inactive\n",
+                log = log.display(),
+                ending = ending.display(),
+            ),
+        )
+        .unwrap();
+        make_executable(&fake);
+        let manager = Manager::new(&fake.display().to_string(), |_| None);
+        stop_with(&manager, Duration::from_secs(10)).await.unwrap();
+        let [stop, query] = stop_calls();
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            [stop.as_str(), query.as_str(), query.as_str()]
+        );
     }
 
     #[tokio::test]

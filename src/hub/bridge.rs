@@ -160,14 +160,14 @@ async fn switched(hub: &Hub, params: &Value, worker: Option<&str>) -> Option<(St
     let session = id.to_string();
     let from = worker.map(str::to_owned);
     let local = worker.is_none();
-    let file = if local {
+    let file = if let Some(worker) = worker {
+        crate::worker::remote_path(worker, raw_file)
+    } else {
         crate::sys::fs::canonical_file(std::path::Path::new(raw_file))
             .ok()?
             .into_os_string()
             .into_string()
             .ok()?
-    } else {
-        raw_file.to_string()
     };
     let (exact, moves) = hub
         .store
@@ -455,7 +455,7 @@ pub(crate) async fn serve<R, W>(
             port.is_some(),
         );
     }
-    let writer_task = tokio::spawn(pump(writer, rx));
+    let writer_task = crate::sys::spawn(pump(writer, rx));
     loop {
         let line = match tokio::time::timeout(SILENT, read_line(reader)).await {
             Ok(Line::Text(line)) => line,
@@ -1125,7 +1125,7 @@ mod tests {
                 target: "lead".into(),
                 request_id: "telegram:c:12".into(),
                 digest: "d".into(),
-                owed: Some("hi".into()),
+                words: Some("hi".into()),
             })
             .await
             .unwrap();
@@ -1188,7 +1188,7 @@ mod tests {
             target: "lead".into(),
             request_id: "discord:c:12".into(),
             digest: "d".into(),
-            owed: Some("restart, then check".into()),
+            words: Some("restart, then check".into()),
         })
         .await
         .unwrap();

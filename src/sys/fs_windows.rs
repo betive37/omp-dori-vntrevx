@@ -20,7 +20,7 @@ use windows_permissions::wrappers::{
 };
 use windows_permissions::{LocalBox, SecurityDescriptor, Sid};
 
-use super::FsError;
+use super::{FsError, Publication};
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -245,26 +245,6 @@ fn set_dacl(file: &mut File, sddl: &str) -> io::Result<()> {
     )
 }
 
-fn reserved_name(name: &str) -> bool {
-    let stem = name
-        .split_once('.')
-        .map_or(name, |(stem, _)| stem)
-        .trim_end_matches(' ');
-    let stem = stem.to_ascii_uppercase();
-    matches!(
-        stem.as_str(),
-        "CON" | "CONIN$" | "CONOUT$" | "PRN" | "AUX" | "NUL"
-    ) || stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"))
-        .is_some_and(|n| {
-            matches!(
-                n,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
-}
-
 fn unambiguous_components(path: &Path) -> bool {
     path.components().all(|component| match component {
         Component::Prefix(prefix) => {
@@ -272,13 +252,7 @@ fn unambiguous_components(path: &Path) -> bool {
         }
         Component::RootDir => path.is_absolute(),
         Component::ParentDir => false,
-        Component::Normal(name) => name.to_str().is_some_and(|name| {
-            !name.ends_with(['.', ' '])
-                && !name
-                    .chars()
-                    .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
-                && !reserved_name(name)
-        }),
+        Component::Normal(name) => name.to_str().is_some_and(super::windows_name),
         Component::CurDir => true,
     })
 }
@@ -413,6 +387,17 @@ fn pinned_private_dir(path: &Path, create: bool, access: Access) -> io::Result<V
     Ok(pins)
 }
 
+/// A pinned object must have its exact canonical name. Paths sent to Git and OMP
+/// omit the verbatim drive prefix that Windows adds during canonicalization.
+fn canonical_name(path: &Path) -> io::Result<bool> {
+    let real = path.canonicalize()?;
+    Ok(real.as_os_str() == path.as_os_str()
+        || real
+            .to_str()
+            .and_then(super::windows_drive_path)
+            .is_some_and(|drive| path.as_os_str() == drive))
+}
+
 /// Pin one private component beneath an already pinned parent. Publishers need write sharing
 /// on the destination parent; no component permits removal or renaming while it is in use.
 pub(crate) fn pin_workspace_dir(path: &Path, publish_into: bool) -> io::Result<File> {
@@ -427,7 +412,7 @@ pub(crate) fn pin_workspace_dir(path: &Path, publish_into: bool) -> io::Result<F
         sharing,
     )?;
     check_private_handle(&file)?;
-    if path.canonicalize()?.as_os_str() != path.as_os_str() {
+    if !canonical_name(path)? {
         return Err(refused("workspace directory uses a Windows path alias"));
     }
     Ok(file)
@@ -457,7 +442,7 @@ pub(crate) fn open_workspace_file(path: &Path) -> io::Result<File> {
         .share_mode(FILE_SHARE_READ)
         .open(&path)?;
     check_regular_file(&file)?;
-    if path.canonicalize()?.as_os_str() != path.as_os_str() {
+    if !canonical_name(&path)? {
         return Err(refused("workspace file uses a Windows path alias"));
     }
     Ok(file)
@@ -661,11 +646,13 @@ pub(super) fn publication_path(
     private_result(path, prepare())
 }
 
-pub(super) fn publish_move(src: &Path, dst: &Path, replace: bool) -> io::Result<()> {
-    if replace {
-        atomicwrites::replace_atomic(src, dst)
-    } else {
-        atomicwrites::move_atomic(src, dst)
+pub(super) fn publish_move(src: &Path, dst: &Path, mode: Publication) -> io::Result<()> {
+    match mode {
+        Publication::Create => atomicwrites::move_atomic(src, dst),
+        Publication::Replace => atomicwrites::replace_atomic(src, dst),
+        // Unlike MoveFileEx alone, Rust's rename retries access denied with FileRenameInfoEx
+        // and POSIX replacement semantics. The staged file is already private and synced.
+        Publication::Log => fs::rename(src, dst),
     }
 }
 
@@ -916,5 +903,38 @@ pub(crate) mod tests {
         fs::set_permissions(&file, permissions).unwrap();
         crate::sys::tree::make_writable_and_remove(&path).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn windows_new_log_keeps_the_previous_reader_and_writer_together() {
+        use std::io::{Read as _, Write as _};
+
+        use super::super::{read_private, start_private_log};
+
+        let root = scratch("win-log-open");
+        let path = root.join("update.log");
+        start_private_log(&path, b"first\n").unwrap();
+        let mut reader = File::open(&path).unwrap();
+        let mut writer = open_append_private(&path).unwrap();
+        start_private_log(&path, b"second\n").unwrap();
+        writer.write_all(b"first result\n").unwrap();
+        let mut old = String::new();
+        reader.read_to_string(&mut old).unwrap();
+        assert_eq!(old, "first\nfirst result\n");
+        assert_eq!(read_private(&path, 64).unwrap().unwrap(), b"second\n");
+    }
+
+    #[test]
+    fn windows_new_log_refuses_a_non_private_destination_without_losing_it() {
+        let root = scratch("win-log-permissions");
+        let path = root.join("update.log");
+        super::super::start_private_log(&path, b"first\n").unwrap();
+        grant_world_read(&path);
+        assert!(matches!(
+            super::super::start_private_log(&path, b"second\n"),
+            Err(FsError::NotPrivate { .. })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), b"first\n");
+        assert_eq!(fs::read_dir(&*root).unwrap().count(), 1);
     }
 }
