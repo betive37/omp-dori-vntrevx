@@ -195,3 +195,36 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
             s
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::blocking;
+
+    #[tokio::test]
+    async fn dropping_a_waiter_does_not_cancel_a_submitted_file_operation() {
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let (finished, result) = tokio::sync::oneshot::channel();
+        let waiter = blocking(move || {
+            let _ = started.send(());
+            let _ = finished.send(resume.recv());
+        });
+        // Submission must not depend on polling the future. A dropped waiter
+        // must leave the running operation in charge of its resources.
+        let limit = std::time::Duration::from_secs(5);
+        assert!(matches!(
+            tokio::time::timeout(limit, ready).await,
+            Ok(Ok(()))
+        ));
+        drop(waiter);
+        assert!(release.send("committed").is_ok());
+        assert!(matches!(result.await, Ok(Ok("committed"))));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::panic)]
+    async fn a_panicking_file_operation_is_reported_to_the_caller() {
+        let result = blocking::<_, ()>(|| panic!("interrupted write")).await;
+        assert!(result.is_err_and(|error| error.is_panic()));
+    }
+}
