@@ -562,6 +562,23 @@ fn empty_workspace_pending_close_finishes_on_worker_reconnect_after_exit_proof()
         (rec["state"] == "closed").then_some(rec)
     });
     assert_eq!(parked["outcome"], "parked", "{parked}");
+    // Reconnect won the race with the caller. A late close reads the original
+    // outcome without replacing a stop reason or writing another end event.
+    for (key, settled, answer) in [
+        ("box-closing", closed, "closed completed"),
+        ("box-stopping", parked, "closed parked"),
+    ] {
+        let lookup = json!({ "key": key });
+        let history = lane(&hub, "history", &lookup).unwrap();
+        let retry = json!({ "key": key, "note": "late retry" });
+        for _ in 0..2 {
+            assert_eq!(lane(&hub, "close", &retry).unwrap(), answer);
+        }
+        let after = record(&hub, key);
+        assert_eq!(after["run_id"], settled["run_id"]);
+        assert_eq!(after["receipt"], settled["receipt"]);
+        assert_eq!(lane(&hub, "history", &lookup).unwrap(), history);
+    }
     running(&hub, "box-running");
     assert_eq!(worker.tokens(&closing_before["session_id"]).len(), 1);
     assert_eq!(worker.tokens(&stopping_before["session_id"]).len(), 1);
