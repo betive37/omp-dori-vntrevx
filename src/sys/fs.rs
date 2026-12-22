@@ -26,6 +26,43 @@ pub(crate) use windows::{
     set_owner_only, windows_no_reparse, windows_transcript_path, workspace_stream,
 };
 
+/// The Windows drive spelling used with Git and OMP, including on a Unix hub.
+/// Preserve the exact drive, case and components; never resolve an alias on the hub.
+pub(crate) fn windows_drive_path(path: &str) -> Option<&str> {
+    let drive = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let [letter, b':', b'\\', ..] = drive.as_bytes() else {
+        return None;
+    };
+    let tail = drive.get(3..)?;
+    (letter.is_ascii_alphabetic() && (tail.is_empty() || tail.split('\\').all(windows_name)))
+        .then_some(drive)
+}
+
+fn windows_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.ends_with(['.', ' '])
+        || name
+            .chars()
+            .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+    {
+        return false;
+    }
+    let stem = name
+        .split_once('.')
+        .map_or(name, |(stem, _)| stem)
+        .trim_end_matches(' ');
+    !["CON", "CONIN$", "CONOUT$", "PRN", "AUX", "NUL"]
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+        && !stem.split_at_checked(3).is_some_and(|(device, n)| {
+            (device.eq_ignore_ascii_case("COM") || device.eq_ignore_ascii_case("LPT"))
+                && matches!(
+                    n,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+        })
+}
+
 /// A file-system operation failed or found a file that is not safely the owner's.
 #[derive(Debug)]
 pub(crate) enum FsError {
@@ -303,16 +340,44 @@ pub(crate) fn open_append_private(path: &Path) -> Result<File, FsError> {
 /// Replaces `path` atomically with `bytes`: write and flush a private temporary file, then publish it
 /// on the same filesystem and flush the change.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
-    publish(path, bytes, true)
+    publish(path, bytes, Publication::Replace, drop)
+}
+
+/// Publish a fresh log. Readers and late writes from the prior attempt stay on its old file.
+pub(crate) fn start_private_log(path: &Path, head: &[u8]) -> Result<(), FsError> {
+    publish(path, head, Publication::Log, drop)
 }
 
 /// Creates `path` atomically with `bytes` like [`write_atomic`], but fails when `path` exists.
 pub(crate) fn create_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
-    publish(path, bytes, false)
+    publish(path, bytes, Publication::Create, drop)
 }
 
-fn publish(path: &Path, bytes: &[u8], replace: bool) -> Result<(), FsError> {
+/// Like [`create_atomic`], handing the writer to `written` before publishing the name. On Unix
+/// keeping it open pins the inode even if the name is replaced or the directory flush fails.
+pub(crate) fn create_atomic_tracked(
+    path: &Path,
+    bytes: &[u8],
+    written: impl FnOnce(File),
+) -> Result<(), FsError> {
+    publish(path, bytes, Publication::Create, written)
+}
+
+#[derive(Clone, Copy)]
+enum Publication {
+    Create,
+    Replace,
+    Log,
+}
+
+fn publish(
+    path: &Path,
+    bytes: &[u8],
+    mode: Publication,
+    written: impl FnOnce(File),
+) -> Result<(), FsError> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let replace = !matches!(mode, Publication::Create);
     #[cfg(windows)]
     let (absolute, _parents) = windows::publication_path(path, replace)?;
     #[cfg(windows)]
@@ -334,9 +399,9 @@ fn publish(path: &Path, bytes: &[u8], replace: bool) -> Result<(), FsError> {
         let mut file = file;
         file.write_all(bytes).map_err(|e| FsError::io(&tmp, e))?;
         file.sync_all().map_err(|e| FsError::io(&tmp, e))?;
-        drop(file);
+        written(file);
         #[cfg(windows)]
-        return windows::publish_move(&tmp, path, replace).map_err(|e| FsError::io(path, e));
+        return windows::publish_move(&tmp, path, mode).map_err(|e| FsError::io(path, e));
         #[cfg(unix)]
         {
             if replace {
