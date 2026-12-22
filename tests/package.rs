@@ -597,8 +597,8 @@ mod update_safety {
         StopUnconfirmed,
         /// The new hub crashed with no service of Cataly's to restart it.
         Detached,
-        /// As `PendingRestart`, with a hub started in another terminal once the service is at rest.
-        TakenOver,
+        /// A replacement tries to start just as the service manager receives the stop request.
+        RacingRestart,
         /// As `PendingRestart`, with a hub started in another terminal while npm puts the earlier
         /// version back.
         SecondTerminal,
@@ -693,6 +693,17 @@ mod update_safety {
         argv.iter().filter(|a| a.as_str() == want).count()
     }
 
+    fn mark_service(hub: &TestHub) {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let root = hub.root.join("home/.local/share/cataly");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        std::fs::write(root.join("service"), "").unwrap();
+    }
+
     /// Fakes of npm and of the service manager around a new version whose start always fails. Both
     /// write what changes something to `events.log`, in order. The failed start leaves a restart
     /// pending, as `Restart=on-failure` does: it counts as come (`restart`) when it is still
@@ -745,9 +756,7 @@ mod update_safety {
         );
         executable(&hub.root.join("bin/npm"), &npm_script);
 
-        let svc_root = hub.root.join("home/.local/share/cataly");
-        std::fs::create_dir_all(&svc_root).unwrap();
-        std::fs::write(svc_root.join("service"), "").unwrap();
+        mark_service(hub);
         let svc_script = format!(
             "#!/bin/sh\nset -eu\nroot='{root}'\n{other_hub}\n\
              echo \"$*\" >> \"$root/argv.log\"\n\
@@ -758,6 +767,7 @@ mod update_safety {
              }}\n\
              case \"$*\" in\n'--user start '* | 'kickstart '*) ;;\n\
              '--user stop '* | 'bootout '*)\n\
+                 other_hub racing-restart\n\
                  echo stop >> \"$root/events.log\"\n\
                  refuse_if_down\n\
                  rm -f \"$root/restart-pending\"\n\
@@ -766,13 +776,11 @@ mod update_safety {
                  refuse_if_down\n\
                  state=inactive\n\
                  if [ -e \"$root/restart-pending\" ]; then state=activating; fi\n\
-                 other_hub take-over\n\
                  echo \"ActiveState=$state\"\n\
                  exit 0 ;;\n\
              'print '*)\n\
                  refuse_if_down\n\
                  if [ -e \"$root/restart-pending\" ]; then exit 0; fi\n\
-                 other_hub take-over\n\
                  exit 113 ;;\n\
              *' disable '* | 'disable '*) echo disable >> \"$root/events.log\"; exit 0 ;;\n\
              *) exit 0 ;;\nesac\n\
@@ -885,7 +893,7 @@ mod update_safety {
             StartupCase::PendingRestart
             | StartupCase::StopUnconfirmed
             | StartupCase::Detached
-            | StartupCase::TakenOver
+            | StartupCase::RacingRestart
             | StartupCase::SecondTerminal
             | StartupCase::ReinstallFails
             | StartupCase::RefreshRefused
@@ -1038,7 +1046,7 @@ mod update_safety {
                 assert_eq!(npm_calls, [v2]);
                 assert_eq!(starts, [v2]);
             }
-            StartupCase::StopUnconfirmed | StartupCase::TakenOver | StartupCase::ReinstallFails => {
+            StartupCase::StopUnconfirmed | StartupCase::ReinstallFails => {
                 assert_not_back(case, hub, v2, out);
             }
             StartupCase::Detached => {
@@ -1050,6 +1058,7 @@ mod update_safety {
             }
             StartupCase::FloorCompatible
             | StartupCase::PendingRestart
+            | StartupCase::RacingRestart
             | StartupCase::SecondTerminal => {
                 assert_eq!(out.status.code(), Some(7), "{case:?}: {detail}");
                 assert!(stderr.contains(&format!("{V1} runs again")), "{stderr}");
@@ -1086,7 +1095,6 @@ mod update_safety {
         let detail = text(out);
         assert_eq!(out.status.code(), Some(8), "{case:?}: {detail}");
         let said: &[&str] = match case {
-            StartupCase::TakenOver => &["another hub is running or starting"],
             StartupCase::ReinstallFails => &["registry down", "if the hub is stopped, start it"],
             _ => &["was not confirmed stopped", "Failed to connect to bus"],
         };
@@ -1101,12 +1109,7 @@ mod update_safety {
             assert_eq!(npm_calls, [v2]);
         }
         assert_eq!(lines_of(&hub.root.join("starts.log")), [v2]);
-        if matches!(case, StartupCase::TakenOver) {
-            assert_eq!(hub_version(hub).as_deref(), Some(V1));
-            stop_hub(hub);
-        } else {
-            assert_eq!(hub_version(hub), None);
-        }
+        assert_eq!(hub_version(hub), None);
     }
 
     /// A refused `service refresh` is reported without the package manager's settings it quotes, and
@@ -1147,13 +1150,17 @@ mod update_safety {
                 expected.extend([start_new.as_str(), "stop", npm_old.as_str()]);
                 expected.extend(old_starts);
             }
-            StartupCase::TakenOver => {
-                expected.extend([start_new.as_str(), "stop", "other hub runs"]);
-            }
-            // 4: the other hub was refused as already running, so it never opened the store.
-            StartupCase::SecondTerminal => {
+            // 4: neither a service retry nor another terminal could open the store.
+            StartupCase::RacingRestart | StartupCase::SecondTerminal => {
                 let refused = "other hub ended Some(4)";
-                expected.extend([start_new.as_str(), "stop", refused, npm_old.as_str()]);
+                let during_stop = matches!(case, StartupCase::RacingRestart);
+                expected.push(&start_new);
+                expected.extend(if during_stop {
+                    [refused, "stop"]
+                } else {
+                    ["stop", refused]
+                });
+                expected.push(&npm_old);
                 expected.extend(old_starts);
             }
             StartupCase::ReinstallFails => {
@@ -1177,9 +1184,7 @@ mod update_safety {
 
         let hub_left = match case {
             StartupCase::FloorUnknown | StartupCase::FloorExceeded => "and its hub is stopped",
-            StartupCase::StopFails | StartupCase::StopUnconfirmed | StartupCase::TakenOver => {
-                "check its hub with"
-            }
+            StartupCase::StopFails | StartupCase::StopUnconfirmed => "check its hub with",
             _ => return,
         };
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1199,7 +1204,7 @@ mod update_safety {
     fn prepare_startup_case(case: StartupCase, hub: &TestHub) {
         let (name, content) = match case {
             StartupCase::StopUnconfirmed => ("manager-down", String::new()),
-            StartupCase::TakenOver => ("take-over", String::new()),
+            StartupCase::RacingRestart => ("racing-restart", String::new()),
             StartupCase::SecondTerminal => ("second-terminal", String::new()),
             StartupCase::ReinstallFails => ("reinstall-fails", String::new()),
             StartupCase::RefreshRefused => {
@@ -1261,9 +1266,6 @@ mod update_safety {
             .unwrap();
         finished.store(true, Ordering::Release);
         let _started: Vec<Reaped> = hook.join().unwrap().into_iter().map(Reaped).collect();
-        if !matches!(case, StartupCase::NoRestart) {
-            let _ = first.0.wait();
-        }
         assert_startup_events(case, &hub, &v2, &out);
         if refreshes {
             assert_settings_hidden(&hub, &out);
@@ -1306,15 +1308,15 @@ mod update_safety {
         }
     }
 
-    /// Another terminal's hub cannot open the store between its check and the end of the reinstall;
-    /// one that runs by then has nothing reinstalled under it.
+    /// The hub lock excludes a retry even before the service stops, and a second terminal until
+    /// the reinstall finishes.
     #[test]
     fn a_hub_from_another_terminal_never_crosses_the_way_back() {
         for case in [
-            StartupCase::TakenOver,
+            StartupCase::RacingRestart,
             StartupCase::SecondTerminal,
             StartupCase::SecondTerminal,
-            StartupCase::TakenOver,
+            StartupCase::RacingRestart,
         ] {
             run_startup_case(case);
         }
@@ -1368,9 +1370,7 @@ mod update_safety {
         );
         executable(&hub.root.join("bin/npm"), &npm_script);
         if service {
-            let svc_root = hub.root.join("home/.local/share/cataly");
-            std::fs::create_dir_all(&svc_root).unwrap();
-            std::fs::write(svc_root.join("service"), "").unwrap();
+            mark_service(hub);
             let svc_ctl = "#!/bin/sh\n\
                 if [ \"$*\" = --version ]; then echo 'systemd 250'; exit 0; fi\n\
                 case \"$*\" in '--user start '* | 'kickstart '*) echo down >&2; exit 1 ;; esac\n\
@@ -1517,7 +1517,7 @@ mod update_safety {
                 ("NO_PROXY", OsStr::new("")),
             ]);
         }
-        let mut first = spawn_hub(&hub, &binary, &extra);
+        let mut first = Reaped(spawn_hub(&hub, &binary, &extra));
         hub.until(Duration::from_secs(30), || {
             (hub_version(&hub).as_deref() == Some(V1)).then_some(())
         });
@@ -1540,7 +1540,7 @@ mod update_safety {
                 .ok()
                 .filter(|s| s.contains("\ncataly: ") && s.ends_with('\n'))
         });
-        let _ = first.wait();
+        hub.until(Duration::from_secs(30), || first.0.try_wait().unwrap());
         if !case.service {
             hub.until(Duration::from_secs(30), || {
                 (hub_version(&hub).as_deref() == Some(V1)).then_some(())
@@ -1614,7 +1614,7 @@ mod update_safety {
     /// One setting the package manager gets, and whether it holds a login.
     type Setting = (&'static str, &'static str, bool);
 
-    const SETTINGS: [Setting; 8] = [
+    const SETTINGS: [Setting; 10] = [
         (
             "NPM_CONFIG_REGISTRY",
             "https://user-zq:pass-zq%40xw@npm.invalid/r/",
@@ -1633,6 +1633,16 @@ mod update_safety {
         (
             "NPM_CONFIG_REGISTRY",
             "https://npm.invalid/r/?auth=pass-zq%40xw",
+            true,
+        ),
+        (
+            "NPM_CONFIG_REGISTRY",
+            "https://npm.invalid/r/?job_token=pass-zq%40xw",
+            true,
+        ),
+        (
+            "NPM_CONFIG_REGISTRY",
+            "https://npm.invalid/r/?Expires=1&Signature=pass-zq%40xw",
             true,
         ),
         ("NPM_CONFIG_REGISTRY", "https://npm.invalid/@scope/", false),
@@ -1885,8 +1895,10 @@ mod update_safety {
     #[test]
     fn a_hub_update_logs_and_tells_no_login_its_package_manager_said() {
         // Each switch back restarts a hub. Exercise the full output matrix in the CLI test.
-        let [login, _, _, _, plain, _, _, _] = SETTINGS;
+        let [login, _, _, _, job, signed, plain, ..] = SETTINGS;
         run_told_case(login, Said::Decoded);
+        run_told_case(job, Said::Password);
+        run_told_case(signed, Said::Decoded);
         run_told_case(plain, Said::Whole);
     }
 

@@ -57,15 +57,17 @@ const URL_ENV: [&str; 5] = [
 ];
 
 /// The query parameters that carry a credential, by their exact names: OAuth's bearer token (RFC
-/// 6750), npm's own login settings, GitLab's token, the signed URLs of AWS, Google Cloud and Azure,
+/// 6750), npm's own login settings, GitLab's tokens, the signed URLs of AWS, Google Cloud and Azure,
 /// and the plain names registries take a token or key under.
-const LOGIN_PARAMS: [&str; 17] = [
+const LOGIN_PARAMS: [&str; 19] = [
     "access_token",
     "_auth",
     "_authToken",
     "_password",
     "npm_authToken",
     "private_token",
+    "job_token",
+    "Signature",
     "X-Amz-Credential",
     "X-Amz-Security-Token",
     "X-Amz-Signature",
@@ -755,6 +757,8 @@ mod env_tests {
             ("https://h.invalid/r/?key=tok", true),
             ("https://h.invalid/r/?a=b&npm_auth%54oken=tok", true),
             ("https://h.invalid/r/?X-Amz-Signature=tok", true),
+            ("https://h.invalid/r/?a=b&job%5ftoken=tok", true),
+            ("https://h.invalid/r/?Expires=1&%53ignature=tok", true),
             ("https://h.invalid/r/#access_token=tok", true),
             ("https://h.invalid/@scope/", false),
             ("https://h.invalid:443/@scope/", false),

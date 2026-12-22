@@ -37,6 +37,13 @@ const RUN_OUTPUT: u64 = 16 * 1024;
 /// The first systemd whose `systemd-run --setenv=NAME` takes NAME's value from its own
 /// environment (NEWS 250, `src/run/run.c`); 249 and older pass the bare `NAME` on as is.
 const SETENV_NAME_SINCE: u32 = 250;
+/// The detached Windows CLI needs the same roots to recognize a custom global install. They
+/// are not settings for other children, nor overrides to pass to a different package manager.
+const PACKAGE_ROOTS: &[&str] = if cfg!(windows) {
+    &["NPM_CONFIG_PREFIX", "BUN_INSTALL"]
+} else {
+    &[]
+};
 /// The file in the user's runtime folder an older systemd's update unit reads the package
 /// manager's settings from ([`env_file_path`]).
 const ENV_FILE: &str = "cataly-update.env";
@@ -284,9 +291,14 @@ async fn run(head: &str, plan: &Plan, tag: Option<&str>) -> Ended {
     }
 }
 
+fn package_setting(name: &str) -> bool {
+    MANAGER_ENV.contains(&name) || PACKAGE_ROOTS.contains(&name)
+}
+
 /// The environment the update runs with, read through `var`: the hub's pass-through lists, the
 /// release key a build without one compiled in verifies the download with
-/// ([`crate::sys::release::release_key`]), and, for a package install only, [`MANAGER_ENV`].
+/// ([`crate::sys::release::release_key`]), and, for a package install only, [`MANAGER_ENV`]
+/// and [`PACKAGE_ROOTS`].
 /// Only the update gets those extra variables; other children do not.
 fn update_env(
     package: bool,
@@ -305,16 +317,15 @@ fn update_env(
             names.push(name);
         }
     }
+    if package {
+        names.extend_from_slice(PACKAGE_ROOTS);
+    }
     let mut env = Vec::new();
     for name in names {
         let Some(value) = var(name) else {
             continue;
         };
-        check_env_value(
-            name,
-            &value,
-            service || (package && MANAGER_ENV.contains(&name)),
-        )?;
+        check_env_value(name, &value, service || (package && package_setting(name)))?;
         env.push((name, value));
     }
     Ok(env)
@@ -399,7 +410,7 @@ fn mask_package_output(
 ) -> String {
     let secrets = env
         .iter()
-        .filter(|(name, _)| package && MANAGER_ENV.contains(name))
+        .filter(|(name, _)| package && package_setting(name))
         .filter_map(|(_, value)| value.to_str());
     mask_output(output, secrets, cut_start, cut_end)
 }
@@ -445,11 +456,6 @@ async fn systemd_unit(
     if let Some(program) = argv.first_mut() {
         units.run.clone_into(program);
     }
-    if let Pass::File(file) = &pass
-        && let Err(e) = write_env_file(file, &unit, env)
-    {
-        return (Err(Ended::NotStarted(e)), Ok(()));
-    }
     let spec = Spec {
         argv: &argv,
         cwd: None,
@@ -460,7 +466,13 @@ async fn systemd_unit(
         output: Output::Capture,
     };
     let (done, removed) = match &pass {
-        Pass::File(file) => run_reading(&spec, file, || units.started(&unit)).await,
+        Pass::File(file) => {
+            let original = match write_env_file(file, &unit, env) {
+                Ok(original) => original,
+                Err(e) => return (Err(Ended::NotStarted(e)), Ok(())),
+            };
+            run_reading(&spec, file, original, || units.started(&unit)).await
+        }
         Pass::Values | Pass::Names => (command::run(&spec).await, Ok(())),
     };
     (unit_ended(done, log, env, package), removed)
@@ -568,13 +580,12 @@ fn header_unit(head: &[u8]) -> Option<&str> {
 /// Writes the package manager's settings for `unit` to `file`, a new owner-only file that appears
 /// there complete or not at all. What is already there is never replaced or changed, and only what
 /// this call made is removed when it fails.
-fn write_env_file(file: &Path, unit: &str, env: &[(&str, OsString)]) -> Result<(), String> {
-    use crate::sys::fs::{FsError, create_atomic};
+fn write_env_file(file: &Path, unit: &str, env: &[(&str, OsString)]) -> Result<EnvFile, String> {
+    use crate::sys::fs::{FsError, create_atomic_tracked};
     let text = env_file_text(unit, env)?;
-    let Err(e) = create_atomic(file, text.as_bytes()) else {
-        return Ok(());
-    };
-    if let FsError::Io { path, source } = &e
+    let mut pin = None;
+    let written = create_atomic_tracked(file, text.as_bytes(), |f| pin = Some(f));
+    if let Err(FsError::Io { path, source }) = &written
         && source.kind() == std::io::ErrorKind::AlreadyExists
     {
         return Err(format!(
@@ -583,25 +594,80 @@ fn write_env_file(file: &Path, unit: &str, env: &[(&str, OsString)]) -> Result<(
             path.display()
         ));
     }
-    // The last flush can fail with the file in place: its first line shows it is this call's.
-    let left = match left_unit(file) {
-        Ok(Some(own)) if own == unit => remove_env_file(file),
-        Ok(_) => Ok(()),
-        Err(left) => Err(left),
+    // Even a failed directory flush can leave the file published. Only a file we actually
+    // wrote, still private and naming our unit, may be handed to systemd or cleaned up.
+    let own = if let Some(pin) = pin {
+        let meta = pin
+            .metadata()
+            .map_err(|e| format!("{}: {e}", file.display()))?;
+        left_unit(file)?.filter(|now| now.matches(unit, &meta))
+    } else {
+        None
     };
-    Err(match left {
-        Ok(()) => e.to_string(),
-        Err(left) => format!("{e}; {left}"),
-    })
+    match written {
+        Ok(()) => own.ok_or_else(|| changed_file(file)),
+        Err(e) => {
+            if let Some(original) = own
+                && let Err(left) = original.remove(file)
+            {
+                return Err(format!("{e}; {left}"));
+            }
+            Err(e.to_string())
+        }
+    }
 }
 
-/// Removes an environment file; one already gone is fine.
-fn remove_env_file(file: &Path) -> Result<(), String> {
-    match std::fs::remove_file(file) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(format!("{}: {e}", file.display()))
+/// Keep the file open across the wait so a new file cannot recycle its inode. Remember its
+/// metadata separately: an in-place edit changes the open file too.
+#[derive(Debug)]
+struct EnvFile {
+    unit: String,
+    _pin: std::fs::File,
+    meta: std::fs::Metadata,
+}
+
+fn changed_file(file: &Path) -> String {
+    format!(
+        "{}: update environment file changed; left alone",
+        file.display()
+    )
+}
+
+impl EnvFile {
+    fn matches(&self, unit: &str, meta: &std::fs::Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if self.meta.dev() != meta.dev()
+                || self.meta.ino() != meta.ino()
+                || self.meta.ctime() != meta.ctime()
+                || self.meta.ctime_nsec() != meta.ctime_nsec()
+            {
+                return false;
+            }
         }
-        _ => Ok(()),
+        self.unit == unit && self.meta.len() == meta.len()
+    }
+
+    /// Reopen with the same no-follow, ownership and mode checks, then verify the unit and file
+    /// identity immediately before unlinking. Another update may already own this fixed name.
+    fn remove(self, file: &Path) -> Result<(), String> {
+        match left_unit(file)? {
+            Some(now) if now.matches(&self.unit, &self.meta) => {}
+            None if file
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(());
+            }
+            _ => return Err(changed_file(file)),
+        }
+        match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("{}: {e}", file.display()))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -612,20 +678,18 @@ fn remove_env_file(file: &Path) -> Result<(), String> {
 async fn run_reading(
     spec: &Spec<'_>,
     file: &Path,
+    original: EnvFile,
     started: impl Fn() -> bool,
 ) -> (Result<Finished, CommandError>, Result<(), String>) {
     let run = command::run(spec);
     tokio::pin!(run);
-    let mut removed = None;
     loop {
         tokio::select! {
-            done = &mut run => {
-                let removed = removed.unwrap_or_else(|| remove_env_file(file));
-                return (done, removed);
-            }
-            () = tokio::time::sleep(START_PROBE), if removed.is_none() => {
+            done = &mut run => return (done, original.remove(file)),
+            () = tokio::time::sleep(START_PROBE) => {
                 if started() {
-                    removed = Some(remove_env_file(file));
+                    let removed = original.remove(file);
+                    return (run.await, removed);
                 }
             }
         }
@@ -710,31 +774,32 @@ pub(super) fn clear_env_file() {
     let Some(file) = env_file_path(&runtime, &env) else {
         return;
     };
-    let unit = match left_unit(&file) {
-        Ok(Some(unit)) => unit,
+    let original = match left_unit(&file) {
+        Ok(Some(original)) => original,
         Ok(None) => return,
         Err(e) => return warn(&e),
     };
     let lock = Layout::of_running().ok().map(|l| l.lock());
     crate::sys::spawn_detached(async move {
         let units = Units::system(&runtime, lock.as_deref());
-        if let Err(e) = clear_left(&file, &unit, &units, &env, UPDATE_WAIT).await {
+        if let Err(e) = clear_left(&file, original, &units, &env, UPDATE_WAIT).await {
             warn(&e);
         }
     });
 }
 
-/// Removes `file`, left by an earlier hub for `unit`, once nothing can still read it: that unit's
+/// Removes `file`, left by an earlier hub, once nothing can still read it: its unit's
 /// update runs, or `wait` has passed and the user manager does not know the unit. A free install
 /// lock, or a manager that does not know the unit yet, proves nothing earlier: the request that
 /// hub sent just before it stopped may still wait for the manager.
 async fn clear_left(
     file: &Path,
-    unit: &str,
+    original: EnvFile,
     units: &Units<'_>,
     env: &[(&str, OsString)],
     wait: Duration,
 ) -> Result<(), String> {
+    let unit = &original.unit;
     let own = systemd_env(env, &Pass::Values)?;
     let until = tokio::time::Instant::now() + wait;
     while !units.started(unit) {
@@ -749,17 +814,13 @@ async fn clear_left(
         }
         tokio::time::sleep(START_PROBE).await;
     }
-    // Another update's file by now is that update's to remove.
-    if left_unit(file)?.as_deref() == Some(unit) {
-        remove_env_file(file)?;
-    }
-    Ok(())
+    original.remove(file)
 }
 
 /// The unit an environment file of this hub's at `file` was written for: a private regular file
 /// in a private folder starting with [`env_header`]'s exact line. `None` when there is no file or
 /// it is anything else, also an empty one or part of that line: it may be the user's and stays.
-fn left_unit(file: &Path) -> Result<Option<String>, String> {
+fn left_unit(file: &Path) -> Result<Option<EnvFile>, String> {
     use crate::sys::fs::{FsError, check_private_dir, private_reader};
     use std::io::Read as _;
     let opened = match private_reader(file) {
@@ -767,7 +828,7 @@ fn left_unit(file: &Path) -> Result<Option<String>, String> {
         Err(FsError::Io { path, source }) => return Err(format!("{}: {source}", path.display())),
         Err(_) => None,
     };
-    let Some((reader, _)) = opened else {
+    let Some((reader, meta)) = opened else {
         return Ok(None);
     };
     if file
@@ -777,11 +838,15 @@ fn left_unit(file: &Path) -> Result<Option<String>, String> {
         return Ok(None);
     }
     let mut head = Vec::new();
-    reader
+    (&reader)
         .take(ENV_HEADER_MAX)
         .read_to_end(&mut head)
         .map_err(|e| format!("{}: {e}", file.display()))?;
-    Ok(header_unit(&head).map(str::to_owned))
+    Ok(header_unit(&head).map(|unit| EnvFile {
+        unit: unit.to_owned(),
+        _pin: reader,
+        meta,
+    }))
 }
 
 /// How the update's `systemd-run` ended.
@@ -1087,6 +1152,26 @@ mod tests {
                     assert_package_systemd_and_mask(&env, tag);
                 }
             }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_the_package_updater_inherits_custom_windows_global_roots() {
+        let roots = [
+            ("NPM_CONFIG_PREFIX", r"C:\npm & tools"),
+            ("BUN_INSTALL", r"D:\Bun & tools"),
+        ];
+        assert!(update_env(false, false, with(&roots)).unwrap().is_empty());
+        let env = update_env(true, false, with(&roots)).unwrap();
+        for (name, value) in roots {
+            assert!(env.contains(&(name, OsString::from(value))));
+            assert_eq!(mask_package_env(value, &env, true), "[masked]");
+            let bad = update_env(true, false, |k| (k == name).then(invalid_utf8));
+            assert_eq!(
+                bad.unwrap_err(),
+                format!("environment variable {name} is not valid UTF-8")
+            );
         }
     }
 
@@ -1661,9 +1746,10 @@ if [ -e "$f" ]; then echo present > "$d/at-exit"; else echo gone > "$d/at-exit";
         wait: Duration,
     ) -> Result<(), String> {
         let file = dir.join(ENV_FILE);
-        let Some(unit) = left_unit(&file)? else {
+        let Some(original) = left_unit(&file)? else {
             return Ok(());
         };
+        let unit = &original.unit;
         let ctl = dir.join("ctl");
         let answer = says.map_or("exit 1".to_owned(), |state| {
             format!("[ \"$4\" = '{unit}.service' ] && echo 'LoadState={state}'")
@@ -1677,7 +1763,7 @@ if [ -e "$f" ]; then echo present > "$d/at-exit"; else echo gone > "$d/at-exit";
             lock,
             proc: &dir.join("proc"),
         };
-        clear_left(&file, &unit, &units, &[], wait).await
+        clear_left(&file, original, &units, &[], wait).await
     }
 
     #[cfg(unix)]
@@ -1750,15 +1836,72 @@ if [ -e "$f" ]; then echo present > "$d/at-exit"; else echo gone > "$d/at-exit";
         assert!(file.is_file());
         // A removal that fails is told by path alone, and the next start tries again.
         chmod(&dir, 0o700);
-        let left = left_unit(&file).unwrap();
-        assert_eq!(left.as_deref(), Some(unit));
+        let left = left_unit(&file).unwrap().unwrap();
+        assert_eq!(left.unit, unit);
         chmod(&dir, 0o500);
-        let err = remove_env_file(&file).unwrap_err();
+        let err = left.remove(&file).unwrap_err();
         chmod(&dir, 0o700);
         assert!(err.contains(&file.display().to_string()), "{err}");
         assert!(!err.contains("pw@"), "{err}");
         clear().await.unwrap();
         assert!(!file.exists());
+    }
+
+    /// An old watcher and the original launcher may race each other and the next update. Even
+    /// copying the complete file, including its unit name and permissions, does not confer ownership.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_update_never_unlinks_a_replacement_environment_file() {
+        let dir = crate::sys::fs::tests::scratch("update-env-replacement");
+        let file = dir.join(ENV_FILE);
+        let unit = "cataly-update-42";
+        let env = [("HTTPS_PROXY", OsString::from("http://u:secret@p:1"))];
+        let original = write_env_file(&file, unit, &env).unwrap();
+        let watched = left_unit(&file).unwrap().unwrap();
+        let old = dir.join("saved");
+        std::fs::rename(&file, &old).unwrap();
+        std::fs::copy(&old, &file).unwrap();
+        let bytes = std::fs::read(&file).unwrap();
+        let spec = Spec {
+            argv: &["/bin/true".into()],
+            cwd: None,
+            env: &[],
+            timeout: CTL_WAIT,
+            kill_grace: KILL_GRACE,
+            output_cap: RUN_OUTPUT,
+            output: Output::Capture,
+        };
+        let (done, removed) = run_reading(&spec, &file, original, || false).await;
+        assert!(done.unwrap().success());
+        assert!(!removed.unwrap_err().contains("secret"));
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+
+        let lock = dir.join("install.lock");
+        let proc = dir.join("proc");
+        let _held = lock::acquire(&lock).unwrap();
+        join_unit(&proc, unit);
+        let units = Units {
+            run: "false",
+            ctl: "false",
+            runtime: &dir,
+            lock: Some(&lock),
+            proc: &proc,
+        };
+        assert!(
+            clear_left(&file, watched, &units, &[], Duration::ZERO)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+
+        let replacement = left_unit(&file).unwrap().unwrap();
+        std::fs::write(&file, format!("{}OWNER=mine\n", env_header(unit))).unwrap();
+        assert!(replacement.remove(&file).is_err());
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .ends_with("OWNER=mine\n")
+        );
     }
 
     /// An empty file, any part of the hub's first line and any other text may be the user's: no hub

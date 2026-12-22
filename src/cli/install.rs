@@ -704,14 +704,24 @@ async fn stop_failed_hub(l: &Layout, paths: &Paths, say: Say) -> Result<HubLock,
     ask_stop(paths, STOP_WAIT, END_MARGIN, say)
         .await
         .map_err(|left| say.still_running(&left))?;
-    crate::sys::service::stop(l)
-        .await
-        .map_err(|e| say.service_not_stopped(&e))?;
-    match lock::acquire_hub(&paths.lock_file()) {
-        Ok(LockOutcome::Acquired(held)) => Ok(held),
-        Ok(LockOutcome::Held { .. }) => Err(say.another_hub()),
-        Err(e) => Err(e.to_string()),
-    }
+    cancel_restart(paths, say, async || crate::sys::service::stop(l).await).await
+}
+
+/// A replacement can win the lock just after `ask_stop` observes the old hub's exit. Never
+/// signal that replacement through systemd or launchd. The Windows supervisor checks this
+/// same lock before retrying; waiting for it to exit under the lock also excludes its retry.
+async fn cancel_restart(
+    paths: &Paths,
+    say: Say,
+    stop: impl AsyncFnOnce() -> Result<(), String>,
+) -> Result<HubLock, String> {
+    let held = match lock::acquire_hub(&paths.lock_file()) {
+        Ok(LockOutcome::Acquired(held)) => held,
+        Ok(LockOutcome::Held { .. }) => return Err(say.another_hub()),
+        Err(e) => return Err(e.to_string()),
+    };
+    stop().await.map_err(|e| say.service_not_stopped(&e))?;
+    Ok(held)
 }
 
 /// Waits until the hub has ended or `deadline` has passed; whether it ended.
@@ -1987,6 +1997,24 @@ mod tests {
             LockOutcome::Acquired(held) => (listener, held),
             LockOutcome::Held { .. } => panic!("the lock is taken"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_restart_that_won_the_hub_lock_is_never_stopped_through_the_service() {
+        let dir = scratch("restart-race");
+        let paths = paths_in(&dir);
+        let say = Say(Language::English);
+        assert!(
+            ask_stop(&paths, Duration::ZERO, Duration::ZERO, say)
+                .await
+                .is_ok()
+        );
+        let (_listener, _replacement) = fake_hub(&paths);
+        let result = cancel_restart(&paths, say, async || {
+            panic!("service stop would terminate the replacement hub")
+        })
+        .await;
+        assert_eq!(result.unwrap_err(), say.another_hub());
     }
 
     /// Reads one request and closes its connection unanswered, as a hub that ended before its
