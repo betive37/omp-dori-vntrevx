@@ -679,6 +679,9 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     {
         log::warn("bridge link", &[("error", &e)]);
     }
+    // An update under systemd before 250 got the package manager's settings in a file of this
+    // hub's; one that hub stopped before removing goes once nothing can still read it.
+    updater::clear_env_file();
     let links = Arc::new(crate::host::bridge::Links::default());
     let lead_cwd = stream_cwd(&Arc::clone(&config_rx.borrow()), &store).await;
     let workers = crate::worker::link::Workers::new(

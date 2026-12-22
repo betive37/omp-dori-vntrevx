@@ -12,11 +12,11 @@
 //! Bun  <BUN_INSTALL>/install/global/node_modules/cataly-<target>/...
 //! ```
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::command::{KILL_GRACE, Output, Spec, run};
+use super::command::{Exit, KILL_GRACE, Output, Spec, run};
 use super::install::BINARY;
 #[cfg(unix)]
 use super::install::EXTENSION;
@@ -32,7 +32,7 @@ const INSTALL_TIMEOUT: Duration = Duration::from_mins(5);
 const INSTALL_OUTPUT: u64 = 256 * 1024;
 /// What a package manager needs from the owner's shell besides the variables every child gets:
 /// its own settings, proxies and certificates.
-const MANAGER_ENV: [&str; 12] = [
+pub(crate) const MANAGER_ENV: [&str; 12] = [
     "XDG_CONFIG_HOME",
     "XDG_CACHE_HOME",
     "NPM_CONFIG_USERCONFIG",
@@ -46,6 +46,166 @@ const MANAGER_ENV: [&str; 12] = [
     "http_proxy",
     "no_proxy",
 ];
+
+/// The [`MANAGER_ENV`] settings whose value is a URL, which can carry a login.
+const URL_ENV: [&str; 5] = [
+    "NPM_CONFIG_REGISTRY",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "https_proxy",
+    "http_proxy",
+];
+
+/// The query parameters that carry a credential, by their exact names: OAuth's bearer token (RFC
+/// 6750), npm's own login settings, GitLab's tokens, the signed URLs of AWS, Google Cloud and Azure,
+/// and the plain names registries take a token or key under.
+const LOGIN_PARAMS: [&str; 19] = [
+    "access_token",
+    "_auth",
+    "_authToken",
+    "_password",
+    "npm_authToken",
+    "private_token",
+    "job_token",
+    "Signature",
+    "X-Amz-Credential",
+    "X-Amz-Security-Token",
+    "X-Amz-Signature",
+    "X-Goog-Credential",
+    "X-Goog-Signature",
+    "sig",
+    "auth",
+    "token",
+    "key",
+    "api_key",
+    "password",
+];
+
+/// Whether the setting `name` gives the package manager a login: user information before its URL's
+/// host, or a query parameter that carries one ([`LOGIN_PARAMS`]). An `@` in the path or in another
+/// parameter is no login. A proxy may leave out the scheme.
+fn holds_login(name: &str, value: &str) -> bool {
+    if !URL_ENV.contains(&name) {
+        return false;
+    }
+    let value = value.trim_start();
+    let scheme = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    };
+    let rest = value
+        .split_once(':')
+        .filter(|(before, after)| scheme(before) && after.starts_with(['/', '\\']))
+        .map_or(value, |(_, after)| after)
+        .trim_start_matches(['/', '\\']);
+    let (authority, after) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    // No host holds an `@`, encoded or not.
+    if authority.contains('@') || authority.contains("%40") {
+        return true;
+    }
+    // What follows a host's `:` is a port. Anything else there is the start of a password whose own
+    // `/`, `?` or `#` was left unencoded, with the `@` that ends it further on.
+    let port = authority
+        .rsplit(']')
+        .next()
+        .and_then(|host| host.split_once(':'));
+    let is_port = |port: &str| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    if after.contains('@') && port.is_some_and(|(_, port)| !is_port(port)) {
+        return true;
+    }
+    after
+        .split(['?', '&', ';', '#'])
+        .skip(1)
+        .filter_map(|parameter| parameter.split_once('='))
+        .any(|(name, _)| names_login(name))
+}
+
+/// Whether a URL's query parameter `name`, percent-decoded, is one of [`LOGIN_PARAMS`].
+fn names_login(name: &str) -> bool {
+    let mut parts = name.split('%');
+    let mut plain = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let byte = part.get(..2).and_then(|x| u8::from_str_radix(x, 16).ok());
+        plain.push(byte.map_or('%', char::from));
+        plain.push_str(byte.and_then(|_| part.get(2..)).unwrap_or(part));
+    }
+    LOGIN_PARAMS.contains(&plain.as_str())
+}
+
+/// Validates one forwarded environment value without quoting it on failure.
+pub(crate) fn check_env_value(name: &str, value: &OsStr, utf8: bool) -> Result<(), String> {
+    if value.as_encoded_bytes().contains(&0) {
+        return Err(format!("environment variable {name} contains a NUL byte"));
+    }
+    if utf8 && value.to_str().is_none() {
+        return Err(format!("environment variable {name} is not valid UTF-8"));
+    }
+    Ok(())
+}
+
+/// Reads the present [`MANAGER_ENV`] settings from `var`, refusing one that cannot be passed
+/// lossless to the package manager without naming its value.
+pub(crate) fn manager_env(
+    var: impl Fn(&str) -> Option<OsString>,
+) -> Result<Vec<(&'static str, String)>, String> {
+    let mut values = Vec::new();
+    for name in MANAGER_ENV {
+        let Some(value) = var(name) else {
+            continue;
+        };
+        check_env_value(name, &value, true)?;
+        let text = value
+            .into_string()
+            .map_err(|_| format!("environment variable {name} is not valid UTF-8"))?;
+        values.push((name, text));
+    }
+    Ok(values)
+}
+
+/// Masks every non-empty value from `values` in `output`. Of output kept only in part, `cut_start`
+/// also masks the rest of a value it starts within, `cut_end` the beginning of one it ends within.
+/// Mask before picking a line, since a value may hold line breaks.
+pub(crate) fn mask_output<'a>(
+    output: &[u8],
+    values: impl IntoIterator<Item = &'a str>,
+    cut_start: bool,
+    cut_end: bool,
+) -> String {
+    let mut spans = Vec::new();
+    for value in values.into_iter().map(str::as_bytes) {
+        if value.is_empty() {
+            continue;
+        }
+        let found = output.windows(value.len()).enumerate();
+        spans.extend(
+            found
+                .filter(|(_, seen)| *seen == value)
+                .map(|(at, _)| (at, at + value.len())),
+        );
+        let rest = |n: &usize| output.starts_with(value.split_at(value.len() - n).1);
+        let beginning = |n: &usize| output.ends_with(value.split_at(*n).0);
+        if cut_start && let Some(n) = (1..value.len()).rev().find(rest) {
+            spans.push((0, n));
+        }
+        if cut_end && let Some(n) = (1..value.len()).rev().find(beginning) {
+            spans.push((output.len() - n, output.len()));
+        }
+    }
+    spans.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let plain =
+        |from: usize, to: usize| String::from_utf8_lossy(output.get(from..to).unwrap_or_default());
+    let mut out = String::with_capacity(output.len());
+    let mut copied = 0;
+    for (start, end) in spans {
+        if start >= copied {
+            out.push_str(&plain(copied, start));
+            out.push_str(crate::sys::secrets::MASK);
+        }
+        copied = copied.max(end);
+    }
+    out.push_str(&plain(copied, output.len()));
+    out
+}
 
 /// The package manager that installed Cataly, and where it installs globally.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,15 +284,35 @@ impl Manager {
         }
     }
 
+    /// Why installing `version` failed when the manager had a login ([`holds_login`]): nothing of
+    /// what it said, which can hold any part of that login in any form.
+    fn failed_unquoted(&self, version: &str, exit: Exit) -> String {
+        let how = match exit {
+            Exit::Code(code) => format!("exit status {code}"),
+            Exit::Signal(signal) => format!("signal {signal}"),
+            Exit::Unknown => "no exit status".to_owned(),
+        };
+        let look = match self {
+            Self::Npm { .. } => "those settings and npm's debug log (`_logs` in its cache folder)",
+            Self::Bun { .. } => "those settings",
+        };
+        format!(
+            "`{}` failed with {how}; its output is not shown because a registry or proxy setting \
+             holds a login; to see why, check {look} on this computer and keep what you find \
+             private",
+            self.install_hint(version)
+        )
+    }
+
     /// Installs `version` globally through this package manager.
     pub(crate) async fn install(&self, version: &str) -> Result<(), String> {
         let (argv, own) = self.install_command(version);
-        let mut values: Vec<(&str, String)> = MANAGER_ENV
+        let manager_values = manager_env(|k| std::env::var_os(k))?;
+        let env: Vec<(&str, &str)> = manager_values
             .iter()
-            .filter_map(|k| std::env::var(k).ok().map(|v| (*k, v)))
+            .chain(&own)
+            .map(|(k, v)| (*k, v.as_str()))
             .collect();
-        values.extend(own);
-        let env: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let name = self.name();
         let done = run(&Spec {
             argv: &argv,
@@ -151,7 +331,15 @@ impl Manager {
         if done.success() {
             return Ok(());
         }
-        let said = String::from_utf8_lossy(&done.stderr);
+        if env.iter().any(|(name, value)| holds_login(name, value)) {
+            return Err(self.failed_unquoted(version, done.exit));
+        }
+        let said = mask_output(
+            &done.stderr,
+            manager_values.iter().map(|(_, v)| v.as_str()),
+            false,
+            done.truncated,
+        );
         let last = said
             .lines()
             .rev()
@@ -465,5 +653,266 @@ mod tests {
         std::fs::write(&link, "mine").unwrap();
         assert!(link_extension_at(&link, &new).is_err());
         assert_eq!(std::fs::read(&link).unwrap(), b"mine");
+    }
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::*;
+
+    fn invalid_utf8() -> OsString {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            OsString::from_vec(vec![b's', b'e', b'c', 0xff, b'1'])
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt as _;
+            OsString::from_wide(&[u16::from(b's'), 0xd800, u16::from(b'1')])
+        }
+    }
+
+    #[test]
+    fn manager_env_keeps_only_the_allowlist_and_rejects_unforwardable_values() {
+        let cases = [
+            ("NPM_CONFIG_REGISTRY", "https://reg.invalid/"),
+            ("HTTPS_PROXY", "http://u:pw@127.0.0.1:8080"),
+            ("NO_PROXY", ""),
+            ("XDG_CONFIG_HOME", "/cfg"),
+            ("OPENAI_API_KEY", "sk-ignored"),
+            ("PATH", "/bin"),
+        ];
+        let mut reversed = cases;
+        reversed.reverse();
+        for table in [&cases[..], &reversed[..]] {
+            let got = manager_env(|key| {
+                table
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| OsString::from(value))
+            })
+            .unwrap();
+            assert_eq!(
+                got,
+                [
+                    ("XDG_CONFIG_HOME", "/cfg".to_string()),
+                    ("NPM_CONFIG_REGISTRY", "https://reg.invalid/".to_string()),
+                    ("HTTPS_PROXY", "http://u:pw@127.0.0.1:8080".to_string()),
+                    ("NO_PROXY", String::new()),
+                ]
+            );
+        }
+
+        let mut rev_names = MANAGER_ENV;
+        rev_names.reverse();
+        for names in [&MANAGER_ENV[..], &rev_names[..]] {
+            for &bad in names {
+                for (raw, forbidden) in [
+                    (invalid_utf8(), "sec"),
+                    (OsString::from("tok-before\0tok-after"), "tok-"),
+                ] {
+                    let err = manager_env(|key| {
+                        if key == bad {
+                            Some(raw.clone())
+                        } else {
+                            Some(OsString::from("ok"))
+                        }
+                    })
+                    .unwrap_err();
+                    assert!(err.contains(bad), "{err}");
+                    assert!(!err.contains(forbidden), "{err}");
+                }
+            }
+        }
+    }
+
+    /// A login is told from where it stands in a setting's URL, never from words elsewhere in it.
+    #[test]
+    fn only_a_url_setting_with_a_login_silences_the_manager() {
+        let urls = [
+            "NPM_CONFIG_REGISTRY",
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "https_proxy",
+            "http_proxy",
+        ];
+        let values = [
+            ("https://user:pw@h.invalid/r/", true),
+            ("https://user:p%40w@h.invalid/r/", true),
+            ("https://user:pw%40h.invalid/r/", true),
+            ("https://tok@h.invalid/", true),
+            ("https://:pw@h.invalid/", true),
+            ("https:/user:pw@h.invalid/", true),
+            ("http://user:pw@[::1]:8080", true),
+            ("http://DOMAIN\\user:pw@h.invalid:8080", true),
+            ("\"http://user:pw@h.invalid:8080\"", true),
+            ("user:pw@h.invalid:8080", true),
+            ("//user:pw@h.invalid:8080", true),
+            ("user:pw@h.invalid/?next=http://x.invalid", true),
+            ("http://user:p/w@h.invalid:8080", true),
+            ("http://user:p?w@h.invalid:8080", true),
+            ("http://user:p#w@h.invalid:8080", true),
+            ("https://h.invalid/r/?auth=tok", true),
+            ("https://h.invalid/r/?key=tok", true),
+            ("https://h.invalid/r/?a=b&npm_auth%54oken=tok", true),
+            ("https://h.invalid/r/?X-Amz-Signature=tok", true),
+            ("https://h.invalid/r/?a=b&job%5ftoken=tok", true),
+            ("https://h.invalid/r/?Expires=1&%53ignature=tok", true),
+            ("https://h.invalid/r/#access_token=tok", true),
+            ("https://h.invalid/@scope/", false),
+            ("https://h.invalid:443/@scope/", false),
+            ("https://[::1]/@scope/", false),
+            ("http://[::1]:8080/@scope/", false),
+            ("h.invalid/@scope/", false),
+            ("https://h.invalid/r/?channel=a@b", false),
+            ("https://h.invalid/r/?keyword=token&sort_key=auth", false),
+            ("https://h.invalid/r/?100%=x&design=secret", false),
+            ("https://h.invalid/r/?publictoken=a@b", false),
+            ("https://h.invalid/r/?public%74oken=x", false),
+            ("https://h.invalid/r/?author=a@b", false),
+            ("https://h.invalid/r/?not-a-password=x", false),
+            ("https://h.invalid/r/?accesstoken=x&to-ken=x", false),
+            ("https://h.invalid/r/?oauth=x&monkey=x", false),
+            ("https://h.invalid/token/secret/", false),
+            ("http://password.invalid:8080", false),
+            ("h.invalid:8080", false),
+            ("", false),
+        ];
+        for name in MANAGER_ENV.iter().chain(MANAGER_ENV.iter().rev()) {
+            for (value, login) in values.iter().chain(values.iter().rev()) {
+                let expected = *login && urls.contains(name);
+                assert_eq!(holds_login(name, value), expected, "{name}={value}");
+            }
+        }
+    }
+
+    /// Each login parameter counts by its whole name, however it is encoded; a longer name does not.
+    #[test]
+    fn a_query_parameter_is_a_login_only_by_its_exact_name() {
+        for name in LOGIN_PARAMS.iter().chain(LOGIN_PARAMS.iter().rev()) {
+            let encoded: Vec<_> = name.bytes().map(|b| format!("%{b:02x}")).collect();
+            for (written, login) in [
+                ((*name).to_owned(), true),
+                (encoded.concat(), true),
+                (format!("x{name}"), false),
+                (format!("{name}x"), false),
+            ] {
+                let value = format!("https://h.invalid/r/?a=b&{written}=x");
+                let seen = holds_login("NPM_CONFIG_REGISTRY", &value);
+                assert_eq!(seen, login, "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unquoted_failure_names_the_command_and_how_it_ended() {
+        let npm = Manager::Npm {
+            prefix: "/p".into(),
+        };
+        let bun = Manager::Bun { home: "/b".into() };
+        for (exit, how) in [
+            (Exit::Code(1), "exit status 1"),
+            (Exit::Signal(9), "signal 9"),
+            (Exit::Unknown, "no exit status"),
+        ] {
+            for (manager, command, look) in [
+                (
+                    &npm,
+                    "npm install --global cataly@0.3.0",
+                    "those settings and npm's debug log (`_logs` in its cache folder)",
+                ),
+                (&bun, "bun add --global cataly@0.3.0", "those settings"),
+            ] {
+                assert_eq!(
+                    manager.failed_unquoted("0.3.0", exit),
+                    format!(
+                        "`{command}` failed with {how}; its output is not shown because a registry \
+                         or proxy setting holds a login; to see why, check {look} on this \
+                         computer and keep what you find private"
+                    )
+                );
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct MaskCase {
+        input: &'static str,
+        secrets: &'static [&'static str],
+        expected: &'static str,
+    }
+
+    #[test]
+    fn mask_output_hides_overlapping_and_reversed_manager_values() {
+        let cases = [
+            MaskCase {
+                input: "registry down",
+                secrets: &[""],
+                expected: "registry down",
+            },
+            MaskCase {
+                input: "connect http://proxy:secret@host:8080 failed",
+                secrets: &["http://proxy", "http://proxy:secret@host:8080"],
+                expected: "connect [masked] failed",
+            },
+            MaskCase {
+                input: "err xabcdefy end",
+                secrets: &["abcd", "cdef"],
+                expected: "err x[masked]y end",
+            },
+            MaskCase {
+                input: "reg https://tok@r.invalid and ca /sec/ca.pem",
+                secrets: &["/sec/ca.pem", "https://tok@r.invalid", ""],
+                expected: "reg [masked] and ca [masked]",
+            },
+        ];
+        let mut reversed_cases = cases;
+        reversed_cases.reverse();
+        for list in [&cases[..], &reversed_cases[..]] {
+            for case in list {
+                let mut rev_secrets = case.secrets.to_vec();
+                rev_secrets.reverse();
+                for order in [case.secrets, rev_secrets.as_slice()] {
+                    let masked =
+                        mask_output(case.input.as_bytes(), order.iter().copied(), false, false);
+                    assert_eq!(masked, case.expected);
+                    for secret in order.iter().copied().filter(|s| !s.is_empty()) {
+                        assert!(!masked.contains(secret), "{masked}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Output cut at every byte within a value, also inside a character or after a line break,
+    /// shows nothing of it; the text around it stays.
+    #[test]
+    fn mask_output_hides_a_value_cut_at_either_end() {
+        for secret in ["http://u:pw@h:8080/가", "/ca/one\ntoken-two", "aXaXa"] {
+            let whole = format!("<<{secret}>>");
+            let (start, end) = (2, 2 + secret.len());
+            let bytes = whole.as_bytes();
+            for order in [["zz", secret], [secret, "zz"]] {
+                for at in 0..=bytes.len() {
+                    let (head, tail) = bytes.split_at(at);
+                    let head = mask_output(head, order, false, true);
+                    let tail = mask_output(tail, order, true, false);
+                    let (want_head, want_tail) = if at <= start {
+                        (&whole[..at], format!("{}[masked]>>", &whole[at..start]))
+                    } else if at < end {
+                        ("<<[masked]", "[masked]>>".to_owned())
+                    } else {
+                        ("", whole[at..].to_owned())
+                    };
+                    assert_eq!(tail, want_tail, "{secret:?} at {at}");
+                    if at < end {
+                        assert_eq!(head, want_head, "{secret:?} at {at}");
+                    } else {
+                        assert_eq!(head, format!("<<[masked]{}", &whole[end..at]));
+                    }
+                }
+            }
+        }
     }
 }

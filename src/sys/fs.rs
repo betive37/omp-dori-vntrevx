@@ -340,17 +340,27 @@ pub(crate) fn open_append_private(path: &Path) -> Result<File, FsError> {
 /// Replaces `path` atomically with `bytes`: write and flush a private temporary file, then publish it
 /// on the same filesystem and flush the change.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
-    publish(path, bytes, Publication::Replace)
+    publish(path, bytes, Publication::Replace, drop)
 }
 
 /// Publish a fresh log. Readers and late writes from the prior attempt stay on its old file.
 pub(crate) fn start_private_log(path: &Path, head: &[u8]) -> Result<(), FsError> {
-    publish(path, head, Publication::Log)
+    publish(path, head, Publication::Log, drop)
 }
 
 /// Creates `path` atomically with `bytes` like [`write_atomic`], but fails when `path` exists.
 pub(crate) fn create_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
-    publish(path, bytes, Publication::Create)
+    publish(path, bytes, Publication::Create, drop)
+}
+
+/// Like [`create_atomic`], handing the writer to `written` before publishing the name. On Unix
+/// keeping it open pins the inode even if the name is replaced or the directory flush fails.
+pub(crate) fn create_atomic_tracked(
+    path: &Path,
+    bytes: &[u8],
+    written: impl FnOnce(File),
+) -> Result<(), FsError> {
+    publish(path, bytes, Publication::Create, written)
 }
 
 #[derive(Clone, Copy)]
@@ -360,7 +370,12 @@ enum Publication {
     Log,
 }
 
-fn publish(path: &Path, bytes: &[u8], mode: Publication) -> Result<(), FsError> {
+fn publish(
+    path: &Path,
+    bytes: &[u8],
+    mode: Publication,
+    written: impl FnOnce(File),
+) -> Result<(), FsError> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let replace = !matches!(mode, Publication::Create);
     #[cfg(windows)]
@@ -384,7 +399,7 @@ fn publish(path: &Path, bytes: &[u8], mode: Publication) -> Result<(), FsError> 
         let mut file = file;
         file.write_all(bytes).map_err(|e| FsError::io(&tmp, e))?;
         file.sync_all().map_err(|e| FsError::io(&tmp, e))?;
-        drop(file);
+        written(file);
         #[cfg(windows)]
         return windows::publish_move(&tmp, path, mode).map_err(|e| FsError::io(path, e));
         #[cfg(unix)]

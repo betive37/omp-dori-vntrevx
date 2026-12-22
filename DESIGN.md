@@ -189,7 +189,7 @@ command name for all six commands; `get_state` fields including `model`, `sessio
   session keep running.
 - **Unknown newer version**: allowed. Health shows "untested above X" until the nightly contract run passes on
   it. X is `TESTED` in `src/omp/mod.rs`, the one place that names it. When a nightly run on `main` passes on a
-  newer release on all four targets, the omp follow workflow opens a pull request that raises it; when it fails
+  newer release on all five targets, the omp follow workflow opens a pull request that raises it; when it fails
   on any target, the workflow opens the issue "OMP vX.Y.Z breaks the contract suite" (10.5). A capability the
   probe does not confirm reports "feature unavailable in this OMP" in the dependent command; nothing falls back
   silently. A different extension protocol version in the bridge hello gets role `none` plus one owner notice
@@ -1093,7 +1093,8 @@ OMP's extension to the package's `cataly.ts` when it starts, the user service ru
 install step to the manager found from the path: npm under `<prefix>/lib/node_modules` (`npm install
 --global --prefix <prefix> cataly@<v>`), Bun under `<BUN_INSTALL>/install/global/node_modules` (`bun add
 --global cataly@<v>` with that `BUN_INSTALL`). The stop, restart and 30 s wait are the switch's; a new
-version that does not come up is replaced by the earlier one the same way. The program folder holds only
+version that does not come up is replaced by the earlier one the same way once the failed hub has stopped
+and the store floor still allows it (11.3). The program folder holds only
 the lock, the silenced version and the service marker; there is no rollback and no record. Package installs
 rest on the registry's own integrity check, not on the release signature (11.4).
 
@@ -1118,21 +1119,58 @@ rest on the registry's own integrity check, not on the release signature (11.4).
   release repository also holds prereleases and releases of other software: the check reads the list of the
   30 newest releases and takes the highest `v<major>.<minor>.<patch>` that is neither draft nor prerelease and
   carries `SHA256SUMS` and `cataly-<v>.ts`; one that lacks this host's binary or the signature is refused by
-  name. `install.sh` makes the same choice. It never downloads or installs by itself (IR-21, IR-22). When
+  name. `install.sh` makes the same choice. By default (`[update] auto` off) the daily check only notifies and
+  never downloads or installs by itself (IR-21, IR-22). With `[update] check` and `[update] auto` both on, a
+  check that finds a newer stable release (neither silenced by `cataly rollback` nor marked manual-only after a
+  failed automatic switch or package downgrade, and with no voice call winding down) starts
+  `cataly update --tag v<latest>` at once through the same detached updater; busy sessions hold that attempt
+  until the next daily check. Turning `[update] check` off makes no request and starts no automatic update. When
   the owner asks Cataly to update, Cataly's `update.install` names his message (plan §7: a real owner
   hand-off) and starts `cataly update` once its reply is posted and Cataly is idle, as a process of its
   own (a transient user unit under Cataly's systemd service); a second update while one is under way is
   refused, and an update that ends without stopping the hub is reported to the owner.
+  For an npm or Bun install that process also gets the package manager's settings (`XDG_CONFIG_HOME`,
+  `XDG_CACHE_HOME`, npm's user config and registry, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, the proxy
+  variables), but only those present in the running hub's own environment: values exported later in the
+  owner's shell are not seen, and Cataly never writes the npm, certificate or proxy settings into the user
+  service, so a service hub passes only what its service gave it; the owner's `cataly update` from his
+  shell uses that shell's values.
+  Their values never appear on a command line, in the log or in an error. A detached update process gets
+  them in its environment. For the transient unit under systemd 250 or newer (the number on the first line
+  of `systemctl --version`), `systemd-run` names each (`--setenv=NAME`), its value coming from
+  `systemd-run`'s own environment. Before 250, or when the version cannot be read, the hub writes them to
+  `cataly-update.env` (mode 0600, linked into place complete and never over an existing file) in the user's
+  runtime folder (`$XDG_RUNTIME_DIR`, else `/run/user/<uid>`), which the unit reads through
+  `--property=EnvironmentFile=`. That folder must be the user's own with mode 0700, and its path free of those
+  values and of characters systemd expands; there is no other place. Without it, or when the file cannot be
+  written, no unit is requested: the update fails before the hub stops and the owner is told what is needed. The
+  hub removes the file when `systemd-run` fails, and otherwise only once the unit has ended or its start was
+  confirmed (the PID in the install lock is in the unit's control group; the lock itself is not probed, so the
+  update can always take it). The next start handles a file a failed removal or a crash left behind, and only
+  one at that path whose whole first line shows it is this hub's. Any other, an empty one or part of that line
+  included, may be the user's: it is never changed or removed, and an update that needs the place is refused
+  with its path. A crash while writing leaves its private temporary file, which goes with the runtime folder at
+  logout; nothing sweeps for it. The hub's own file stays until its unit's update runs, or until 30 minutes of
+  the new hub have passed and the user manager does not know the unit: a free install lock does not show that
+  the manager has read it. Until then another update that needs the file is refused. A native install, or a
+  package install with none of these settings, starts the unit as before, with no file.
   A switch-back or attention outcome after the hub stopped is read from the existing `update.log`
   by the next hub's release-notice task, through the same destinations and durable notice memory.
   Its normal tick also reads an ending appended after startup; a newer request's log is not followed.
-- `cataly update [--restart]`, `cataly rollback [--expect V] [--restart]`, `cataly status --install`,
-  `cataly check`, `cataly uninstall`. One exclusive lock; distinct exit statuses for done, held, switched back,
+- `cataly update [--from <folder> | --tag <tag>] [--prefix <folder>] [--no-restart]`,
+  `cataly rollback [--expect <version>] [--prefix <folder>] [--no-restart]`,
+  `cataly status --install [--prefix <folder>] [--json]`, `cataly check [--tag <tag>] [--json]`,
+  `cataly uninstall [--prefix <folder>]`. One exclusive lock; distinct exit statuses for done, held, switched back,
   needs attention (IR requirement 34).
-- An update or rollback is held while the hub answers on its socket, unless `--restart`: ask the hub to shut down
-  in order (it refuses while a session is working or has a pending dialog, and the update stays held after 60 s;
+- When a hub answers on its socket, `cataly update` and `cataly rollback` restart it by default (unless
+  `--no-restart` is given, which switches the files and leaves the running hub on its old version until it
+  restarts): ask the hub to shut down
+  in order (it refuses while a session is working or has a pending dialog, or waits for a voice call's
+  wind-down bound, and stays held after 60 s;
   it never kills busy sessions), switch, start the new hub the way the old one ran, wait 30 s for a status
-  answer with the new version, else switch back.
+  answer with the new version, else ask the failed new hub to stop and switch back when the store floor can be
+  read and still allows the previous version. A native switch goes on to that floor check whatever the stop
+  request returned; an npm or Bun update also requires the stop to succeed (store gate below).
 - **Workers follow the hub.** Once the new hub answered with its version, it updates every configured
   remote worker to its own exact release, one at a time in the background, and `cataly update` ends with
   each worker's result (or says they are still running, after a bounded wait). Each worker runs its own
@@ -1153,10 +1191,17 @@ rest on the registry's own integrity check, not on the release signature (11.4).
   refused with exit status 6: the store was upgraded for conversation safety, so stay on the current version
   or restore the copy the hub made before that migration (`<state>/backup/cataly-v<N>.db`, named when one the
   candidate reads exists; conversation since then is not in it). Updates themselves keep no store copy; the
-  only copies are those the hub writes before migrating. An npm or Bun update never goes back a version.
-  Automatic switch-back also checks the current store floor against the old binary's schema support;
-  if the new hub already migrated beyond that support, the new version remains selected and needs
-  owner attention instead of switching to a hub that cannot open the store.
+  only copies are those the hub writes before migrating. `cataly update` never goes back a version: when the
+  latest release or the `--tag` it is given is the current version or older, it installs nothing and ends with
+  status done, saying the current version is up to date (not a refusal); an older `--from` folder is held.
+  An npm or Bun install keeps no previous version for `cataly rollback`; it goes back only in automatic
+  recovery when a package update fails: a pre-start failure reinstalls the prior version through the same
+  package manager. After a failed 30 s startup check, unlike a native switch-back, the package update first
+  requires the failed new hub to have stopped, and with it the user service Cataly created (its scheduled
+  restart cancelled, the service manager confirming it at rest; it stays registered), then checks the current
+  store floor against the old binary's schema support as a native switch-back does; if either stop fails or
+  cannot be confirmed, or if the store floor cannot be read or already migrated beyond that support, the new version remains in place and needs owner attention instead
+  of reinstalling or starting a hub that cannot open the store.
 - **Limits of the gate.** An `install.sh` or a binary already published (0.2.6 and earlier) cannot be taught
   this check. When a downgrade goes through one of them, the older hub refuses to open the store and does not
   start: it fails closed, and the store and the conversation in it are kept, not lost. Recovery is to install
@@ -1230,7 +1275,7 @@ From `docs/decisions.md`. These rows record the original design decisions; see t
 | 9 | Hub restart | Running lanes resume their exact session only after writer-exit and free-lease checks. Explicit reopen continues its persisted episode, run, note and step. Owner-paused or held lanes without that intent stay down; no kickoff or reopen note is replayed (OPC-34). | A7 |
 | 10 | Slack senders | Allowlist, default the owner only | part of A20 |
 | 11 | Voice transport | WebSocket and WebRTC behind one `RealtimeLink` (5.2); a gated live test against the real API before release, at a cost the owner approves; CI uses a fake | A21 |
-| 12 | Updates | Notice only; `cataly update` installs, run by the owner or started by the lead's `update.install` on the owner's own message, and then updates the enrolled workers to the hub's release; nothing installs by itself (11.3) | part of A28 |
+| 12 | Updates | Notice only by default; `cataly update` installs, run by the owner, started by the lead's `update.install` on the owner's own message, or started automatically when `[update] check` and `[update] auto` are both enabled, and then updates the enrolled workers to the hub's release (11.3) | part of A28 |
 | 13 | Weight | Two crates, one implementation per concern, dependency list cut (10.1, 10.2) | — |
 
 ### 12.2 Resolved conflicts and open assumptions
@@ -1283,7 +1328,7 @@ numbers are kept from the first draft so references stay stable; decided rows mo
 | A25 | Personal watch scripts (WS Q3) | Covered by the job kinds of 6.1 plus `probe` and `stream` | A new kind if a script needs carried state. |
 | A26 | Coordination questions (COORD Q2-5) | No usage counts or telemetry at all (owner, 2026-11-26); event commands kept (removed in 0.2.9, owner 2026-11-28); planner defaults kept; profile kept | Each of the rest is one feature. |
 | A27 | Evidence questions (EVR Q1-5) | Published files kept; progress reports do not wake; PR policy check kept; caps as specified; request log kept | Each is one feature flag or one constant. |
-| A28 | Release questions (IR Q1, Q3-5, Q7, Q8) | Signed checksum list; `--restart` never stops busy sessions; static musl; XDG paths on macOS; no OMP skill file (guidance comes from the hub); no notarisation | Unsigned releases drop 11.4's signature step; notarisation adds a macOS signing job. |
+| A28 | Release questions (IR Q1, Q3-5, Q7, Q8) | Signed checksum list; default restart (`--no-restart` skips it) never stops busy sessions; static musl; XDG paths on macOS; no OMP skill file (guidance comes from the hub); macOS signing and notarisation when Apple credentials are configured (11.4) | Unsigned releases drop 11.4's signature step; without Apple credentials, macOS builds ship unsigned with a warning. |
 | A29 | Operating contract (OPC Q1-5) | Short neutral voice; the hub only wakes the lead after 60 s, never posts a holding line itself; lead may settle routine reversible choices; onboarding reads titles and metadata unless allowed more; profile distillation kept, simplified | Each changes guidance text or one rule. |
 | A30 | OMP patch questions (PATCH Q1-3) | Detect and report misdelivery in tern; file the four upstream reports; minimum 19.1.1, newer majors allowed with an "untested" warning | Refusing untested majors adds an upper bound to the probe. |
 | A31 | EXT Q2, Q4, Q5 | Form mirroring kept for tern; restricted second lead dropped; lane model pinned for its life, OMP-announced fallbacks excepted (6.1) | Config. |
