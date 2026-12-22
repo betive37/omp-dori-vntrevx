@@ -8,7 +8,7 @@ use std::time::Duration;
 #[path = "ancestry_windows.rs"]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{birth, image};
+pub(crate) use windows::{birth, bound_image, process_exited};
 
 /// Hops walked at most; a deeper chain counts as incomplete.
 const MAX_DEPTH: usize = 128;

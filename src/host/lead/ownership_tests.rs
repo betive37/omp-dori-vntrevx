@@ -30,18 +30,22 @@ async fn prebind_crash_reconciliation_requires_the_recorded_process_to_exit() {
     );
 }
 
-/// Windows gave the recorded PID to a service that refuses to be queried: its image name still
-/// proves the recorded process gone. PID 4 is always `System`, which a standard user cannot open.
 #[cfg(windows)]
 #[tokio::test]
-async fn a_pid_reused_by_an_inaccessible_process_proves_the_exit() {
-    let exit = |image| process_exit(Some(4), Some("windows:0"), image, false);
-    assert_eq!(exit(Some("omp.exe")).await, Ok(Cleanup::LocalReaped));
-    // An elevated run can read the birth itself, which already differs.
-    if birth(4).await.is_err() {
-        assert!(exit(Some("system")).await.is_err());
-        assert!(exit(None).await.is_err());
+async fn an_image_alone_or_an_invalid_birth_cannot_prove_exit() {
+    let pid = std::process::id();
+    for saved in [None, Some(""), Some("windows:0000000000000000"), Some("old")] {
+        assert_eq!(
+            process_exit(Some(pid), saved, Some("different.exe".into()), false).await,
+            Ok(Cleanup::Unknown)
+        );
     }
+    // A journal from before bound observations must not supply a name for the fallback.
+    let old: Evidence = serde_json::from_str(
+        r#"{"pid":12,"birth":"windows:0000000000000001","image":"omp.exe","reaped":false}"#,
+    )
+    .unwrap();
+    assert!(old.bound_image.is_none());
 }
 
 /// The journal names the image of the process it records.
@@ -51,9 +55,12 @@ async fn the_journal_records_the_process_image() {
     let dir = crate::sys::fs::tests::scratch("startup-owner-image");
     let owner = Ownership::prepare(&dir, "attempt").unwrap();
     owner.spawned(Some(std::process::id())).await.unwrap();
-    let recorded = owner.evidence.lock().unwrap().image.clone().unwrap();
+    let (_, evidence) = read_journal(&dir, "attempt").unwrap().unwrap();
+    let recorded = evidence.bound_image.unwrap();
     let own = std::env::current_exe().unwrap();
     assert!(recorded.eq_ignore_ascii_case(own.file_name().unwrap().to_str().unwrap()));
+    assert_eq!(evidence.birth, birth(std::process::id()).await.unwrap());
+    assert_eq!(reconcile(&dir, "attempt").await, Ok(Cleanup::Unknown));
 }
 
 #[tokio::test]
