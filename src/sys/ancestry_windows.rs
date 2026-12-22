@@ -70,10 +70,14 @@ fn birth_with(
             // A terminated Windows process whose object handle is still held by a driver or
             // service refuses OpenProcess with ACCESS_DENIED after leaving the process table.
             let parents = process_table()?;
-            if !parents.contains_key(&pid) {
-                return Ok(None);
+            if parents.contains_key(&pid) {
+                return Err(format!("OpenProcess({pid}): {}", co::ERROR::ACCESS_DENIED));
             }
-            return Err(format!("OpenProcess({pid}): {}", co::ERROR::ACCESS_DENIED));
+            // The caller was alive throughout enumeration. Its absence invalidates the table.
+            if !parents.contains_key(&std::process::id()) {
+                return Err("Toolhelp process table omits the current process".into());
+            }
+            return Ok(None);
         }
     };
     let creation = created(&process)?;
@@ -120,11 +124,13 @@ fn inspect_chain(
 ) -> Result<(), String> {
     // Hold the handle while reading the process table, then check that the process remained
     // alive across the snapshot. An exited peer is not replaced by another process of that PID.
-    let peer = match open_fn(pid)? {
-        Open::Handle(process) => process,
-        Open::Absent => return Err(format!("peer process {pid} is absent")),
-        Open::Denied => return Err(format!("OpenProcess({pid}): {}", co::ERROR::ACCESS_DENIED)),
+    let open = |pid| match open_fn(pid)? {
+        Open::Handle(process) => Ok(Some(process)),
+        Open::Absent => Ok(None),
+        // A missing table entry cannot verify an inaccessible process for owner placement.
+        Open::Denied => Err(format!("OpenProcess({pid}): {}", co::ERROR::ACCESS_DENIED)),
     };
+    let peer = open(pid)?.ok_or_else(|| format!("peer process {pid} is absent"))?;
     let parents = process_table();
     let mut child_birth = created(&peer).map_err(|err| format!("peer process {pid}: {err}"))?;
     if !live(&peer).map_err(|err| format!("peer process {pid}: {err}"))? {
@@ -159,19 +165,9 @@ fn inspect_chain(
             }
             return Err(format!("process {at} repeats ancestor PID {parent}"));
         }
-        let process = match open_fn(parent)? {
-            Open::Handle(process) => process,
-            Open::Absent => {
-                chain.end = ChainEnd::DeadParent;
-                return Ok(());
-            }
-            Open::Denied => {
-                if !parents.contains_key(&parent) {
-                    chain.end = ChainEnd::DeadParent;
-                    return Ok(());
-                }
-                return verify_protected_suffix(parent, chain, &parents, &open_fn);
-            }
+        let Some(process) = open(parent)? else {
+            chain.end = ChainEnd::DeadParent;
+            return Ok(());
         };
         let parent_birth =
             created(&process).map_err(|err| format!("parent process {parent}: {err}"))?;
@@ -202,45 +198,6 @@ fn inspect_chain(
         at = parent;
     }
     Err(format!("ancestry walk reached its limit at process {at}"))
-}
-
-fn verify_protected_suffix(
-    start: u32,
-    chain: &mut Chain,
-    parents: &HashMap<u32, u32>,
-    open_fn: &impl Fn(u32) -> Result<Open, String>,
-) -> Result<(), String> {
-    let mut cur = start;
-    while chain.pids.len().saturating_add(chain.denied_pids.len()) < MAX_DEPTH {
-        if chain.pids.contains(&cur) || chain.denied_pids.contains(&cur) {
-            return Err(format!("process ancestry repeats inaccessible PID {cur}"));
-        }
-        chain.denied_pids.push(cur);
-        let Some(&up) = parents.get(&cur).filter(|&&up| up != 0) else {
-            chain.end = ChainEnd::ProtectedAncestor;
-            return Ok(());
-        };
-        if chain.pids.contains(&up) || chain.denied_pids.contains(&up) {
-            return Err(format!("process ancestry repeats PID {up}"));
-        }
-        match open_fn(up)? {
-            Open::Denied if parents.contains_key(&up) => cur = up,
-            Open::Denied | Open::Absent => {
-                chain.end = ChainEnd::ProtectedAncestor;
-                return Ok(());
-            }
-            Open::Handle(process) => {
-                if live(&process).map_err(|err| format!("ancestor process {up}: {err}"))? {
-                    return Err(format!(
-                        "accessible ancestor {up} lies above inaccessible process {cur}"
-                    ));
-                }
-                chain.end = ChainEnd::ProtectedAncestor;
-                return Ok(());
-            }
-        }
-    }
-    Err(format!("ancestry walk reached its limit at process {cur}"))
 }
 
 #[cfg(test)]

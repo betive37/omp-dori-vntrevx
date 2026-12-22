@@ -70,84 +70,50 @@ async fn invalid_pid_does_not_establish_complete_ancestry() {
 
 #[test]
 fn denied_pid_absent_from_toolhelp_is_gone_while_live_protected_pid_fails_closed() {
+    let own = std::process::id();
+    let pid = if own == 4 { 8 } else { 4 };
+    let denied = |_| Ok(Open::Denied);
     assert_eq!(
-        birth_with(
-            776_824,
-            |_| Ok(Open::Denied),
-            || Ok(HashMap::from([(4, 0)]))
-        ),
+        birth_with(pid, denied, || Ok(HashMap::from([(own, 0)]))),
         Ok(None)
     );
-    let live_denied = birth_with(4, |_| Ok(Open::Denied), || Ok(HashMap::from([(4, 0)])));
-    assert!(live_denied.is_err());
+    assert!(birth_with(pid, denied, || Ok(HashMap::from([(own, 0), (pid, 0)]))).is_err());
 }
 
-#[tokio::test]
-async fn protected_service_ancestors_complete_as_protected_while_accessible_gap_fails_closed() {
-    tokio::time::sleep(Duration::from_millis(32)).await;
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "sys::ancestry::windows::tests::ancestry_child"])
-        .env("CATALY_TEST_ANCESTRY_CHILD", "1")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let pid = child.id();
-    let own = std::process::id();
+#[test]
+fn failed_or_incomplete_table_cannot_prove_exit_after_denial() {
+    let denied = |_| Ok(Open::Denied);
+    let failed = birth_with(4, denied, || Err("entry read failed".into()));
+    assert_eq!(failed, Err("entry read failed".into()));
+    assert!(birth_with(4, denied, || Ok(HashMap::new())).is_err());
+    assert!(birth_with(4, denied, || Ok(HashMap::from([(0, 0)]))).is_err());
+}
 
-    // Service chain: child -> svchost(3604, Denied) -> services(2416, Denied) -> dead smss(1648).
-    let mut service = Chain::default();
-    inspect_chain(
-        pid,
-        &mut service,
-        |target| match target {
-            3604 | 2416 => Ok(Open::Denied),
-            1648 => Ok(Open::Absent),
-            other => open_status(other),
-        },
-        || Ok(HashMap::from([(pid, 3604), (3604, 2416), (2416, 1648)])),
-    )
-    .unwrap();
-    assert_eq!(service.pids, [pid]);
-    assert_eq!(service.denied_pids, [3604, 2416]);
-    assert_eq!(service.end, ChainEnd::ProtectedAncestor);
-    assert!(!service.complete);
-
-    // Zombie exited parent: child -> 776824 (Denied, absent from Toolhelp) -> DeadParent.
-    let mut zombie_parent = Chain::default();
-    inspect_chain(
-        pid,
-        &mut zombie_parent,
-        |target| {
-            if target == 776_824 {
-                Ok(Open::Denied)
-            } else {
-                open_status(target)
-            }
-        },
-        || Ok(HashMap::from([(pid, 776_824)])),
-    )
-    .unwrap();
-    assert_eq!(zombie_parent.end, ChainEnd::DeadParent);
-    assert_eq!(zombie_parent.denied_pids, [] as [u32; 0]);
-
-    // Fail-closed escape guard: child -> stripped(9000, Denied) -> live accessible own process.
-    let mut hidden_session = Chain::default();
-    let escaped = inspect_chain(
-        pid,
-        &mut hidden_session,
-        |target| {
-            if target == 9000 {
-                Ok(Open::Denied)
-            } else {
-                open_status(target)
-            }
-        },
-        || Ok(HashMap::from([(pid, 9000), (9000, own), (own, 0)])),
-    );
-    assert!(escaped.is_err());
-    assert_eq!(hidden_session.end, ChainEnd::Unverified);
-
-    child.kill().unwrap();
-    child.wait().unwrap();
+#[test]
+fn denied_ancestor_stays_unverified_even_when_missing_from_toolhelp() {
+    let pid = std::process::id();
+    let parent = if pid == 4 { 8 } else { 4 };
+    for parents in [
+        HashMap::from([(pid, parent), (parent, 0)]),
+        HashMap::from([(pid, parent)]),
+        HashMap::from([(pid, parent), (parent, pid)]),
+    ] {
+        let mut chain = Chain::default();
+        let result = inspect_chain(
+            pid,
+            &mut chain,
+            |target| {
+                if target == parent {
+                    Ok(Open::Denied)
+                } else {
+                    open_status(target)
+                }
+            },
+            || Ok(parents),
+        );
+        assert!(result.is_err());
+        assert_eq!(chain.pids, [pid]);
+        assert_eq!(chain.end, ChainEnd::Unverified);
+        assert!(!chain.complete);
+    }
 }

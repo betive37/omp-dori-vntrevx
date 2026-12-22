@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- On Windows, a hub restart can recover an ended OMP when Windows denies
+  access to its PID but the process table confirms that the PID is gone.
+  Unverified ancestry still cannot authorize owner commands.
 - On Windows, repeated chat and automatic updates can start while the hub is
   still reading `update.log`. A late result stays with the previous update.
 - Ask Cataly to review its standing guidance, once or every week. It proposes what to remove, merge
