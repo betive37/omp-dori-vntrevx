@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- After a long absence, messages that wait for a stopped or held Cataly no longer produce a
+  new away digest at every retry. One digest follows when Cataly takes the first message.
+
 ## 0.2.32 (2026-12-21)
 
 - `cataly status` and `cataly health` now distinguish a connected Discord Gateway from

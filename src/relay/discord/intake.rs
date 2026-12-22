@@ -1882,7 +1882,11 @@ impl<T: Runtime> Intake<T> {
             .core
             .hand_off(row, &inbound, read_at, None)
             .await;
+        // A deferred message is tried again every round and moves `owner_last_ms` only once it is
+        // handed over: until then the owner's return has not reached anyone.
+        let handed = matches!(step, Ok(Step::Done | Step::Waiting));
         if let Some(previous) = previous
+            && handed
             && !stop_word
             && now_ms() - previous >= away
         {
