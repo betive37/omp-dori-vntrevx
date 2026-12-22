@@ -717,10 +717,15 @@ fn sleepy_hub(fixtures: &[&str], sleep: &str, lead: &str, config: &str) -> TestH
     hub
 }
 
+// Keep the idle session observable: the debug timer alone would put it to sleep immediately.
+fn awake_hub(fixtures: &[&str], config: &str) -> TestHub {
+    sleepy_hub(fixtures, "0s", "idle_sleep = \"0s\"\n", config)
+}
+
 #[test]
 fn status_tracks_overlapping_tools_without_exposing_their_arguments() {
     use serde_json::json;
-    let mut hub = sleepy_hub(&["hold-busy"], "0s", "", "");
+    let mut hub = awake_hub(&["hold-busy"], "");
     hub.fixture("omp", "hold", Some("ACTIVE"));
     hub.start();
     taking_input(&hub, &Value::Null);

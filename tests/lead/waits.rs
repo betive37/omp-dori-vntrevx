@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::{
-    TestHub, lead_view, now_ms, open_lane, settled, sleepy_hub, store, taking_input, user_entries,
+    TestHub, awake_hub, lead_view, now_ms, open_lane, settled, store, taking_input, user_entries,
 };
 
 fn wait<'a>(status: &'a Value, phase: &str, reason: &str) -> &'a Value {
@@ -25,7 +25,7 @@ fn text(hub: &TestHub, args: &[&str]) -> String {
 
 #[test]
 fn an_unconfirmed_steer_waits_for_the_running_turn_without_a_timeout() {
-    let mut hub = sleepy_hub(&["hold-busy", "no-boundary"], "0s", "", "");
+    let mut hub = awake_hub(&["hold-busy", "no-boundary"], "");
     hub.fixture("omp", "hold", Some("BUSY"));
     hub.start();
     taking_input(&hub, &Value::Null);
@@ -66,7 +66,7 @@ fn an_unconfirmed_steer_waits_for_the_running_turn_without_a_timeout() {
 
 #[test]
 fn a_dialog_explains_why_owner_input_is_still_queued() {
-    let mut hub = sleepy_hub(&["ask"], "0s", "", "");
+    let mut hub = awake_hub(&["ask"], "");
     hub.start();
     taking_input(&hub, &Value::Null);
     hub.json(&["chat", "send", "ASK choose", "--json"]);
@@ -87,15 +87,17 @@ fn a_dialog_explains_why_owner_input_is_still_queued() {
         &hub,
         &["chat", "answer", "d1", r#"{"data":{"color":"Blue"}}"#],
     );
-    settled(&hub, |_| true);
+    let after = settled(&hub, |_| true);
+    assert_eq!(
+        user_entries(&after["session"]["session_file"], "private-pending"),
+        1
+    );
 }
 
 #[test]
 fn work_status_times_the_turn_not_the_age_of_the_lane() {
-    let mut hub = sleepy_hub(
+    let mut hub = awake_hub(
         &["hold-busy"],
-        "0s",
-        "",
         "[lanes]\nmodel = \"fake/primary\"\ncwd = \"/tmp\"\n",
     );
     hub.fixture("omp", "hold", Some("Do the work."));
