@@ -276,19 +276,19 @@ async fn plain(
     env: &[(&str, OsString)],
     tag: Option<&str>,
 ) -> Result<i32, Ended> {
-    let open = || {
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(log)
-            .map_err(|e| Ended::NotStarted(format!("{}: {e}", log.display())))
-    };
+    // Both streams must follow this attempt's file even after the next log is published.
+    let stdout =
+        crate::sys::fs::open_append_private(log).map_err(|e| Ended::NotStarted(e.to_string()))?;
+    let stderr = stdout
+        .try_clone()
+        .map_err(|e| Ended::NotStarted(format!("{}: {e}", log.display())))?;
     let mut c = tokio::process::Command::new(exe);
     c.args(update_args(tag))
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
-        .stdout(open()?)
-        .stderr(open()?)
+        .stdout(stdout)
+        .stderr(stderr)
         .kill_on_drop(false);
     #[cfg(unix)]
     c.process_group(0);
@@ -359,6 +359,23 @@ mod tests {
                 "update",
             ]
         );
+    }
+
+    /// The hub keeps the previous update's log open; the next update still gets a new one.
+    #[test]
+    fn a_new_log_starts_while_the_previous_one_is_open() {
+        use crate::sys::fs::start_private_log;
+        use std::io::Read as _;
+
+        let dir = crate::sys::fs::tests::scratch("update-log-open");
+        let log = dir.join("update.log");
+        start_private_log(&log, b"first\n").unwrap();
+        let mut held = std::fs::File::open(&log).unwrap();
+        start_private_log(&log, b"second\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "second\n");
+        let mut previous = String::new();
+        held.read_to_string(&mut previous).unwrap();
+        assert_eq!(previous, "first\n");
     }
 
     #[test]
