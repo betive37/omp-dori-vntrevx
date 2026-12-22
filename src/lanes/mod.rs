@@ -2530,6 +2530,19 @@ impl<R: Runtime> Lanes<R> {
         relay: &str,
         room: &str,
     ) -> Result<Option<Result<String, String>>, String> {
+        Ok(self
+            .thread_route(relay, room)
+            .await?
+            .map(|owner| owner.map(|(key, _)| key)))
+    }
+
+    /// Include the run identity so a fresh launch cannot replace the chosen recipient
+    /// between this read and the first durable hand-off.
+    pub(crate) async fn thread_route(
+        &self,
+        relay: &str,
+        room: &str,
+    ) -> Result<Option<Result<(String, String), String>>, String> {
         let thread = format!("{relay}:{room}");
         let mut owners = self
             .env
@@ -2542,7 +2555,11 @@ impl<R: Runtime> Lanes<R> {
             1 => owners.pop().map(Ok),
             _ => Some(Err(format!(
                 "work sessions {} all claim this thread",
-                owners.join(", ")
+                owners
+                    .iter()
+                    .map(|(key, _)| key.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ))),
         })
     }
@@ -3209,7 +3226,7 @@ mod tests {
 
         db.execute(
             "INSERT INTO lanes (key, state, thread, opened_ms, revision, record)
-             VALUES ('zeta', 'running', 'discord:10', 1, 0, '{}')",
+             VALUES ('zeta', 'running', 'discord:10', 1, 0, '{\"run_id\":\"z\"}')",
             [],
         )
         .unwrap();
@@ -3220,11 +3237,11 @@ mod tests {
 
         db.execute_batch(
             "INSERT INTO lanes (key, state, thread, opened_ms, revision, record) VALUES
-             ('epsilon', 'closing', 'discord:10', 1, 0, '{}'),
-             ('delta', 'rejected', 'discord:10', 1, 0, '{}'),
-             ('charlie', 'claimed', 'discord:10', 1, 0, '{}'),
-             ('bravo', 'held', 'discord:10', 1, 0, '{}'),
-             ('alpha', 'starting', 'discord:10', 1, 0, '{}');",
+             ('epsilon', 'closing', 'discord:10', 1, 0, '{\"run_id\":\"e\"}'),
+             ('delta', 'rejected', 'discord:10', 1, 0, '{\"run_id\":\"d\"}'),
+             ('charlie', 'claimed', 'discord:10', 1, 0, '{\"run_id\":\"c\"}'),
+             ('bravo', 'held', 'discord:10', 1, 0, '{\"run_id\":\"b\"}'),
+             ('alpha', 'starting', 'discord:10', 1, 0, '{\"run_id\":\"a\"}');",
         )
         .unwrap();
         assert_eq!(

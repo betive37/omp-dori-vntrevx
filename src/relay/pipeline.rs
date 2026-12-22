@@ -90,7 +90,7 @@ pub(crate) enum HandoffSource<'a> {
 enum LaneRoute {
     Lead,
     /// A new hand-off in the work session's own thread, never a category assignment or retry.
-    Thread(String),
+    Thread(String, String),
     Work(String),
     Hold(String),
     Deferred,
@@ -107,12 +107,12 @@ fn bounded_words(text: &str) -> String {
 }
 
 impl LaneRoute {
-    fn thread_words(&self, inbound: &Inbound, source: &HandoffSource<'_>) -> Option<OwnerWords> {
-        (matches!(self, Self::Thread(_))
+    fn thread_words(&self, inbound: &Inbound, source: &HandoffSource<'_>) -> Option<String> {
+        (matches!(self, Self::Thread(..))
             && matches!(source, HandoffSource::Thread)
             && inbound.authenticated_owner
             && !inbound.edited)
-            .then(|| OwnerWords::Thread(bounded_words(&inbound.text)))
+            .then(|| bounded_words(&inbound.text))
     }
 }
 
@@ -1391,6 +1391,12 @@ impl<T: Runtime> Core<T> {
                 Step::Done
             }
             Some(h) if h.state == "handed" => self.recheck(row, &h, inbound).await?,
+            // A failed fresh launch can retire a hand-off before the relay sees
+            // its receipt. Hold the queued failure for explicit owner release.
+            Some(h) if h.state == "failed" => {
+                self.hold(&row.room, &row.message, "an earlier hand-off failed")
+                    .await?
+            }
             Some(h) => {
                 self.hand_off(row, inbound, read_at, HandoffSource::Retry(&h))
                     .await?
@@ -1658,9 +1664,6 @@ impl<T: Runtime> Core<T> {
                     )
                     .await;
             }
-            if h.state == "failed" {
-                return Ok(Step::Held("an earlier hand-off failed".into()));
-            }
         }
         // A message once taken as a stop stays one, whatever the stop words are now.
         let taken_as_stop = found.is_some_and(|h| h.target == STOP_TARGET);
@@ -1689,7 +1692,11 @@ impl<T: Runtime> Core<T> {
             LaneRoute::Deferred => return Ok(Step::Deferred),
             LaneRoute::Hold(why) => return self.hold(&row.room, &row.message, &why).await,
             LaneRoute::Lead => (None, Some(self.owed_reply(row, inbound))),
-            LaneRoute::Work(key) | LaneRoute::Thread(key) => (Some(key), words),
+            LaneRoute::Work(key) => (Some(key), None),
+            LaneRoute::Thread(key, run_id) => (
+                Some(key),
+                words.map(|text| OwnerWords::Thread { text, run_id }),
+            ),
         };
         let handed = RelayWrite::Handed {
             relay: self.name.into(),
@@ -1703,7 +1710,17 @@ impl<T: Runtime> Core<T> {
         };
         if let Some(key) = lane {
             if saved.is_none() {
-                self.store.relay(handed).await.map_err(|e| e.to_string())?;
+                if self.store.relay(handed).await.map_err(|e| e.to_string())?
+                    == RelayDone::ThreadMoved
+                {
+                    return self
+                        .hold(
+                            &row.room,
+                            &row.message,
+                            "the original work session moved on",
+                        )
+                        .await;
+                }
                 if self.awaiting_resume(&key) {
                     return Ok(Step::Deferred);
                 }
@@ -1764,7 +1781,7 @@ impl<T: Runtime> Core<T> {
             return Ok(LaneRoute::Work(h.target.clone()));
         }
         // A failed read is "no work session" as before, but never hands the room to `answer_work`.
-        let owner = self.lanes.owner(self.name, room).await;
+        let owner = self.lanes.thread_route(self.name, room).await;
         let read = owner.is_ok();
         let mut route = owner.ok().flatten();
         let in_work_thread = route.is_some();
@@ -1775,7 +1792,7 @@ impl<T: Runtime> Core<T> {
             && self.lanes.cataly_takes(self.discord_room(room)).await
             && let Some(owner) = route.take()
         {
-            text.push_str(&lane_line(owner));
+            text.push_str(&lane_line(owner.map(|(key, _)| key)));
         }
         // A Discord message no work session's thread takes goes to the work session its category
         // names (`answer_work`), if open; it answers in this room with its turn's last words.
@@ -1792,7 +1809,7 @@ impl<T: Runtime> Core<T> {
             return Ok(LaneRoute::Work(key));
         }
         Ok(match route {
-            Some(Ok(key)) => LaneRoute::Thread(key),
+            Some(Ok((key, run_id))) => LaneRoute::Thread(key, run_id),
             Some(Err(why)) => LaneRoute::Hold(why),
             None => LaneRoute::Lead,
         })
@@ -3726,7 +3743,7 @@ mod tests {
         ];
         let routes = [
             LaneRoute::Lead,
-            LaneRoute::Thread("w-3".into()),
+            LaneRoute::Thread("w-3".into(), "run".into()),
             LaneRoute::Work("w-3".into()),
             LaneRoute::Hold("conflict".into()),
             LaneRoute::Deferred,
@@ -3758,11 +3775,7 @@ mod tests {
                 edited: edit,
                 stable: String::new(),
             };
-            let actual = match route.thread_words(&inbound, &sources[source]) {
-                Some(OwnerWords::Thread(value)) => Some(value),
-                None => None,
-                Some(OwnerWords::Lead { .. }) => panic!("thread input cannot owe a lead reply"),
-            };
+            let actual = route.thread_words(&inbound, &sources[source]);
             let expected = match (index, auth, edit, source) {
                 (1, true, false, 1) => Some(text),
                 _ => None,

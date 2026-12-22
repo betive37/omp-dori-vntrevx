@@ -129,7 +129,10 @@ pub(crate) enum OwnerWords {
         /// Only present if the relay removed its own address from the words.
         superkit_text: Option<String>,
     },
-    Thread(String),
+    Thread {
+        text: String,
+        run_id: String,
+    },
 }
 
 #[cfg(test)]
@@ -384,6 +387,8 @@ pub(crate) enum RelayWrite {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RelayDone {
     Done,
+    /// The chosen work thread changed before the first hand-off committed.
+    ThreadMoved,
     Arrived(Arrived),
     /// The binding already recorded, when it differs from the one asked for.
     Bound(Option<(String, String)>),
@@ -817,6 +822,33 @@ pub(super) fn write(
     }
 }
 
+// A lane key can be reused even in the same room. Compare the run before
+// pinning the hand-off. After that, deleting the allocation revokes it, while
+// a reopen of the same conversation can change the run without losing proof.
+fn handoff_route<'a>(
+    tx: &Transaction<'_>,
+    relay: &str,
+    room: &str,
+    target: &str,
+    words: Option<&'a OwnerWords>,
+) -> rusqlite::Result<(&'static str, Option<&'a str>)> {
+    let Some(OwnerWords::Thread { text, run_id }) = words else {
+        return Ok(("handed", None));
+    };
+    let same = relay == "discord"
+        && tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM lanes WHERE key = ?1 AND state <> 'closed' \
+             AND thread = 'discord:' || ?2 AND json_extract(record, '$.run_id') = ?3)",
+            params![target, room, run_id],
+            |r| r.get::<_, bool>(0),
+        )?;
+    Ok(if same {
+        ("handed", Some(text))
+    } else {
+        ("failed", None)
+    })
+}
+
 fn write_rows(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite::Result<RelayDone> {
     match change {
         RelayWrite::Bind {
@@ -872,16 +904,16 @@ fn write_rows(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite::
             digest,
             words,
         } => {
-            let thread_text = match words {
-                Some(OwnerWords::Thread(text)) => Some(text),
-                _ => None,
-            };
+            let (state, thread_text) = handoff_route(tx, relay, room, target, words.as_ref())?;
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO handoffs (relay, room, message, seq, target, request_id, digest, \
                  state, answer, created_ms, updated_ms, thread_owner_text) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'handed', 'waiting', ?8, ?8, ?9)",
-                params![relay, room, message, seq, target, request_id, digest, now, thread_text],
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'waiting', ?9, ?9, ?10)",
+                params![relay, room, message, seq, target, request_id, digest, state, now, thread_text],
             )?;
+            if inserted != 0 && state == "failed" {
+                return Ok(RelayDone::ThreadMoved);
+            }
             if let Some(OwnerWords::Lead {
                 text,
                 original_owner_sent_ms,
@@ -1562,6 +1594,10 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
          json_extract(doc, '$.message') END END FROM coord WHERE kind IN (?2, ?3)) \
          DELETE FROM handoffs AS h WHERE h.updated_ms < ?1 AND h.state = 'delivered' \
          AND h.answer <> 'posting' AND (h.target <> ?4 OR h.answer <> 'waiting') \
+         AND (h.thread_owner_text IS NULL OR NOT EXISTS (\
+             SELECT 1 FROM receipts r JOIN inbox i ON i.id = r.inbox_id \
+             AND i.target = r.target AND i.created_ms = r.created_ms \
+             WHERE r.target = h.target AND r.request_id = h.request_id AND i.state = 'delivered')) \
          AND NOT EXISTS (SELECT 1 FROM arrival_queue q \
          WHERE q.relay = h.relay AND q.room = h.room AND q.message = h.message) \
          AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
@@ -1862,8 +1898,9 @@ impl Reads {
             .query_row(
                 "SELECT h.thread_owner_text, h.created_ms, r.digest, i.text FROM handoffs h \
                  JOIN receipts r ON r.target = h.target AND r.request_id = h.request_id \
-                 JOIN inbox i ON i.id = r.inbox_id AND i.target = h.target \
-                 WHERE h.relay = ?1 AND h.room = ?2 AND h.message = ?3 AND h.target = ?4 \
+                 JOIN inbox i ON i.id = r.inbox_id AND i.target = h.target AND i.created_ms = r.created_ms \
+                 JOIN lanes l ON l.key = h.target AND l.thread = 'discord:' || h.room \
+                 WHERE h.relay = 'discord' AND h.relay = ?1 AND h.room = ?2 AND h.message = ?3 AND h.target = ?4 \
                  AND h.state IN ('handed', 'delivered') AND h.thread_owner_text IS NOT NULL \
                  AND i.owner = 1 AND i.sender = 'owner' AND i.state = 'delivered'",
                 params![relay, room, message, key],
@@ -2468,10 +2505,116 @@ mod tests {
         }
     }
 
+    #[test]
+    fn thread_owner_retention_starts_at_confirmation_and_rejects_reused_inbox_ids() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::store::schema::migrate(&mut db, std::path::Path::new("")).unwrap();
+        let confirmed = 8 * 24 * 3600 * 1000;
+        let tx = db.transaction().unwrap();
+        tx.execute_batch(
+            "INSERT INTO lanes (key,state,thread,opened_ms,revision,record)
+             VALUES ('work','running','discord:room',1,1,'{}');
+             INSERT INTO positions (relay,room,position,updated_ms) VALUES ('discord','room',2,1);
+             INSERT INTO handoffs (relay,room,message,seq,target,request_id,digest,state,
+                                    answer,created_ms,updated_ms,thread_owner_text)
+             VALUES ('discord','room','1',1,'work','late','d','handed','waiting',1,1,'stop'),
+                    ('discord','room','2',2,'work','old','d','delivered','waiting',1,1,'stop');
+             INSERT INTO deliveries (id,target,handle,session_id,session_file,kind,text,state,created_ms,sent_ms)
+             VALUES ('batch','work','handle','session','file','wake','body','sent',2,2);
+             INSERT INTO inbox (id,target,sender,text,urgent,owner,state,delivery_id,created_ms,updated_ms)
+             VALUES (1,'work','owner','body',1,1,'sent','batch',2,2);",
+        )
+        .unwrap();
+        // Same row ID, target, sender and body. Only the admission time differs.
+        tx.execute(
+            "INSERT INTO receipts (target,request_id,digest,inbox_id,created_ms,session)
+             VALUES ('work','late',?1,1,2,'handle'), ('work','old',?1,1,1,'handle')",
+            [inbox::prompt_digest("owner", "body")],
+        )
+        .unwrap();
+        host::write(
+            &tx,
+            &host::HostWrite::Resolve {
+                id: "batch".into(),
+                state: "delivered".into(),
+                detail: None,
+            },
+            confirmed,
+        )
+        .unwrap();
+        write(
+            &tx,
+            &RelayWrite::Finish {
+                relay: "discord".into(),
+                room: "room".into(),
+                message: "1".into(),
+                state: Some("delivered".into()),
+            },
+            confirmed,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let mut reads = Reads(db);
+        let proof = |r: &Reads, id| r.thread_owner_word("discord", "room", id, "work").unwrap();
+        assert_eq!(proof(&reads, "2"), None);
+        for age in [0, KEEP_MS, KEEP_MS + 1] {
+            let tx = reads.0.transaction().unwrap();
+            host::maintain(&tx, confirmed + age).unwrap();
+            maintain(&tx, confirmed + age).unwrap();
+            tx.commit().unwrap();
+            assert_eq!(proof(&reads, "1").is_some(), age <= KEEP_MS);
+            assert_eq!(
+                reads.receipt("work", "late").unwrap().is_some(),
+                age <= KEEP_MS
+            );
+            assert!(reads.receipt("work", "old").unwrap().is_none());
+        }
+    }
+
+    fn reject_changed_thread_delivery(reads: &Reads) {
+        for change in [
+            "UPDATE lanes SET thread='discord:other'",
+            "UPDATE inbox SET created_ms=2",
+            "UPDATE inbox SET text='different message'",
+            "UPDATE inbox SET target='other'",
+            "UPDATE inbox SET sender='lead'",
+            "UPDATE inbox SET owner=0",
+            "UPDATE inbox SET state='in_doubt'",
+            "UPDATE inbox SET state='failed'",
+            "UPDATE inbox SET state='pending'",
+            "DELETE FROM inbox;
+             INSERT INTO inbox (target,sender,text,urgent,owner,state,created_ms,updated_ms)
+             VALUES ('work','owner','different message',1,1,'delivered',2,2)",
+            "UPDATE receipts SET inbox_id=NULL",
+            "DELETE FROM receipts",
+            "DELETE FROM inbox",
+            "DELETE FROM handoffs",
+        ] {
+            reads.0.execute_batch("SAVEPOINT missing").unwrap();
+            reads.0.execute_batch(change).unwrap();
+            assert_eq!(
+                reads
+                    .thread_owner_word("discord", "room", "1", "work")
+                    .unwrap(),
+                None,
+                "{change}"
+            );
+            reads
+                .0
+                .execute_batch("ROLLBACK TO missing; RELEASE missing")
+                .unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn thread_owner_requires_the_exact_confirmed_delivery_and_original_route() {
         let (store, _writer, dir) = open_temp("thread-evidence");
         let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        db.execute_batch(
+            "INSERT INTO lanes (key,state,thread,opened_ms,revision,record)
+             VALUES ('work','running','discord:room',1,1,'{\"run_id\":\"run\"}')",
+        )
+        .unwrap();
         // An earlier item prevents the position advancing past message 1.
         // Its delivered hand-off must survive for routing, not as proof.
         for seq in [0, 1, 2] {
@@ -2485,7 +2628,10 @@ mod tests {
             target: "work".into(),
             request_id: id.into(),
             digest: "d".into(),
-            words: words.map(|s| OwnerWords::Thread(s.into())),
+            words: words.map(|s| OwnerWords::Thread {
+                text: s.into(),
+                run_id: "run".into(),
+            }),
         };
         for (id, first) in [("1", Some("first")), ("2", None)] {
             store.relay(hand(id, first)).await.unwrap();
@@ -2520,29 +2666,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        for change in [
-            "UPDATE inbox SET target='other'",
-            "UPDATE inbox SET sender='lead'",
-            "UPDATE inbox SET owner=0",
-            "UPDATE inbox SET state='in_doubt'",
-            "UPDATE inbox SET state='failed'",
-            "UPDATE inbox SET state='pending'",
-            "DELETE FROM inbox;
-             INSERT INTO inbox (target,sender,text,urgent,owner,state,created_ms,updated_ms)
-             VALUES ('work','owner','different message',1,1,'delivered',2,2)",
-            "UPDATE receipts SET inbox_id=NULL",
-            "DELETE FROM receipts",
-            "DELETE FROM inbox",
-            "DELETE FROM handoffs",
-        ] {
-            reads.0.execute_batch("SAVEPOINT missing").unwrap();
-            reads.0.execute_batch(change).unwrap();
-            assert_eq!(get("1"), None, "{change}");
-            reads
-                .0
-                .execute_batch("ROLLBACK TO missing; RELEASE missing")
-                .unwrap();
-        }
+        reject_changed_thread_delivery(&reads);
         // A lane handle isn't a lead session. A sweep one minute later must not
         // discard the direct receipt, but must still retire the ordinary one.
         for id in ["1", "2"] {

@@ -67,8 +67,10 @@ and operation. Without that word the original guards hold.
 For `work.stop`, `work.close` and `work.reopen` only, the lead may also cite the owner's words
 delivered directly to the same work session in a Discord thread verified by the watch scope.
 The relay records the unedited text on the first direct hand-off. The matching inbox receipt
-must show delivery and match the delivered envelope. The usual seven-day retention and
-per-session receipt cap apply. Neither a channel named as a thread nor a category assignment
+must show delivery and match the delivered envelope. Rolling back a failed fresh launch
+retires pending messages and their authority, even if the key or thread is reused. The usual
+seven-day retention from confirmation and per-session receipt cap apply.
+Neither a channel named as a thread nor a category assignment
 qualifies. This grants no authority to the work session.
 
 - Close accepts the owner's decision despite unsent work or failing completion checks, and records

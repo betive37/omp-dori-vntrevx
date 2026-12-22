@@ -135,13 +135,112 @@ fn citation(db: &Connection, id: i64, source: Source, same: bool, input: &mut Va
 }
 
 #[tokio::test]
+async fn thread_owner_failed_fresh_launch_retires_pending_and_in_flight_requests() {
+    use crate::store::relay::{OwnerWords, RelayDone, RelayWrite};
+
+    for thread in ["discord:other", "discord:room"] {
+        let (store, _writer, dir) = crate::store::tests::open_temp("thread-rollback");
+        let (lanes, mut rec) = tests::registration_lane(store.clone(), &dir).await;
+        let (_, rev) = lanes.load(&rec.key).await.unwrap();
+        rec.thread = Some("discord:room".into());
+        rec.state = State::Starting;
+        rec.handle = None;
+        rec.session_id = None;
+        let rev = lanes.save(&rec, Some(rev), None).await.unwrap();
+        let original = rec.run_id.clone();
+        let route = |seq: i64| RelayWrite::Handed {
+            relay: "discord".into(),
+            room: "room".into(),
+            message: seq.to_string(),
+            seq,
+            target: "registration".into(),
+            request_id: format!("discord:room:{seq}"),
+            digest: "d".into(),
+            words: Some(OwnerWords::Thread {
+                text: "stop".into(),
+                run_id: original.clone(),
+            }),
+        };
+        let message = |seq: i64| Message {
+            sender: "owner".into(),
+            text: "stop".into(),
+            urgent: true,
+            owner: true,
+            identity: None,
+            request_id: Some(format!("discord:room:{seq}")),
+        };
+        // The first message is in the mailbox. The second is durably routed but
+        // has not reached it. A third has only selected its destination.
+        for seq in [1, 2] {
+            assert_eq!(store.relay(route(seq)).await.unwrap(), RelayDone::Done);
+        }
+        let pending = lanes.hand_off(&rec.key, message(1)).await.unwrap();
+        assert_eq!(pending.state, ReceiptState::Waiting);
+        let result = lanes
+            .start_failed(
+                rec.clone(),
+                rev,
+                &startup::Ownership::FreshAttempt,
+                crate::host::StartError::Refused("launch refused".into()),
+                &mut replies::Reply::default(),
+            )
+            .await;
+        assert!(result.contains("unused allocation rolled back"), "{result}");
+        rec.run_id = "replacement".into();
+        rec.thread = Some(thread.into());
+        lanes
+            .save(&rec, None, Some("new work".into()))
+            .await
+            .unwrap();
+
+        let old = lanes.receipt(&rec.key, "discord:room:1").await.unwrap();
+        assert_eq!(old.state, ReceiptState::Failed);
+        assert!(lanes.hand_off(&rec.key, message(2)).await.is_err());
+        assert_eq!(store.relay(route(3)).await.unwrap(), RelayDone::ThreadMoved);
+        store
+            .read(|r| {
+                assert_eq!(r.inbox_open("registration")?, []);
+                for id in ["1", "2", "3"] {
+                    let h = r.handoff("discord", "room", id)?.unwrap();
+                    assert_eq!(h.state, "failed");
+                    assert_eq!(
+                        r.thread_owner_word("discord", "room", id, "registration")?,
+                        None
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // A late confirmation of the old request cannot restore its authority,
+        // even if both the key and the room now match again.
+        let db = Connection::open(dir.join("cataly.db")).unwrap();
+        db.execute_batch(
+            "UPDATE inbox SET state='delivered';
+             UPDATE handoffs SET state='delivered' WHERE message='1';",
+        )
+        .unwrap();
+        let input = json!({"op":"stop", "key":rec.key, "message":"discord:room/1"});
+        assert_eq!(
+            observed(lanes.call(Caller::Lead, &input).await),
+            Effect::Refused
+        );
+    }
+}
+
+#[tokio::test]
 async fn thread_owner_dispatch_table() {
     use Source::*;
     use State::*;
     let (store, _writer, dir) = crate::store::tests::open_temp("thread-owner-table");
     let (mut lanes, mut rec) = tests::registration_lane(store, &dir).await;
-    Arc::get_mut(&mut lanes).unwrap().env.events =
-        Arc::new(|event| assert_eq!(event.kind, EventKind::WorkEnded));
+    rec.thread = Some("discord:room".into());
+    let env = &mut Arc::get_mut(&mut lanes).unwrap().env;
+    env.events = Arc::new(|event| assert_eq!(event.kind, EventKind::WorkEnded));
+    env.threads = Arc::new(crate::relay::discord::threads::DiscordThreads::new(
+        env.config.clone(),
+        Arc::new(|_| Err("Discord is not configured".into())),
+    ));
     rec.checks = vec![checks::Signal::Owner {
         text: "confirm".into(),
     }];
@@ -183,7 +282,7 @@ async fn thread_owner_dispatch_table() {
             lesson: None,
             quiescence: crate::host::startup::Cleanup::default(),
         });
-        db.execute("UPDATE lanes SET state=?1, record=?2, outcome=NULL, closed_ms=NULL WHERE key='registration'", params![state.name(), serde_json::to_string(&rec).unwrap()]).unwrap();
+        db.execute("UPDATE lanes SET state=?1, record=?2, thread=?3, outcome=NULL, closed_ms=NULL WHERE key='registration'", params![state.name(), serde_json::to_string(&rec).unwrap(), rec.thread]).unwrap();
         let mut input = json!({"op":op,"key":rec.key});
         citation(&db, i64::try_from(n).unwrap(), source, same, &mut input);
         let want = expected(&caller, source, same, op, &rec);
