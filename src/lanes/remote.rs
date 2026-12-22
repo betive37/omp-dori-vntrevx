@@ -946,7 +946,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_worker_close_releases_only_the_matching_attempt() {
+        use crate::host::lead::ownership::{Ownership, held_on};
+
+        let (store, _writer, dir) = crate::store::tests::open_temp("worker-close-match");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let lanes = test_lanes(
+            store.clone(),
+            &dir,
+            Arc::clone(&events),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let mut case = build_case(
+            &dir,
+            0,
+            Some("box"),
+            Some("0123456789abcdef0123456789abcdef"),
+            IntentCase::LostCloseIntent,
+            Some(Cleanup::Unknown),
+        );
+        lanes
+            .save(&case.initial, None, Some("opened".into()))
+            .await
+            .unwrap();
+        let handle = case.initial.handle.as_deref().unwrap();
+        let session = case.initial.session_id.as_deref();
+        let owner = Ownership::prepare(&dir, handle).unwrap();
+        let other = Ownership::prepare(&dir, "other-attempt").unwrap();
+        other.identify(session, Some("box")).unwrap();
+        drop(other);
+
+        owner.identify(session, Some("other")).unwrap();
+        lanes
+            .finish_worker_close_with(&case.key, "box", async |_| Ok(Some(Cleanup::WorkerReaped)))
+            .await;
+        assert_eq!(held_on(&dir, "other").unwrap(), 1);
+        assert_eq!(held_on(&dir, "box").unwrap(), 1);
+        assert!(lanes.load(&case.key).await.unwrap().0.open());
+
+        owner.identify(session, Some("box")).unwrap();
+        drop(owner);
+        assert_eq!(held_on(&dir, "box").unwrap(), 2);
+        lanes.finish_worker_close(&case.key, "box").await;
+        case.expected_outcome = Some("completed");
+        assert_case_outcome(&lanes, &store, &events, &case).await;
+        assert_eq!(held_on(&dir, "box").unwrap(), 1);
+        assert_eq!(
+            crate::host::lead::ownership::reconcile(&dir, "other-attempt")
+                .await
+                .unwrap(),
+            Cleanup::Unknown
+        );
+    }
+
+    #[tokio::test]
     async fn pending_worker_close_reuses_its_exit_proof_after_the_link_drops() {
+        use crate::host::lead::ownership::{Ownership, held_on, recorded};
+
         let (store, _writer, dir) = crate::store::tests::open_temp("worker-close-proof");
         let events = Arc::new(Mutex::new(Vec::new()));
         let starts = Arc::new(AtomicUsize::new(0));
@@ -973,6 +1029,13 @@ mod tests {
                 .await
                 .unwrap();
             case.expected_outcome = Some(outcome);
+            let handle = case.initial.handle.as_deref().unwrap();
+            let owner = Ownership::prepare(&dir, handle).unwrap();
+            // A fresh attempt or one whose conversation switched since startup.
+            let session = (idx == 1).then_some("previous-session");
+            owner.identify(session, Some("box")).unwrap();
+            drop(owner);
+            assert_eq!(held_on(&dir, "box").unwrap(), 1);
             // The reconnect's lookup proves the exit; the link then drops: this process has no
             // worker table, so any further lookup for `box` is unknown and would hold the close.
             let lookups = AtomicUsize::new(0);
@@ -986,6 +1049,8 @@ mod tests {
             assert_case_outcome(&lanes, &store, &events, &case).await;
             let (saved, _) = lanes.load(&case.key).await.unwrap();
             assert_eq!(saved.startup_cleanup, Some(Cleanup::WorkerReaped));
+            assert!(recorded(&dir, handle).unwrap());
+            assert_eq!(held_on(&dir, "box").unwrap(), 0);
         }
         assert_eq!(starts.load(Ordering::SeqCst), 0);
     }

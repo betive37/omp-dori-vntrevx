@@ -639,6 +639,18 @@ impl<R: Runtime> Lanes<R> {
             rec.intent = Some(intent.clone());
             rev = self.save(&rec, Some(rev), None).await?;
         }
+        // The lane now retains the proof across retries. Its journal survives even a completed
+        // close, so release the worker update hold before advancing past a recoverable intent.
+        if rec.empty_workspace.is_some()
+            && let (Some(worker), Some(handle)) = (&rec.worker, &rec.handle)
+        {
+            crate::host::lead::ownership::record_worker_exit(
+                &self.env.state_dir,
+                handle,
+                worker,
+                intent.quiescence,
+            )?;
+        }
         if intent.step == "gone" {
             let spend = self.read_spend(&rec);
             intent.receipt.push(match &spend {

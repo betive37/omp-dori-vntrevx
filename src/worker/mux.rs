@@ -221,14 +221,19 @@ impl Shared {
         self.sending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Queues a frame of channel `id`; `false` once its exit acknowledgement was queued or the
-    /// stream ended. [`Mux::exit`] ends the channel under the same lock, so nothing follows it.
+    /// Queues a frame of channel `id`; `false` after a close, exit acknowledgement or stream end.
+    /// [`Mux::exit`] ends the channel under the same lock, so no pump frame follows it.
     async fn queue(&self, id: u32, kind: Kind, payload: Vec<u8>) -> bool {
         let Ok(slot) = self.out.reserve().await else {
             return false;
         };
-        let sending = self.sending();
-        let open = sending.contains_key(&id);
+        let mut sending = self.sending();
+        let open = if kind == Kind::Close {
+            // A dropped bridge can still have a sender waiting for a queue slot.
+            sending.remove(&id).is_some()
+        } else {
+            sending.contains_key(&id)
+        };
         if open {
             slot.send(Frame::new(id, kind, payload));
         }
@@ -292,7 +297,7 @@ impl Mux {
             sending: Mutex::new(HashMap::new()),
         });
         let mux = Self { shared };
-        let control = mux.attach(CONTROL);
+        let control = mux.attach(CONTROL, false);
         crate::sys::spawn_detached(writer(write, out_rx, Arc::clone(&mux.shared), timing.ping));
         crate::sys::spawn_detached(reader(read, Arc::clone(&mux.shared), timing.silent));
         (mux, control, accept_rx)
@@ -305,7 +310,9 @@ impl Mux {
         }
         let id = self.shared.next.fetch_add(1, Ordering::Relaxed);
         let payload = serde_json::to_vec(header).map_err(|e| e.to_string())?;
-        let stream = self.attach(id);
+        // Only the worker's OMP output has a bounded drain in `finish` before its exit.
+        let drain_output = header.get("kind").and_then(Value::as_str) == Some("spawn");
+        let stream = self.attach(id, drain_output);
         self.shared
             .out
             .send(Frame::new(id, Kind::Open, payload))
@@ -390,7 +397,7 @@ impl Mux {
     }
 
     /// Registers channel `id` and starts its two pumps; returns the user's end.
-    fn attach(&self, id: u32) -> DuplexStream {
+    fn attach(&self, id: u32, drain_output: bool) -> DuplexStream {
         let (user, far) = tokio::io::duplex(CHUNK);
         let (far_read, far_write) = tokio::io::split(far);
         let (inbound, inbound_rx) = mpsc::unbounded_channel();
@@ -416,6 +423,7 @@ impl Mux {
                 far_write,
                 (Arc::clone(&shared), unread),
                 Arc::clone(&ends),
+                drain_output,
             );
             let sending = async {
                 send(id, far_read, Arc::clone(&shared), credit, ends).await;
@@ -442,15 +450,17 @@ async fn deliver(
     mut far: tokio::io::WriteHalf<DuplexStream>,
     (shared, unread): (Arc<Shared>, Arc<AtomicU32>),
     ends: Arc<AtomicU8>,
+    drain_output: bool,
 ) {
     while let Some(item) = inbound.recv().await {
         match item {
             Inbound::Data(bytes) => {
                 let n = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-                if far.write_all(&bytes).await.is_err() && ends.load(Ordering::Acquire) > 0 {
-                    // The user dropped its end: the other side stops sending. While the user's own
-                    // last bytes still wait to be sent, a close would cut them off: input is
-                    // discarded instead.
+                if far.write_all(&bytes).await.is_err()
+                    && (!drain_output || ends.load(Ordering::Acquire) > 0)
+                {
+                    // A bridge must cancel even when its sender cannot get credit. Only discard
+                    // late input while a spawned OMP's final output can still drain.
                     shared.queue(id, Kind::Close, Vec::new()).await;
                     shared.forget(id);
                     return;
@@ -580,7 +590,7 @@ async fn dispatch(shared: &Arc<Shared>, frame: Frame) -> bool {
             let mux = Mux {
                 shared: Arc::clone(shared),
             };
-            let stream = mux.attach(channel);
+            let stream = mux.attach(channel, false);
             let (exit_tx, exit) = oneshot::channel();
             {
                 // Channels whose user dropped the receiver (a bridge) never hold a slot for long.
@@ -918,7 +928,7 @@ mod tests {
         cases.extend(cases.clone().into_iter().rev());
         tokio::time::timeout(Duration::from_secs(20), async {
             for case in cases {
-                let (id, mut opened) = mux.open(&json!({})).await.unwrap();
+                let (id, mut opened) = mux.open(&json!({ "kind": "spawn" })).await.unwrap();
                 opened.write_all(b"last").await.unwrap();
                 opened.shutdown().await.unwrap();
                 let user = matches!(case, LateInput::Buffered).then_some(opened);
@@ -961,6 +971,52 @@ mod tests {
         .unwrap();
     }
 
+    /// Neither end of a bridge has an OMP drain deadline. Once delivery fails, it must cancel
+    /// the peer without waiting for more outbound credit or granting credit for dropped input.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_bridge_closes_even_when_out_of_credit() {
+        for accepting in [false, true] {
+            let (a, mut peer) = tokio::io::duplex(2 * CREDIT as usize);
+            let (read, write) = tokio::io::split(a);
+            let (mux, _control, mut accepted) = Mux::start(read, write, Timing::STANDARD);
+            let header = json!({ "kind": "bridge" });
+            let (id, mut stream) = if accepting {
+                let mut bytes = Vec::new();
+                let open = Frame::new(1, Kind::Open, serde_json::to_vec(&header).unwrap());
+                encode(&open, &mut bytes).unwrap();
+                peer.write_all(&bytes).await.unwrap();
+                let got = accepted.recv().await.unwrap();
+                (got.channel, got.stream)
+            } else {
+                let opened = mux.open(&header).await.unwrap();
+                let frame = read_frame(&mut peer).await.unwrap().unwrap();
+                assert_eq!(frame.kind, Kind::Open);
+                opened
+            };
+            stream
+                .write_all(&vec![7; CREDIT as usize + CHUNK])
+                .await
+                .unwrap();
+            drop(stream);
+            let mut sent = 0;
+            while sent < CREDIT as usize {
+                let frame = read_frame(&mut peer).await.unwrap().unwrap();
+                assert_eq!((frame.channel, frame.kind), (id, Kind::Data));
+                sent += frame.payload.len();
+            }
+            assert_eq!(sent, CREDIT as usize);
+            let mut bytes = Vec::new();
+            encode(&Frame::new(id, Kind::Data, vec![1]), &mut bytes).unwrap();
+            peer.write_all(&bytes).await.unwrap();
+            assert_eq!(
+                read_frame(&mut peer).await.unwrap().unwrap(),
+                Frame::new(id, Kind::Close, Vec::new())
+            );
+            assert!(send_data(&mut peer, id, 1).await.is_empty());
+            assert!(!mux.is_closed());
+        }
+    }
+
     /// Input that meets a user which left while its last bytes wait for credit does not cut them
     /// off: they follow once credit comes back.
     #[tokio::test]
@@ -970,7 +1026,7 @@ mod tests {
         let (mux, _control, _) = Mux::start(read, write, Timing::STANDARD);
         let total = CREDIT as usize + CHUNK;
         tokio::time::timeout(Duration::from_secs(10), async {
-            let (id, mut opened) = mux.open(&json!({})).await.unwrap();
+            let (id, mut opened) = mux.open(&json!({ "kind": "spawn" })).await.unwrap();
             opened.write_all(&vec![7; total]).await.unwrap();
             drop(opened);
             let mut frames = send_data(&mut peer, id, 1).await;
