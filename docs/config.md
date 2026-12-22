@@ -37,6 +37,16 @@ The ops panel and `cataly status [area]` show the same state. Areas are `hub` (t
 `chat`, `work`, `discord`, `telegram`, `slack`, `voice`, `jobs`, `workers`, and `stats`.
 Use `cataly status work [key] --all` to include closed sessions, and `--json` for structured data.
 `cataly health` diagnoses problems; `cataly status --install` checks the installation.
+With Discord intake configured, `cataly status` shows its health separately from the hub.
+`cataly status discord` shows the live channel count, queue and last error. A connected
+Gateway alone does not mean messages are being handled. If no watched channel is readable,
+check that `channels` lists the channels themselves, not their category IDs, and that the
+bot has View Channel and Read Message History. Forums and media channels need `follow_threads`.
+Cataly retries inaccessible channels automatically, also on reconnect, even without scheduled
+jobs. Run `cataly config reload` to recheck immediately, even if the file did not change.
+Continuously watched channels keep their queued messages and read positions. When you add a
+channel, catch-up includes messages in its active threads from the change onward, not requests
+sent while you had deliberately stopped watching it.
 A work session's line also shows its todo progress and how full its context window is, as OMP last
 reported them (`progress` in `--json`); `cataly status chat` shows the same for Cataly's session.
 The Ops panel and its work-session list show the same TODO counts and context percentage when
@@ -129,6 +139,8 @@ left out. A token replaced in its file stays masked until the hub restarts.
   starts a new schedule. An invalid file is refused, the previous configuration stays in force, a
   `config.invalid` event is sent, and the `config` health check warns until a valid file is applied
   (then `config.valid`).
+  The `jobs` count is the number of configured scheduled jobs, not message handlers.
+  `jobs=0` is valid and does not disable Discord.
 - The hub reads the file when it starts. Editing the file does nothing until a reload or restart.
 
 ### `cataly setup`
@@ -434,6 +446,28 @@ an OMP process, including a resumed session. Existing sessions keep their loaded
 The switch does not change independently installed OMP extensions, and look-only work sessions do
 not load managed Superkit. Loading the package does not activate `/super` or `/superstack`.
 
+#### Duplicate Superkit installations
+
+Use one Superkit installation per hosted OMP session. When OMP discovers a standalone copy and
+Cataly also loads its managed copy, the two copies can add conflicting Superstack instructions to
+the same model request. The request may contain `The packaged Superstack skill is not admitted by
+native OMP` alongside the normal Superstack instructions.
+
+- **Keep the standalone copy.** Have the Cataly owner send `/superkit off`. OMP continues to load
+  the standalone copy. The lead can select a `workflow` in `work.open` or `work.send` only while
+  managed Superkit is on.
+- **Keep the Cataly-managed copy.** Keep `/superkit on` and disable the standalone copy in the
+  OMP environment where Cataly starts sessions. Run `omp plugin list` and use the identifier it
+  shows. For example, if the plugin is listed as `omp-superkit`, run `omp plugin disable omp-superkit`.
+  For a marketplace install, use the full plugin ID and match the installation scope with
+  `--scope user` or `--scope project`. This also affects new standalone OMP sessions in that scope,
+  including terminal sessions. If OMP loads the copy outside the plugin manager, disable it where
+  you configured it.
+
+Start a new Cataly session to pick up the change.
+
+#### Managed workflows
+
 With Superkit on, the lead can select a workflow for authorized work in a compatible headless lane.
 Examples include `super-plan` for a plan and `super-research` for an investigation that needs
 independent sources. You do not have to type either command. The lead uses the `workflow` field of
@@ -579,6 +613,14 @@ Starting and resuming Cataly. These limits are fixed, not settings:
   replayed into a different conversation. A pinned conversation is never replaced automatically.
 - After a fresh start you asked for fails, the old conversation stays recorded and held until you
   choose `cataly chat start --fresh` (try fresh again) or `cataly chat start` (resume the old one).
+- After a provider refusal or content filter, Discord offers **새 세션으로 재시작**
+  (Restart in a new session) for a headless chat. Only the owner can start a new conversation
+  this way, and only while the original chat is idle and not pinned with `session_id`.
+  Without buttons, run `cataly chat stop` and then `cataly chat start --fresh` locally.
+  The notice expires when the chat moves on, stops or is replaced, or the hub restarts.
+  The old file stays on disk. **Earlier requests are not sent again.** A tool may have
+  already done the work or posted an answer. Check first and send only what remains as a
+  new message in the appropriate room.
 - Messages wait, untouched, until the conversation is confirmed, and then go once. A message
   written to Cataly just before its OMP stopped is looked up in the whole conversation file.
   It is written again, once at most and under its original ID, only when the complete file proves
@@ -1195,6 +1237,7 @@ Each check reports `ok`, `info` or `warn`, and a warning names its fix:
 | `omp` | the OMP found cannot host sessions | install OMP 19.1.1 or newer, or set `[omp] path` |
 | `bridge` | OMP's extension folder does not link this version's bridge | `cataly status --install` |
 | `discord.token`, `telegram.token`, `slack.token` | a messenger is configured but its token file is missing, empty or not owner-only | put the token in that file, mode `600` |
+| `discord.intake` | intake stopped, no readable watched channels remain, or a message has waited in the arrival queue or the handling round has not finished for two minutes | `cataly status discord`; check channel permissions and held rooms. The hub logs a warning even without a `health` job. |
 | Cataly (`lead` is the unchanged check ID for `ignore` and machine-readable output) | a messenger is configured but there is no `[cataly]`: messages wait with nobody to answer | `cataly setup --model provider/id`, then `cataly config reload` |
 | `job.<name>` | a scheduled job has had no good tick for twice its cadence | `cataly status jobs` and the hub log |
 | `file.<path>` | a file watched by a `health` job is missing or older than its limit | check the path in the health job |
