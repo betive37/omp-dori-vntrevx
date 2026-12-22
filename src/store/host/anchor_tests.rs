@@ -436,31 +436,8 @@ fn history(db: &mut Connection, rows: &[(&str, &str, &str, &str, &str)]) {
 /// Remove the later columns and indexes to reproduce that old schema faithfully.
 fn upgrade(db: &mut Connection, name: &str) {
     migrate_history(db);
-    db.execute_batch(
-        "ALTER TABLE outbox_parts DROP COLUMN files; DROP INDEX lanes_handle; \
-         DROP INDEX lanes_session; DROP INDEX event_deliveries_retry; DROP INDEX arrival_queue_relay_bytes; \
-         DROP INDEX event_deliveries_open; \
-         CREATE INDEX event_deliveries_open ON event_deliveries (state) WHERE state IN ('waiting', 'attempting'); \
-         ALTER TABLE outbox_parts DROP COLUMN retry_done; \
-         ALTER TABLE outbox_parts DROP COLUMN attempted_ms; \
-         ALTER TABLE event_deliveries DROP COLUMN retry_done; \
-         ALTER TABLE event_deliveries DROP COLUMN attempted_ms; DROP TABLE restart_follow_ups; \
-         ALTER TABLE owed_replies DROP COLUMN original_owner_sent_ms; \
-         ALTER TABLE owed_replies DROP COLUMN superkit_text; \
-         DROP TRIGGER outbox_posted_part; DROP TRIGGER binding_forgets_posted_parts; \
-         DROP TRIGGER binding_forgets_promise_notices; \
-         DROP TABLE posted_parts; DROP TABLE promise_notices; \
-         ALTER TABLE outbox_parts DROP COLUMN newline_after; \
-         DROP TABLE model_changes; \
-         DROP TRIGGER events_output_insert; DROP TRIGGER events_output_update; \
-         DROP TRIGGER runs_output_insert; DROP TRIGGER runs_output_update; \
-         DROP INDEX events_body_path; DROP INDEX kept_runs_stdout; DROP INDEX kept_runs_stderr; \
-         DROP TABLE output_cleanup; \
-         DROP TRIGGER lane_forgets_owner_handoffs; \
-         ALTER TABLE handoffs DROP COLUMN thread_owner_text; \
-         PRAGMA user_version = 12",
-    )
-    .unwrap();
+    db.execute_batch(include_str!("../../../tests/support/schema_v12.sql"))
+        .unwrap();
     let backups = crate::sys::fs::tests::scratch(name);
     crate::store::schema::migrate(db, &backups).unwrap();
 }

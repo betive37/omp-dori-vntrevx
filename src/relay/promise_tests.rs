@@ -2,6 +2,9 @@ use super::parse::{candidates, cues, read, stops};
 use super::*;
 use crate::sys::fs::tests::Scratch;
 
+#[path = "promise/work_tests.rs"]
+mod work;
+
 const MIN: i64 = 60_000;
 const HOUR: i64 = 60 * MIN;
 
@@ -500,6 +503,10 @@ async fn kept(store: &Store) -> Vec<Kept> {
 }
 
 async fn post(store: &Store, source: &str, to: &str, text: &str, confirm: bool) {
+    post_parts(store, source, to, &[text], confirm).await;
+}
+
+async fn post_parts(store: &Store, source: &str, to: &str, text: &[&str], confirm: bool) {
     let message = source.split('~').next().unwrap();
     store
         .relay(RelayWrite::Handed {
@@ -520,20 +527,27 @@ async fn post(store: &Store, source: &str, to: &str, text: &str, confirm: bool) 
             relay: "discord".into(),
             room: "channel".into(),
             source: source.into(),
-            parts: vec![(format!("n{source}"), text.into(), false)],
+            parts: text
+                .iter()
+                .enumerate()
+                .map(|(i, part)| (format!("n{source}-{i}"), (*part).into(), false))
+                .collect(),
             to: Some(to.into()),
             files: None,
         })
         .await
         .unwrap();
-    if confirm {
+    if !confirm {
+        return;
+    }
+    for idx in 0..text.len() {
         store
             .relay(RelayWrite::PartDone {
                 relay: "discord".into(),
                 room: "channel".into(),
                 source: source.into(),
-                idx: 0,
-                remote: "m".into(),
+                idx: i64::try_from(idx).unwrap(),
+                remote: format!("m{idx}"),
                 linked: true,
             })
             .await
@@ -854,7 +868,7 @@ async fn end_records_a_barrier_even_before_any_watch_exists() {
 }
 
 #[tokio::test]
-async fn a_work_report_starts_the_grace_window_for_the_actual_thread() {
+async fn a_work_report_wakes_at_the_first_check_for_the_actual_thread() {
     let (store, jobs, dir, _stop) = held("promise-work-report");
     let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
     db.execute(
@@ -875,7 +889,7 @@ async fn a_work_report_starts_the_grace_window_for_the_actual_thread() {
     drain(&store).await;
     let watches = kept(&store).await;
     assert!(
-        matches!(&watches[..], [watch] if matches!(watch.watch, Schedule::When { .. })),
+        watches.iter().filter_map(Kept::work_key).eq(["w1"]),
         "{watches:?}"
     );
     let report = watches[0].anchor.at_ms + 30 * MIN;
@@ -887,9 +901,7 @@ async fn a_work_report_starts_the_grace_window_for_the_actual_thread() {
         [report],
     )
     .unwrap();
-    check(&store, &jobs, report + GRACE_MS - 1).await.unwrap();
-    assert_eq!(due_events(&store).await.len(), 0);
-    check(&store, &jobs, report + GRACE_MS).await.unwrap();
+    check(&store, &jobs, report).await.unwrap();
     let events = due_events(&store).await;
     assert_eq!(events.len(), 1);
     assert!(events[0].text.contains("work.report"), "{}", events[0].text);

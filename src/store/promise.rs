@@ -23,6 +23,23 @@ pub(crate) struct PostedPart {
     pub(crate) text: Option<String>,
 }
 
+/// A key can be reopened. A follow-up belongs to the run seen at binding, not its replacement.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct WorkRun {
+    pub(crate) opened_ms: i64,
+    pub(crate) run_id: Option<String>,
+}
+
+fn work_lane(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, WorkRun)> {
+    Ok((
+        row.get(0)?,
+        WorkRun {
+            opened_ms: row.get(1)?,
+            run_id: row.get(2)?,
+        },
+    ))
+}
+
 /// A queued notice that new promises are watched, to post where the promising answer went. Its ID
 /// is the answer's anchor receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +56,12 @@ const SAME_ANSWER: &str = "g.relay = p.relay AND g.room = p.room AND g.source = 
 /// An answer is read once no part of its turn still waits to be posted, wherever it goes.
 const TURN_POSTED: &str = "NOT EXISTS (SELECT 1 FROM outbox_parts o WHERE o.relay = p.relay \
      AND o.room = p.room AND o.source = p.source AND o.turn = p.turn AND o.state = 'pending')";
+
+/// A later receipt in the promised destination from another, fully confirmed turn.
+const LATER_TURN: &str = "p.relay = ?1 AND p.destination = ?2 AND p.id > ?3 \
+    AND (?4 IS NULL OR p.at_ms >= ?4) AND NOT (p.room = ?5 AND p.source = ?6 AND p.turn = ?7) \
+    AND NOT EXISTS (SELECT 1 FROM outbox_parts o WHERE o.relay = p.relay AND o.room = p.room \
+        AND o.source = p.source AND o.turn = p.turn AND o.state <> 'confirmed')";
 
 #[cfg(test)]
 pub(super) fn mark_read(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<()> {
@@ -291,6 +314,99 @@ impl Reads {
             .collect()
     }
 
+    /// Probe only the keys in the answer, including lanes closed while it awaited inspection.
+    pub(crate) fn named_lanes(
+        &self,
+        words: &[impl Serialize],
+        since: i64,
+        until: i64,
+    ) -> rusqlite::Result<Vec<(String, WorkRun)>> {
+        let words = serde_json::to_string(words)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        self.0
+            .prepare_cached(
+                "SELECT key, opened_ms, json_extract(record, '$.run_id') FROM lanes \
+                 WHERE key IN (SELECT value FROM json_each(?1)) AND opened_ms < ?3 \
+                 AND (state <> 'closed' OR closed_ms >= ?2) ORDER BY key",
+            )?
+            .query_map(params![words, since, until], work_lane)?
+            .collect()
+    }
+
+    /// Probe the indexed owner request first. Only an as-yet unlinked promise may fall back
+    /// to the most recent work in its thread; a different occupant is not a sibling.
+    pub(crate) fn inferred_lanes(
+        &self,
+        origin: &str,
+        thread: Option<&str>,
+        since: i64,
+        until: i64,
+    ) -> rusqlite::Result<Vec<(String, WorkRun)>> {
+        let mut lanes = self
+            .0
+            .prepare_cached(
+                "SELECT key, opened_ms, json_extract(record, '$.run_id') FROM lanes \
+                 WHERE json_valid(record) AND json_extract(record, '$.origin') = ?1 \
+                 AND opened_ms < ?3 AND (state <> 'closed' OR closed_ms >= ?2) \
+                 ORDER BY opened_ms DESC, key",
+            )?
+            .query_map(params![origin, since, until], work_lane)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if lanes.is_empty()
+            && let Some(thread) = thread
+            && let Some(lane) = self
+                .0
+                .prepare_cached(
+                    "SELECT key, opened_ms, json_extract(record, '$.run_id') FROM lanes \
+                     WHERE thread = ?1 AND opened_ms < ?3 AND (state <> 'closed' OR closed_ms >= ?2) \
+                     ORDER BY opened_ms DESC, key LIMIT 1",
+                )?
+                .query_row(params![thread, since, until], work_lane)
+                .optional()?
+        {
+            lanes.push(lane);
+        }
+        Ok(lanes)
+    }
+
+    /// Unlike room-wide repeats, a one-off promise needs an answer to the same owner message.
+    /// Inspect complete turns: a newer unrelated post must not hide a real answer, and a lane
+    /// named in one part may make another part ambiguous.
+    pub(crate) fn followed_answer(
+        &self,
+        anchor: &PostedPart,
+        since_ms: Option<i64>,
+        accepts: impl Fn(&str, &str) -> rusqlite::Result<bool>,
+    ) -> rusqlite::Result<bool> {
+        let mut stmt = self.0.prepare_cached(&format!(
+            "WITH later AS (SELECT DISTINCT p.source, p.turn FROM posted_parts p \
+                 WHERE {LATER_TURN} AND p.room = ?5 AND p.message = ?8) \
+             SELECT l.source, group_concat(a.text, ' ') FROM later l JOIN outbox_parts a \
+             ON a.relay = ?1 AND a.room = ?5 AND a.source = l.source AND a.turn = l.turn \
+             AND a.destination = ?2 GROUP BY l.source, l.turn"
+        ))?;
+        let mut rows = stmt.query(params![
+            anchor.relay,
+            anchor.destination,
+            anchor.id,
+            since_ms,
+            anchor.room,
+            anchor.source,
+            anchor.turn,
+            anchor.message
+        ])?;
+        while let Some(row) = rows.next()? {
+            let source = row.get_ref(0)?.as_str()?;
+            if accepts(
+                source.strip_prefix(&anchor.message).unwrap_or(source),
+                row.get_ref(1)?.as_str()?,
+            )? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Newest later receipt in the same actual room from a different, fully confirmed turn.
     pub(crate) fn followed_post(
         &self,
@@ -299,15 +415,9 @@ impl Reads {
         since_ms: Option<i64>,
     ) -> rusqlite::Result<Option<(i64, i64)>> {
         self.0
-            .prepare_cached(
-                "SELECT id, at_ms FROM posted_parts p WHERE relay = ?1 AND destination = ?2 \
-                 AND id > ?3 AND (?4 IS NULL OR at_ms >= ?4) \
-                 AND NOT (room = ?5 AND source = ?6 AND turn = ?7) \
-                 AND NOT EXISTS (SELECT 1 FROM outbox_parts o WHERE o.relay = p.relay \
-                     AND o.room = p.room AND o.source = p.source AND o.turn = p.turn \
-                     AND o.state <> 'confirmed') \
-                 ORDER BY id DESC LIMIT 1",
-            )?
+            .prepare_cached(&format!(
+                "SELECT id, at_ms FROM posted_parts p WHERE {LATER_TURN} ORDER BY id DESC LIMIT 1"
+            ))?
             .query_row(
                 params![
                     anchor.relay,

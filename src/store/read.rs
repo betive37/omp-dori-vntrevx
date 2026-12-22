@@ -387,28 +387,44 @@ impl Reads {
             .optional()
     }
 
-    /// The first report, submission or end of the named work session since the promise.
+    /// Reports name their run. Lifecycle notices name only the key, so stop at a reopen
+    /// and never treat the replacement's close as the end of the promised run.
     pub(crate) fn work_end_after(
         &self,
         key: &str,
-        since_ms: i64,
+        run: Option<&super::promise::WorkRun>,
+        since: i64,
+        until: i64,
     ) -> rusqlite::Result<Option<(i64, String)>> {
         use crate::jobs::event::EventKind;
         self.0
             .prepare_cached(
-                "SELECT at_ms, kind FROM ( \
-                 SELECT at_ms, kind FROM events WHERE subject = ?1 AND at_ms >= ?2 \
-                   AND kind IN (?3, ?4) AND NOT dry \
-                 UNION ALL \
-                 SELECT at_ms, 'work.report' FROM reports WHERE key = ?1 AND at_ms >= ?2 \
+                "WITH lane AS (SELECT opened_ms, closed_ms, json_extract(record, '$.run_id') AS run \
+                     FROM lanes WHERE key = ?1), \
+                 bounds AS (SELECT MAX(?2, COALESCE(?4, opened_ms)) AS start, \
+                     CASE WHEN ?4 IS NULL OR (opened_ms = ?4 AND run IS ?5) \
+                          THEN ?3 ELSE MIN(?3, opened_ms) END AS finish, \
+                     CASE WHEN ?4 IS NULL THEN run ELSE ?5 END AS promised FROM lane) \
+                 SELECT at_ms, kind FROM ( \
+                     SELECT at_ms, kind FROM bounds JOIN events ON subject = ?1 \
+                       AND at_ms >= start AND at_ms < finish AND kind IN (?6, ?7) AND NOT dry \
+                     UNION ALL \
+                     SELECT at_ms, 'work.report' FROM bounds JOIN reports ON key = ?1 \
+                       AND at_ms >= start AND at_ms < finish AND (promised IS NULL OR run_id = promised) \
+                     UNION ALL \
+                     SELECT closed_ms, 'work.closed' FROM lane, bounds \
+                       WHERE closed_ms >= start AND closed_ms < finish \
                  ) ORDER BY at_ms LIMIT 1",
             )?
             .query_row(
                 params![
                     key,
-                    since_ms,
+                    since,
+                    until,
+                    run.map(|r| r.opened_ms),
+                    run.and_then(|r| r.run_id.as_deref()),
                     EventKind::WorkSubmitted.name(),
-                    EventKind::WorkEnded.name()
+                    EventKind::WorkEnded.name(),
                 ],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
