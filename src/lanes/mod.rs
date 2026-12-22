@@ -863,7 +863,7 @@ impl<R: Runtime> Lanes<R> {
                 let key = key()?;
                 if caller != Caller::Owner {
                     let word = self
-                        .owner_word(input)
+                        .lifecycle_word(&caller, input, key)
                         .await?
                         .ok_or("stopping work requires the owner's message")?;
                     crate::hub::owner::once(&self.env.store, &word, &format!("work.stop:{key}"))
@@ -879,18 +879,17 @@ impl<R: Runtime> Lanes<R> {
                 )
             }
             "submit" => text(self.submit(key()?, None, p::EVIDENCE.text(input)).await?),
-            "close" => text(
-                self.close(
-                    key()?,
-                    p::NOTE.text(input).unwrap_or("closed by Cataly"),
-                    self.owner_word(input).await?,
-                )
-                .await?,
-            ),
-            "reopen" => text(
-                self.reopen(key()?, p::NOTE.text(input), self.owner_word(input).await?)
-                    .await?,
-            ),
+            "close" => {
+                let key = key()?;
+                let word = self.lifecycle_word(&caller, input, key).await?;
+                let note = p::NOTE.text(input).unwrap_or("closed by Cataly");
+                text(self.close(key, note, word).await?)
+            }
+            "reopen" => {
+                let key = key()?;
+                let word = self.lifecycle_word(&caller, input, key).await?;
+                text(self.reopen(key, p::NOTE.text(input), word).await?)
+            }
             "clean" => {
                 let word = self
                     .owner_word(input)
@@ -1089,14 +1088,20 @@ impl<R: Runtime> Lanes<R> {
         if !rec.open() || rec.handle.as_deref() != Some(handle) {
             return Err("no open work session holds this session".into());
         }
-        let file = if rec.worker.is_none() {
+        let file = if let Some(worker) = &rec.worker {
+            let link = crate::worker::link::registry()
+                .and_then(|workers| workers.live(worker))
+                .ok_or("worker disconnected during session switch")?;
+            if !link.path_is_absolute(file) {
+                return Err("the worker transcript path is not absolute".into());
+            }
+            crate::worker::remote_path(worker, file)
+        } else {
             crate::sys::fs::canonical_file(std::path::Path::new(file))
                 .map_err(|error| error.to_string())?
                 .into_os_string()
                 .into_string()
                 .map_err(|_| "session transcript path is not UTF-8")?
-        } else {
-            file.into()
         };
         rec.session_id = Some(session.into());
         rec.session_file = Some(file);
@@ -1295,6 +1300,22 @@ impl<R: Runtime> Lanes<R> {
             (false, "No command ran: built-in shell rule 0 refuses spending through omp usage reset. Only an owner-bound op can spend.".into())
         } else {
             (true, String::new())
+        }
+    }
+
+    /// Only the lead's stop, close and reopen may use a message delivered to this key.
+    async fn lifecycle_word(
+        &self,
+        caller: &Caller,
+        input: &Value,
+        key: &str,
+    ) -> Result<Option<crate::hub::owner::Word>, String> {
+        if *caller == Caller::Lead && p::MESSAGE.raw(input).is_some() {
+            crate::hub::owner::lifecycle_word(&self.env.store, input, key)
+                .await
+                .map(Some)
+        } else {
+            self.owner_word(input).await
         }
     }
 
@@ -1667,8 +1688,24 @@ impl<R: Runtime> Lanes<R> {
         self.row(key)
             .await?
             .map(|row| {
-                let rec = serde_json::from_str(&row.record)
+                let mut rec: Record = serde_json::from_str(&row.record)
                     .map_err(|e| format!("work session {key} record damaged: {e}"))?;
+                // Older Windows workers returned verbatim checkout names from stat. A bridge
+                // switch could also leave just the worker's native filename in the record.
+                if let Some(worker) = &rec.worker {
+                    for path in std::iter::once(&mut rec.cwd).chain(&mut rec.worktrees) {
+                        if path.starts_with(r"\\?\")
+                            && crate::sys::fs::windows_drive_path(path).is_some()
+                        {
+                            path.drain(..4);
+                        }
+                    }
+                    if let Some(file) = &mut rec.session_file
+                        && crate::sys::fs::windows_drive_path(file).is_some()
+                    {
+                        *file = crate::worker::remote_path(worker, file);
+                    }
+                }
                 Ok((rec, (row.opened_ms, row.revision)))
             })
             .transpose()
@@ -2515,6 +2552,19 @@ impl<R: Runtime> Lanes<R> {
         relay: &str,
         room: &str,
     ) -> Result<Option<Result<String, String>>, String> {
+        Ok(self
+            .thread_route(relay, room)
+            .await?
+            .map(|owner| owner.map(|(key, _)| key)))
+    }
+
+    /// Include the run identity so a fresh launch cannot replace the chosen recipient
+    /// between this read and the first durable hand-off.
+    pub(crate) async fn thread_route(
+        &self,
+        relay: &str,
+        room: &str,
+    ) -> Result<Option<Result<(String, String), String>>, String> {
         let thread = format!("{relay}:{room}");
         let mut owners = self
             .env
@@ -2527,7 +2577,11 @@ impl<R: Runtime> Lanes<R> {
             1 => owners.pop().map(Ok),
             _ => Some(Err(format!(
                 "work sessions {} all claim this thread",
-                owners.join(", ")
+                owners
+                    .iter()
+                    .map(|(key, _)| key.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ))),
         })
     }
@@ -2896,10 +2950,13 @@ struct OpenChecked {
 }
 
 #[cfg(test)]
+mod thread_owner_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    async fn registration_lane(
+    pub(super) async fn registration_lane(
         store: Store,
         dir: &Path,
     ) -> (Arc<Lanes<crate::host::headless::Headless>>, Record) {
@@ -2939,6 +2996,29 @@ mod tests {
         });
         lanes.save(&rec, None, Some("opened".into())).await.unwrap();
         (lanes, rec)
+    }
+
+    #[tokio::test]
+    async fn old_windows_worker_records_reopen_with_the_same_checkout_and_remote_file() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("worker-record");
+        let (lanes, mut rec) = registration_lane(store, &dir).await;
+        let (_, rev) = lanes.load(&rec.key).await.unwrap();
+        rec.worker = Some("box".into());
+        rec.cwd = r"\\?\C:\worker\lanes\fix".into();
+        rec.worktrees.push(rec.cwd.clone());
+        rec.session_file = Some(r"C:\worker\sessions\fix\live.jsonl".into());
+        lanes.save(&rec, Some(rev), None).await.unwrap();
+        let (saved, _) = lanes.load(&rec.key).await.unwrap();
+        assert_eq!(saved.cwd, r"C:\worker\lanes\fix");
+        assert_eq!(saved.worktrees, [r"C:\worker\lanes\fix"]);
+        assert_eq!(
+            saved.session_file.as_deref(),
+            Some(r"worker:box:C:\worker\sessions\fix\live.jsonl")
+        );
+        assert_eq!(
+            lanes.session_root(&saved).to_str(),
+            Some(r"worker:box:C:\worker\sessions\fix")
+        );
     }
 
     #[tokio::test]
@@ -3191,7 +3271,7 @@ mod tests {
 
         db.execute(
             "INSERT INTO lanes (key, state, thread, opened_ms, revision, record)
-             VALUES ('zeta', 'running', 'discord:10', 1, 0, '{}')",
+             VALUES ('zeta', 'running', 'discord:10', 1, 0, '{\"run_id\":\"z\"}')",
             [],
         )
         .unwrap();
@@ -3202,11 +3282,11 @@ mod tests {
 
         db.execute_batch(
             "INSERT INTO lanes (key, state, thread, opened_ms, revision, record) VALUES
-             ('epsilon', 'closing', 'discord:10', 1, 0, '{}'),
-             ('delta', 'rejected', 'discord:10', 1, 0, '{}'),
-             ('charlie', 'claimed', 'discord:10', 1, 0, '{}'),
-             ('bravo', 'held', 'discord:10', 1, 0, '{}'),
-             ('alpha', 'starting', 'discord:10', 1, 0, '{}');",
+             ('epsilon', 'closing', 'discord:10', 1, 0, '{\"run_id\":\"e\"}'),
+             ('delta', 'rejected', 'discord:10', 1, 0, '{\"run_id\":\"d\"}'),
+             ('charlie', 'claimed', 'discord:10', 1, 0, '{\"run_id\":\"c\"}'),
+             ('bravo', 'held', 'discord:10', 1, 0, '{\"run_id\":\"b\"}'),
+             ('alpha', 'starting', 'discord:10', 1, 0, '{\"run_id\":\"a\"}');",
         )
         .unwrap();
         assert_eq!(

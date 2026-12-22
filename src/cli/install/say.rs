@@ -10,6 +10,18 @@ const INSTALLER: &str = if cfg!(windows) {
     "install.sh"
 };
 
+/// Why a hub asked to stop is not known to have ended.
+pub(super) enum Unstopped {
+    /// It refused, or its answer was lost.
+    Failed(String),
+    /// A busy session held it for the whole wait.
+    Busy(String),
+    /// It accepted and was still there after the wait.
+    Late,
+    /// It accepted and was still there after its voice call's wind-down, in seconds.
+    LateVoice(u64),
+}
+
 /// The owner's language for one install command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Say(pub(super) Language);
@@ -285,23 +297,103 @@ impl Say {
         }
     }
 
-    pub(super) fn hub_did_not_stop(self, e: &str) -> String {
-        match self.0 {
-            Language::Korean => {
-                format!("허브가 멈추지 않았습니다: {e}. 아무것도 바뀌지 않았습니다.")
+    /// The stop failed before anything was installed or switched.
+    pub(super) fn not_stopped(self, left: &Unstopped) -> String {
+        match left {
+            Unstopped::Busy(busy) => self.busy_held(busy),
+            Unstopped::LateVoice(seconds) => self.voice_did_not_end(*seconds),
+            Unstopped::Failed(_) | Unstopped::Late => {
+                self.nothing_changed(&self.still_running(left))
             }
-            Language::English => format!("the hub did not stop: {e}; nothing changed"),
         }
     }
 
-    pub(super) fn hub_did_not_end(self) -> String {
+    /// The reason alone, for a stop that failed with the new version already installed.
+    pub(super) fn still_running(self, left: &Unstopped) -> String {
+        match (self.0, left) {
+            (Language::Korean, Unstopped::Failed(e)) => format!("허브가 멈추지 않았습니다: {e}"),
+            (Language::English, Unstopped::Failed(e)) => format!("the hub did not stop: {e}"),
+            (Language::Korean, Unstopped::Busy(busy)) => {
+                format!("작업 중인 세션이 있어 허브를 멈추지 않았습니다 ({busy})")
+            }
+            (Language::English, Unstopped::Busy(busy)) => {
+                format!("the hub was not stopped because a session is busy ({busy})")
+            }
+            (Language::Korean, Unstopped::Late) => {
+                "허브가 멈추기로 했지만 제시간에 끝나지 않았습니다".into()
+            }
+            (Language::English, Unstopped::Late) => {
+                "the hub accepted the stop but did not end in time".into()
+            }
+            (Language::Korean, Unstopped::LateVoice(seconds)) => format!(
+                "허브가 멈추기로 했지만 음성 통화 정리 시간({seconds}초)이 지나도 끝나지 않았습니다"
+            ),
+            (Language::English, Unstopped::LateVoice(seconds)) => format!(
+                "the hub accepted the stop but had not ended after its voice call's {seconds} s \
+                 wind-down"
+            ),
+        }
+    }
+
+    /// The failed hub ended, but the service may still start it again.
+    pub(super) fn service_not_stopped(self, e: &str) -> String {
         match self.0 {
             Language::Korean => {
-                "허브가 멈추기로 했지만 제시간에 끝나지 않았습니다. 아무것도 바뀌지 않았습니다."
-                    .into()
+                format!("서비스가 멈췄는지 확인하지 못해 새 허브가 다시 시작될 수 있습니다 ({e})")
+            }
+            Language::English => format!(
+                "the service was not confirmed stopped, so it may start the new hub again ({e})"
+            ),
+        }
+    }
+
+    /// The failed hub ended, but another one took the hub's lock.
+    pub(super) fn another_hub(self) -> String {
+        match self.0 {
+            Language::Korean => "다른 허브가 실행 중이거나 시작하는 중입니다".into(),
+            Language::English => "another hub is running or starting".into(),
+        }
+    }
+
+    /// An update left `version` in place (`why`) with its hub `stopped`, or not known to be;
+    /// `start` starts it.
+    pub(super) fn stays_installed(
+        self,
+        why: &str,
+        version: &str,
+        stopped: bool,
+        start: &str,
+    ) -> String {
+        let why = why.trim_end_matches('.');
+        match (self.0, stopped) {
+            (Language::Korean, true) => format!(
+                "{why}. cataly {version} 버전은 설치된 채로 남아 있고 허브는 멈춰 있습니다. 문제를 \
+                 해결한 뒤 `{start}`(으)로 시작하세요."
+            ),
+            (Language::English, true) => format!(
+                "{why}; cataly {version} stays installed and its hub is stopped; once that is \
+                 resolved, start it with `{start}`"
+            ),
+            (Language::Korean, false) => format!(
+                "{why}. cataly {version} 버전은 설치된 채로 남아 있습니다. `cataly status`로 허브를 \
+                 확인하고, 멈춰 있으면 `{start}`(으)로 시작하세요."
+            ),
+            (Language::English, false) => format!(
+                "{why}; cataly {version} stays installed; check its hub with `cataly status` and, \
+                 if it is stopped, start it with `{start}`"
+            ),
+        }
+    }
+
+    /// The way back failed (`why`, which names what to install) after the hub was stopped.
+    pub(super) fn then_start(self, why: &str, start: &str) -> String {
+        let why = why.trim_end_matches('.');
+        match self.0 {
+            Language::Korean => {
+                format!("{why}. 설치한 뒤 허브가 멈춰 있으면 `{start}`(으)로 시작하세요.")
             }
             Language::English => {
-                "the hub accepted the stop but did not end in time; nothing changed".into()
+                format!("{why}, then, if the hub is stopped, start it with `{start}`")
             }
         }
     }

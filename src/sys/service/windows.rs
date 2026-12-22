@@ -280,6 +280,27 @@ pub(crate) async fn disable_after_stop(
     Ok(Some(path))
 }
 
+/// Confirms, changing nothing, that the supervisor which restarts a failed hub has ended. One the
+/// marker does not name runs no hub.
+pub(crate) fn stop(layout: &Layout) -> std::future::Ready<Result<(), String>> {
+    std::future::ready(supervisor_ended(layout))
+}
+
+fn supervisor_ended(layout: &Layout) -> Result<(), String> {
+    let Some(startup) = read(layout)? else {
+        return Ok(());
+    };
+    if let Some(monitor) = instance(&startup.activation)?
+        && monitor
+            .WaitForSingleObject(Some(5_000))
+            .map_err(|e| e.to_string())?
+            != co::WAIT::OBJECT_0
+    {
+        return Err("the Windows supervisor is still running".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn start_registered(layout: &Layout) -> Result<(), String> {
     let _guard = service_lock()?;
     let startup = registered(layout, None)?;
@@ -629,6 +650,41 @@ mod tests {
                 recovery_delay(code, Duration::ZERO, &mut 0).is_some(),
                 code != 0
             );
+        }
+    }
+
+    /// Only the live process the marker names can still restart the hub: not one that has ended,
+    /// nor another process with its number. An unreadable identity confirms nothing.
+    #[tokio::test]
+    async fn a_stop_counts_only_once_the_windows_supervisor_has_ended() {
+        let dir = scratch("windows-service-stop");
+        let layout = Layout {
+            root: dir.to_path_buf(),
+            command: dir.join(BINARY),
+            extension: dir.join(EXTENSION),
+            package: None,
+        };
+        stop(&layout).await.unwrap();
+        let (_own, live) = process(std::process::id()).unwrap().unwrap();
+        for (activation, stopped) in [
+            (String::new(), true),
+            (format!("{live}0"), true),
+            (live, false),
+            ("unreadable".into(), false),
+        ] {
+            let startup = Startup {
+                command: "first".into(),
+                path: String::new(),
+                env_file: dir.join("service.env"),
+                credentials: Vec::new(),
+                dirs: Vec::new(),
+                activation,
+            };
+            save(&layout, &startup).unwrap();
+            let marker = std::fs::read(layout.service_marker()).unwrap();
+            let id = &startup.activation;
+            assert_eq!(stop(&layout).await.is_ok(), stopped, "{id}");
+            assert_eq!(std::fs::read(layout.service_marker()).unwrap(), marker);
         }
     }
 
