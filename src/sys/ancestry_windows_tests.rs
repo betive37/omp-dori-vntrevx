@@ -89,6 +89,59 @@ fn failed_or_incomplete_table_cannot_prove_exit_after_denial() {
     assert!(birth_with(4, denied, || Ok(HashMap::from([(0, 0)]))).is_err());
 }
 
+#[tokio::test]
+async fn a_different_birth_cannot_supply_the_recorded_image() {
+    let pid = std::process::id();
+    let saved = birth(pid).await.unwrap().unwrap();
+    let creation = saved_creation(&saved).unwrap();
+    assert_eq!(bound_image(pid, &instance(creation + 1)).await, None);
+    // Even a different recorded name must not override a matching live birth.
+    assert_eq!(
+        process_exited(pid, &saved, Some("different.exe".into())).await,
+        Ok(false)
+    );
+}
+
+#[test]
+fn only_complete_unambiguous_images_prove_reuse_after_access_denial() {
+    fn row(pid: u32, image: &str) -> PROCESSENTRY32 {
+        let mut entry = PROCESSENTRY32::default();
+        entry.th32ProcessID = pid;
+        entry.set_szExeFile(image);
+        entry
+    }
+
+    let own = std::process::id();
+    let pid = own ^ 0x1000;
+    let caller = row(own, "hub.exe");
+    let service = row(pid, "service.exe");
+    let same = row(pid, "OMP.EXE");
+    let exit = |rows: Vec<Result<&PROCESSENTRY32, String>>| {
+        observed_exit(pid, 1, "omp.exe", Open::Denied, |pid| {
+            table_image(pid, rows.into_iter())
+        })
+    };
+    assert_eq!(exit(vec![Ok(&caller), Ok(&service)]), Ok(true));
+    assert_eq!(exit(vec![Ok(&caller)]), Ok(true));
+    assert!(exit(vec![Ok(&caller), Ok(&same)]).is_err());
+    assert!(exit(vec![Ok(&service)]).is_err());
+    assert!(exit(vec![Ok(&caller), Ok(&service), Ok(&same)]).is_err());
+    assert!(exit(vec![Ok(&caller), Ok(&service), Err("read failed".into())]).is_err());
+    let invalid_names = [
+        "",
+        " ",
+        ".",
+        "C:\\service.exe",
+        "bad\u{fffd}.exe",
+        "bad:exe",
+        "NUL.exe",
+        "com1",
+    ];
+    for invalid in invalid_names {
+        assert!(exit(vec![Ok(&caller), Ok(&row(pid, invalid))]).is_err());
+    }
+}
+
 #[test]
 fn denied_ancestor_stays_unverified_even_when_missing_from_toolhelp() {
     let pid = std::process::id();

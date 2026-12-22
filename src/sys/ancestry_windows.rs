@@ -35,14 +35,6 @@ fn open_status(pid: u32) -> Result<Open, String> {
     }
 }
 
-fn open(pid: u32) -> Result<Option<Process>, String> {
-    match open_status(pid)? {
-        Open::Handle(process) => Ok(Some(process)),
-        Open::Absent => Ok(None),
-        Open::Denied => Err(format!("OpenProcess({pid}): {}", co::ERROR::ACCESS_DENIED)),
-    }
-}
-
 fn live(process: &Process) -> Result<bool, String> {
     match process.WaitForSingleObject(Some(0)) {
         Ok(co::WAIT::TIMEOUT) => Ok(true),
@@ -60,6 +52,11 @@ fn created(process: &Process) -> Result<u64, String> {
         return Err("zero process creation time".into());
     }
     Ok(time)
+}
+
+fn live_creation(process: &Process) -> Result<Option<u64>, String> {
+    let creation = created(process)?;
+    Ok(live(process)?.then_some(creation))
 }
 
 fn instance(creation: u64) -> String {
@@ -88,8 +85,7 @@ fn birth_with(
             return Ok(None);
         }
     };
-    let creation = created(&process)?;
-    Ok(live(&process)?.then(|| instance(creation)))
+    Ok(live_creation(&process)?.map(instance))
 }
 
 /// The live PID's native creation time (Windows FILETIME, in 100 ns units).
@@ -170,10 +166,7 @@ fn observed_exit(
 ) -> Result<bool, String> {
     let current = match opened {
         Open::Absent => return Ok(true),
-        Open::Handle(process) => {
-            let creation = created(&process)?;
-            return Ok(!live(&process)? || creation != expected);
-        }
+        Open::Handle(process) => return Ok(live_creation(&process)? != Some(expected)),
         Open::Denied => read_image(pid)?,
     };
     // A complete table can independently prove absence. A present process keeps its image

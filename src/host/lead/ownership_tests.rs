@@ -34,7 +34,12 @@ async fn prebind_crash_reconciliation_requires_the_recorded_process_to_exit() {
 #[tokio::test]
 async fn an_image_alone_or_an_invalid_birth_cannot_prove_exit() {
     let pid = std::process::id();
-    for saved in [None, Some(""), Some("windows:0000000000000000"), Some("old")] {
+    for saved in [
+        None,
+        Some(""),
+        Some("windows:0000000000000000"),
+        Some("old"),
+    ] {
         assert_eq!(
             process_exit(Some(pid), saved, Some("different.exe".into()), false).await,
             Ok(Cleanup::Unknown)
