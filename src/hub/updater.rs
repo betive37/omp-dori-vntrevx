@@ -1162,7 +1162,8 @@ mod tests {
             ("NPM_CONFIG_PREFIX", r"C:\npm & tools"),
             ("BUN_INSTALL", r"D:\Bun & tools"),
         ];
-        assert!(update_env(false, false, with(&roots)).unwrap().is_empty());
+        let ordinary = update_env(false, false, with(&roots)).unwrap();
+        assert_eq!(ordinary, Vec::<(&str, OsString)>::new());
         let env = update_env(true, false, with(&roots)).unwrap();
         for (name, value) in roots {
             assert!(env.contains(&(name, OsString::from(value))));
