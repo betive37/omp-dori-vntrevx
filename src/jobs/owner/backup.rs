@@ -796,13 +796,9 @@ mod tests {
         );
 
         // A dry tick must not recover the missing push either.
-        let config = ctx.config();
-        let job = config.jobs.get("bk").unwrap();
-        let crate::config::Work::Owner(owner) = &job.work else {
-            panic!("not a backup job");
-        };
         assert_eq!(
-            super::super::tick(&ctx, job, owner, true, None)
+            crate::jobs::tests::jobs_of(&ctx)
+                .run_once("bk")
                 .await
                 .unwrap(),
             Vec::<crate::store::EventRecord>::new()

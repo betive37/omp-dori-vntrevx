@@ -449,10 +449,12 @@ pub(super) async fn record_skips(
 }
 
 /// Transfers an already admitted occurrence to its run task.
-fn start_run(claim: RunClaim, scheduled_ms: i64, consume: bool) {
+fn start_run(claim: Arc<RunClaim>, scheduled_ms: i64, consume: bool) {
     crate::sys::spawn_detached(async move {
-        let RunClaim { ctx, job } = &claim;
-        let result = super::perform(ctx, job, Some(scheduled_ms), job.dry_run, consume).await;
+        let RunClaim { ctx, job } = claim.as_ref();
+        let result = claim
+            .perform(Some(scheduled_ms), job.dry_run, consume)
+            .await;
         let committed = result.is_ok() && matches!(job.work, Work::Owner(_));
         if let Err(e) = result {
             log_failure("job run failed", &job.name, &e);

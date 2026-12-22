@@ -1,7 +1,7 @@
 //! The lead's stream jobs (WS-02, WS-04; WS req. 71-75): a long-running command whose output lines
 //! that match a filter become events for the lead. Restart policy with backoff, an optional silence
 //! alert, oversized lines to a private file. The hub owns them: they outlive the lead's OMP process,
-//! are kept in the store with their used restarts and start again with the hub unless they ended.
+//! are kept in the store with their used restarts and resume when the prior command is gone.
 //! The lead's tool forwards start, stop and list.
 
 mod questions;
@@ -15,24 +15,23 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use crate::jobs::Jobs;
 use crate::jobs::event::{Emit, EventKind, Severity, one_line};
 use crate::log;
 use crate::params as p;
 use crate::store::Store;
-use crate::store::lead::LeadWrite;
+use crate::store::lead::{LeadDone, LeadWrite};
 use crate::sys::backoff::Backoff;
 use crate::sys::command::{self, Exit, KILL_GRACE};
 
 /// A line longer than this is not filtered; it goes to a private file (WS req. 72).
 const LINE_MAX: usize = 64 * 1024;
-/// Jobs with a child or a restart to come; an exhausted job no longer counts.
+/// Held jobs can still have a live child. Only an exhausted job gives the slot back.
 const JOBS_MAX: usize = 16;
 /// All listed jobs, exhausted ones included: they stay until `job.stop`, so this bounds their rows.
 const KEPT_MAX: usize = 64;
-const EXHAUSTED: &str = "exhausted";
 const ARGV_MAX: usize = 64;
 const STDERR_CAP: u64 = 256 * 1024;
 /// How much output one read takes; a line in memory never exceeds `LINE_MAX` plus this.
@@ -61,6 +60,48 @@ struct Spec {
     /// Which start this is: progress is written only to the row of the same start.
     #[serde(default)]
     run: String,
+    #[cfg(unix)]
+    #[serde(default)]
+    owner: Owner,
+}
+
+/// A command can outlive a killed Unix hub. Windows children die with their Job Object.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Owner {
+    /// Old hubs shared their own group and left no way to check one stream.
+    #[default]
+    Legacy,
+    Idle,
+    Launching,
+    Group(u32),
+}
+
+#[cfg(unix)]
+impl Owner {
+    fn can_launch(self) -> Result<(), String> {
+        use rustix::process::{Pid, test_kill_process_group};
+
+        let raw = match self {
+            Self::Idle => return Ok(()),
+            Self::Legacy => return Err("old hub recorded no process group".into()),
+            Self::Launching => return Err("interrupted launch; process group unknown".into()),
+            Self::Group(raw) => raw,
+        };
+        // A disk ID never grants permission to send a signal. Probe the whole group, not
+        // just the leader: a shell can exit before its descendants. Reuse is a safe hold.
+        let group = i32::try_from(raw)
+            .ok()
+            .filter(|id| *id > 1)
+            .and_then(Pid::from_raw)
+            .ok_or("invalid saved process group")?;
+        match test_kill_process_group(group) {
+            Err(rustix::io::Errno::SRCH) => Ok(()),
+            Ok(()) => Err(format!("process group {raw} still exists")),
+            Err(e) => Err(format!("cannot check process group {raw}: {e}")),
+        }
+    }
 }
 
 // Old hubs require a regex string. A question watch must never fall back to forwarding raw lines.
@@ -72,8 +113,17 @@ enum Filter {
 }
 
 #[derive(Debug, Clone)]
+enum Phase {
+    Starting,
+    Running,
+    Waiting,
+    Exhausted,
+    Held(String),
+}
+
+#[derive(Debug, Clone)]
 struct State {
-    phase: &'static str,
+    phase: Phase,
     restarts: u32,
     last_exit: Option<String>,
     next_restart: Option<Instant>,
@@ -146,6 +196,8 @@ fn spec_of(input: &Value) -> Result<Spec, String> {
         ended: false,
         last_exit: None,
         run: crate::sys::unique_stem(),
+        #[cfg(unix)]
+        owner: Owner::Idle,
     })
 }
 
@@ -191,31 +243,59 @@ impl Streams {
     /// is listed again but not started; a running one continues its restart count.
     pub(crate) async fn resume(self: &Arc<Self>) {
         let _registry = self.registry.write().await;
-        let kept = self
-            .store
-            .read(crate::store::Reads::stream_jobs)
-            .await
-            .unwrap_or_default();
-        for (name, spec) in kept {
-            match serde_json::from_str::<Spec>(&spec) {
-                Ok(spec) if spec.ended => {
-                    self.lock().insert(
-                        spec.name,
-                        State {
-                            phase: EXHAUSTED,
-                            restarts: spec.used,
-                            last_exit: spec.last_exit,
-                            next_restart: None,
-                            stop: watch::channel(true).0,
-                            run: spec.run,
-                            binding: None,
-                        },
-                    );
-                }
-                Ok(spec) => self.spawn(spec),
-                Err(e) => log::warn("stream job not restored", &[("job", &name), ("error", &e)]),
+        let kept = match self.store.read(crate::store::Reads::stream_jobs).await {
+            Ok(kept) => kept,
+            Err(e) => {
+                log::warn("stream jobs not restored", &[("error", &e)]);
+                return;
             }
+        };
+        for (name, saved) in kept {
+            let parsed = serde_json::from_str::<Spec>(&saved);
+            let (phase, restarts, last_exit, run) = match parsed {
+                Ok(spec) if spec.name == name => {
+                    if !spec.ended {
+                        self.spawn(spec, None);
+                        continue;
+                    }
+                    (Phase::Exhausted, spec.used, spec.last_exit, spec.run)
+                }
+                invalid => {
+                    let error = invalid.err().map_or_else(
+                        || "name does not match registration".into(),
+                        |e| e.to_string(),
+                    );
+                    log::warn(
+                        "stream job not restored",
+                        &[("job", &name), ("error", &error)],
+                    );
+                    (
+                        Phase::Held("invalid saved job".into()),
+                        0,
+                        None,
+                        String::new(),
+                    )
+                }
+            };
+            self.lock().insert(
+                name,
+                State {
+                    phase,
+                    restarts,
+                    last_exit,
+                    next_restart: None,
+                    stop: watch::channel(true).0,
+                    run,
+                    binding: None,
+                },
+            );
         }
+    }
+
+    /// Once shutdown is visible no new launch can pass the check under its read guard.
+    /// Finish any in flight before runtime teardown can strand a reservation.
+    pub(super) async fn finish_launches(&self) {
+        drop(self.registry.write().await);
     }
 
     pub(crate) async fn start(self: &Arc<Self>, input: &Value) -> Result<String, String> {
@@ -230,7 +310,10 @@ impl Streams {
         } else {
             false
         };
-        let _registry = self.registry.write().await;
+        let registry = self.registry.write().await;
+        if *self.shutdown.borrow() {
+            return Err("hub stopping; stream job not started".into());
+        }
         {
             let running = self.lock();
             if running.contains_key(&spec.name) {
@@ -239,7 +322,10 @@ impl Streams {
                     spec.name
                 ));
             }
-            let active = running.values().filter(|s| s.phase != EXHAUSTED).count();
+            let active = running
+                .values()
+                .filter(|s| !matches!(s.phase, Phase::Exhausted))
+                .count();
             if active >= JOBS_MAX {
                 return Err(format!(
                     "at most {JOBS_MAX} running stream jobs; stop one with job.stop"
@@ -253,38 +339,59 @@ impl Streams {
             }
         }
         let saved = serde_json::to_string(&spec).map_err(|e| e.to_string())?;
-        self.store
+        let inserted = self
+            .store
             .lead(LeadWrite::StreamSave {
                 name: spec.name.clone(),
                 spec: saved,
             })
             .await
             .map_err(|e| e.to_string())?;
+        if inserted != LeadDone::Count(1) {
+            return Err(format!(
+                "a saved stream job named {} already exists; inspect it before starting another",
+                spec.name
+            ));
+        }
         let name = spec.name.clone();
-        self.spawn(spec);
         if watching {
+            self.spawn(spec, None);
             return Ok(format!("watching {name} for pending OMP questions"));
         }
-        Ok(format!(
-            "stream job {name} started; matching lines arrive as [event stream.line]"
-        ))
+        let (ready, started) = oneshot::channel();
+        self.spawn(spec, Some(ready));
+        drop(registry);
+        match started.await {
+            Ok(true) => Ok(format!(
+                "stream job {name} started; matching lines arrive as [event stream.line]"
+            )),
+            Ok(false) => Ok(format!(
+                "stream job {name} registered; first attempt failed; see jobs"
+            )),
+            Err(_) => Err(format!("stream job {name} launch not confirmed; see jobs")),
+        }
     }
 
     /// Removes the job's row, then frees its name and slot and ends its child. If the row cannot be
     /// removed the job keeps running and keeps its slot, so the hub never starts it again unasked.
     pub(crate) async fn stop(&self, name: &str) -> Result<String, String> {
         let _registry = self.registry.write().await;
-        if !self.lock().contains_key(name) {
-            return Err(format!("no stream job named {name}"));
-        }
-        self.store
+        // A failed startup read can leave a durable registration out of the in-memory list.
+        let removed = self
+            .store
             .lead(LeadWrite::StreamRemove { name: name.into() })
             .await
             .map_err(|e| format!("stream job {name} not stopped: {e}"))?;
-        if let Some(state) = self.lock().remove(name) {
-            let _ = state.stop.send(true);
+        match self.lock().remove(name) {
+            Some(state) if !matches!(state.phase, Phase::Held(_)) => {
+                let _ = state.stop.send(true);
+                Ok(format!("stream job {name} stopped"))
+            }
+            None if removed == LeadDone::Count(0) => Err(format!("no stream job named {name}")),
+            _ => Ok(format!(
+                "stream job {name} registration removed; no previous process was signalled"
+            )),
         }
-        Ok(format!("stream job {name} stopped"))
     }
 
     pub(crate) fn list(&self) -> String {
@@ -297,13 +404,25 @@ impl Streams {
         let mut out = String::new();
         for name in names {
             let Some(s) = running.get(name) else { continue };
+            let phase = match &s.phase {
+                Phase::Starting => "starting",
+                Phase::Running => "running",
+                Phase::Waiting => "waiting",
+                Phase::Exhausted => "exhausted",
+                Phase::Held(_) => "held",
+            };
             let _ = write!(
                 out,
-                "- {name}: {}, {} restart(s), last exit {}",
-                s.phase,
+                "- {name}: {phase}, {} restart(s), last exit {}",
                 s.restarts,
                 s.last_exit.as_deref().unwrap_or("none")
             );
+            if let Phase::Held(reason) = &s.phase {
+                let _ = write!(
+                    out,
+                    "; {reason}; job.stop removes the registration only; verify the old command is gone before job.start"
+                );
+            }
             if let Some(at) = s.next_restart {
                 let _ = write!(
                     out,
@@ -316,10 +435,28 @@ impl Streams {
         out.trim_end().to_string()
     }
 
-    fn spawn(self: &Arc<Self>, spec: Spec) {
+    fn spawn(self: &Arc<Self>, spec: Spec, ready: Option<oneshot::Sender<bool>>) {
         let stopped = self.register(&spec);
+        #[cfg(unix)]
+        if matches!(spec.filter, Filter::Lines(_))
+            && let Err(reason) = spec.owner.can_launch()
+        {
+            self.hold(&spec, reason);
+            return;
+        }
         let me = Arc::clone(self);
-        crate::sys::spawn_detached(async move { me.run(spec, stopped).await });
+        crate::sys::spawn_detached(async move { me.run(spec, stopped, ready).await });
+    }
+
+    fn hold(&self, spec: &Spec, reason: String) {
+        self.update(spec, |s| {
+            log::warn(
+                "stream job held",
+                &[("job", &spec.name), ("reason", &reason)],
+            );
+            s.phase = Phase::Held(reason);
+            s.next_restart = None;
+        });
     }
 
     fn register(&self, spec: &Spec) -> watch::Receiver<bool> {
@@ -327,9 +464,12 @@ impl Streams {
         self.lock().insert(
             spec.name.clone(),
             State {
-                phase: "running",
+                phase: match spec.filter {
+                    Filter::Questions(_) => Phase::Running,
+                    Filter::Lines(_) => Phase::Starting,
+                },
                 restarts: spec.used,
-                last_exit: None,
+                last_exit: spec.last_exit.clone(),
                 next_restart: None,
                 stop,
                 run: spec.run.clone(),
@@ -406,7 +546,7 @@ impl Streams {
             Err(e) => Err(e.to_string()),
         };
         match result {
-            Ok(done) => done == crate::store::lead::LeadDone::Count(1),
+            Ok(done) => done == LeadDone::Count(1),
             Err(e) => {
                 log::warn(
                     "stream job progress not kept",
@@ -424,8 +564,61 @@ impl Streams {
         *self.shutdown.borrow() || *stopped.borrow()
     }
 
+    /// Keep the name and stderr file through the commit. A crash between the two writes leaves
+    /// a launch with unknown ownership, never a record that authorizes another command.
+    async fn launch(
+        &self,
+        spec: &mut Spec,
+        stopped: &watch::Receiver<bool>,
+        stderr: &std::path::Path,
+    ) -> Option<Result<command::Attached, command::CommandError>> {
+        let _registry = self.registry.read().await;
+        if self.stopping(stopped) || !self.owns(spec) {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            spec.owner = Owner::Launching;
+            if !self.save_progress(spec, None).await {
+                self.hold(spec, "could not reserve launch".into());
+                return None;
+            }
+            if self.stopping(stopped) {
+                spec.owner = Owner::Idle;
+                self.save_progress(spec, None).await;
+                return None;
+            }
+        }
+        let child = command::attach(&spec.argv, Some(&self.cwd), &[], Some(stderr), STDERR_CAP);
+        #[cfg(unix)]
+        {
+            spec.owner = match &child {
+                // Daemon commands use process_group(0), so their PID is the new PGID.
+                Ok(child) => {
+                    let Some(pid) = child.pid() else {
+                        self.hold(spec, "new process group unknown".into());
+                        return None;
+                    };
+                    Owner::Group(pid)
+                }
+                Err(_) => Owner::Idle,
+            };
+            if !self.save_progress(spec, None).await {
+                self.hold(spec, "could not record launch".into());
+                return None;
+            }
+        }
+        self.update(spec, |s| s.phase = Phase::Running);
+        Some(child)
+    }
+
     /// Runs the command until it is stopped or its restarts are used up (WS req. 73).
-    async fn run(self: Arc<Self>, mut spec: Spec, mut stopped: watch::Receiver<bool>) {
+    async fn run(
+        self: Arc<Self>,
+        mut spec: Spec,
+        mut stopped: watch::Receiver<bool>,
+        mut ready: Option<oneshot::Sender<bool>>,
+    ) {
         if self.stopping(&stopped) || !self.owns(&spec) {
             return;
         }
@@ -437,6 +630,7 @@ impl Streams {
             .size_limit(1 << 20)
             .build()
         else {
+            self.hold(&spec, "invalid saved filter".into());
             return;
         };
         let stderr = self
@@ -452,14 +646,12 @@ impl Streams {
                 guard = stderr_owner.lock() => guard,
                 _ = stopped.changed() => return,
             };
-            let child = {
-                // A stopped start cannot open or replace its successor's diagnostic file.
-                let _registry = self.registry.read().await;
-                if self.stopping(&stopped) || !self.owns(&spec) {
-                    return;
-                }
-                command::attach(&spec.argv, Some(&self.cwd), &[], Some(&stderr), STDERR_CAP)
+            let Some(child) = self.launch(&mut spec, &stopped, &stderr).await else {
+                return;
             };
+            if let Some(ready) = ready.take() {
+                let _ = ready.send(child.is_ok());
+            }
             let ended = match child {
                 Ok(child) => self.watch_output(&spec, &filter, child, &mut stopped).await,
                 Err(e) => Some(format!("not started: {e}")),
@@ -474,11 +666,12 @@ impl Streams {
             }
             spec.last_exit = Some(exit.clone());
             if attempt >= spec.restarts {
-                if !self.update(&spec, |s| s.phase = EXHAUSTED) {
+                spec.ended = true;
+                if !self.save_progress(&spec, None).await {
+                    self.hold(&spec, "could not record exhaustion".into());
                     return;
                 }
-                spec.ended = true;
-                self.save_progress(&spec, None).await;
+                self.update(&spec, |s| s.phase = Phase::Exhausted);
                 let reason = format!("exited ({exit}) and no restart is left");
                 self.emit(EventKind::StreamEnded, &spec, !spec.low, &reason)
                     .await;
@@ -488,18 +681,26 @@ impl Streams {
             let wait = backoff.delay_at(attempt.min(10));
             attempt += 1;
             spec.used = attempt;
-            self.save_progress(&spec, None).await;
+            if !self.save_progress(&spec, None).await {
+                self.hold(&spec, "could not record restart".into());
+                return;
+            }
             self.update(&spec, |s| {
                 s.restarts = attempt;
-                s.phase = "waiting";
+                s.phase = Phase::Waiting;
                 s.next_restart = Some(Instant::now() + wait);
             });
             tokio::select! {
                 () = tokio::time::sleep(wait) => {}
                 _ = stopped.changed() => return,
             }
+            #[cfg(unix)]
+            if let Err(reason) = spec.owner.can_launch() {
+                self.hold(&spec, reason);
+                return;
+            }
             self.update(&spec, |s| {
-                s.phase = "running";
+                s.phase = Phase::Starting;
                 s.next_restart = None;
             });
         }
@@ -1084,6 +1285,130 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn a_start_cannot_replace_an_unread_registration() {
+        let (ctx, _stop, dir) = crate::jobs::tests::ctx_with("", "streams-unread");
+        let streams = Streams::new(
+            crate::jobs::tests::jobs_of(&ctx),
+            ctx.store.clone(),
+            dir.to_path_buf(),
+            dir.join("files"),
+            watch::channel(false).1,
+        );
+        let prior = spec_of(&sleeper("kept")).unwrap();
+        save(&ctx, &prior).await;
+        let error = streams.start(&sleeper("kept")).await.unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(kept_specs(&ctx).await[0].run, prior.run);
+        assert!(streams.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stopping_an_unread_registration_prevents_a_later_resume() {
+        let (ctx, _stop, dir) = crate::jobs::tests::ctx_with("", "streams-unread-stop");
+        let streams = Streams::new(
+            crate::jobs::tests::jobs_of(&ctx),
+            ctx.store.clone(),
+            dir.to_path_buf(),
+            dir.join("files"),
+            watch::channel(false).1,
+        );
+        save(&ctx, &spec_of(&sleeper("unread")).unwrap()).await;
+        let stopped = streams.stop("unread").await.unwrap();
+        assert!(stopped.contains("no previous process was signalled"));
+        assert!(kept_specs(&ctx).await.is_empty());
+        streams.resume().await;
+        assert_eq!(streams.list(), "no stream jobs");
+        assert_eq!(
+            streams.stop("unread").await.unwrap_err(),
+            "no stream job named unread"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interrupted_unknown_and_legacy_launches_hold_only_their_own_names() {
+        let (ctx, _stop, dir) = crate::jobs::tests::ctx_with("", "streams-holds");
+        let streams = Streams::new(
+            crate::jobs::tests::jobs_of(&ctx),
+            ctx.store.clone(),
+            dir.to_path_buf(),
+            dir.join("files"),
+            watch::channel(false).1,
+        );
+        let mut legacy = serde_json::to_value(spec_of(&sleeper("legacy")).unwrap()).unwrap();
+        legacy.as_object_mut().unwrap().remove("owner");
+        ctx.store
+            .lead(LeadWrite::StreamSave {
+                name: "legacy".into(),
+                spec: legacy.to_string(),
+            })
+            .await
+            .unwrap();
+        ctx.store
+            .lead(LeadWrite::StreamSave {
+                name: "unknown".into(),
+                spec: r#"{"unrecognized":true}"#.into(),
+            })
+            .await
+            .unwrap();
+        for (name, owner) in [
+            ("pending", Owner::Launching),
+            ("bad", Owner::Group(0)),
+            ("ended", Owner::Launching),
+        ] {
+            let mut spec = spec_of(&sleeper(name)).unwrap();
+            spec.owner = owner;
+            spec.ended = name == "ended";
+            save(&ctx, &spec).await;
+        }
+        streams.resume().await;
+        let list = streams.list();
+        for (name, reason) in [
+            ("legacy", "old hub recorded no process group"),
+            ("pending", "interrupted launch"),
+            ("bad", "invalid saved process group"),
+            ("unknown", "invalid saved job"),
+        ] {
+            assert!(
+                list.lines()
+                    .any(|line| line.starts_with(&format!("- {name}: held,"))
+                        && line.contains(reason)),
+                "{list}"
+            );
+            assert!(streams.start(&sleeper(name)).await.is_err());
+        }
+        assert!(list.contains("- ended: exhausted,"), "{list}");
+        streams.stop("unknown").await.unwrap();
+        streams.start(&sleeper("other")).await.unwrap();
+        assert!(streams.list().contains("- other: running,"));
+        agree_and_stop_all(&ctx, &streams).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lost_reservation_prevents_the_command_from_running() {
+        let (ctx, _stop, dir) = crate::jobs::tests::ctx_with("", "streams-no-reservation");
+        let streams = Streams::new(
+            crate::jobs::tests::jobs_of(&ctx),
+            ctx.store.clone(),
+            dir.to_path_buf(),
+            dir.join("files"),
+            watch::channel(false).1,
+        );
+        let spec = spec_of(&json!({
+            "name": "old", "argv": ["sh", "-c", "touch launched"], "restarts": 0,
+        }))
+        .unwrap();
+        let replacement = spec_of(&sleeper("old")).unwrap();
+        save(&ctx, &replacement).await;
+        let stopped = streams.register(&spec);
+        Arc::clone(&streams).run(spec, stopped, None).await;
+        assert!(streams.list().contains("could not reserve launch"));
+        assert!(!dir.join("launched").exists());
+        assert_eq!(kept_specs(&ctx).await[0].run, replacement.run);
+    }
+
     /// WS-04: a child that ends once the hub has marked itself stopping is not counted against the
     /// job, so it starts again with the hub.
     #[tokio::test]
@@ -1101,7 +1426,7 @@ mod tests {
             .unwrap();
         save(&ctx, &spec).await;
         let stopped = streams.register(&spec);
-        Arc::clone(&streams).run(spec, stopped).await;
+        Arc::clone(&streams).run(spec, stopped, None).await;
         let kept = kept_specs(&ctx).await;
         assert_eq!(kept.len(), 1);
         assert!(!kept[0].ended && kept[0].used == 0, "{kept:?}");
@@ -1167,7 +1492,7 @@ mod tests {
         let old = spec_of(&json!({"name": "same", "argv": ["sh", "-c", "exit 1"], "restarts": 0}))
             .unwrap();
         let (_old_stop, stopped) = watch::channel(false);
-        Arc::clone(&streams).run(old, stopped).await;
+        Arc::clone(&streams).run(old, stopped, None).await;
         let list = streams.list();
         assert!(
             list.starts_with("- same: running, 0 restart(s), last exit none"),

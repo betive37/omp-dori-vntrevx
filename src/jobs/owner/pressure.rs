@@ -228,10 +228,11 @@ mod tests {
         }
     }
 
-    fn tick_of<'a>(ctx: &'a crate::jobs::Ctx, job: &'a crate::config::Job) -> Tick<'a> {
+    fn tick_of(claim: &std::sync::Arc<crate::jobs::RunClaim>) -> Tick<'_> {
         Tick {
-            ctx,
-            job,
+            claim,
+            ctx: &claim.ctx,
+            job: &claim.job,
             dry: false,
             scheduled: true,
             first: false,
@@ -257,7 +258,8 @@ mod tests {
     async fn low_memory_and_disk_are_kept_with_a_margin() {
         let (ctx, _stop, dir) = ctx_with("[jobs.host]\nkind = \"pressure\"\n", "pressure-ctx");
         let job = ctx.config().jobs.get("host").cloned().unwrap();
-        let mut t = tick_of(&ctx, &job);
+        let claim = ctx.claim(&job).unwrap();
+        let mut t = tick_of(&claim);
         let at = |t: &mut Tick<'_>, memory: f64, disk: f64| {
             evaluate(t, &limits(), &sample_at(memory, disk), true);
             t.memory.get("host", "low").map(str::to_string)
@@ -297,7 +299,8 @@ mod tests {
     async fn alone_it_tells_a_low_host_once_and_its_end_once() {
         let (ctx, _stop, _dir) = ctx_with("[jobs.host]\nkind = \"pressure\"\n", "pressure-alone");
         let job = ctx.config().jobs.get("host").cloned().unwrap();
-        let mut t = tick_of(&ctx, &job);
+        let claim = ctx.claim(&job).unwrap();
+        let mut t = tick_of(&claim);
         let kinds = |t: &Tick<'_>| t.emits.iter().map(|e| e.kind).collect::<Vec<_>>();
         evaluate(&mut t, &limits(), &sample_at(9.0, 200.0), false);
         evaluate(&mut t, &limits(), &sample_at(8.0, 200.0), false);
@@ -322,7 +325,8 @@ mod tests {
     async fn an_alert_left_open_by_the_previous_version_closes() {
         let (ctx, _stop, _dir) = ctx_with("[jobs.host]\nkind = \"pressure\"\n", "pressure-left");
         let job = ctx.config().jobs.get("host").cloned().unwrap();
-        let mut t = tick_of(&ctx, &job);
+        let claim = ctx.claim(&job).unwrap();
+        let mut t = tick_of(&claim);
         t.memory.transition("host", "alert", "1");
         evaluate(&mut t, &limits(), &sample_at(60.0, 200.0), true);
         evaluate(&mut t, &limits(), &sample_at(60.0, 200.0), true);

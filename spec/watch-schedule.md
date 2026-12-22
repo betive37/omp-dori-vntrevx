@@ -249,8 +249,10 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
 59. Run: before spawning, durably record a run ID, scheduled instant and start time; spawn with stdin closed and
     stdout and stderr to a new private file per run (condition jobs: stderr in a separate file); record the child
     PID. A spawn failure is the run's error.
-60. Time limit: on expiry send TERM to the child, then KILL 5 s later. The limit applies to the direct child process
-    only; anything it detached keeps running, and the job view says so.
+60. On Unix each run starts a new process group. On timeout or cancellation send TERM to that group, then
+    KILL after 5 s, before reaping the leader. If the leader exits earlier, cap the remaining grace at 1 s.
+    The job view explains that processes which left the group can keep running. A normal exit does not
+    signal background processes.
 61. Condition outcome: success (exit 0), failure (non-zero), error (time limit, signal, spawn error, or the output
     could not be hashed). Error: the error streak grows, its first error emits one warning, priming is unchanged.
     Failure: the job becomes primed. Success: fire if the rule is "every success" or the job was primed, then
@@ -276,7 +278,7 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
     unfinished, and never deletes run logs.
 67. Daemon start: a run recorded as in progress becomes broken off (delivery uncertain) and its job goes on hold; a
     waiting delivery becomes uncertain. Neither is retried, and the recorded PID is never signalled.
-68. Daemon stop: TERM to running job children, KILL after 5 s, record their real end; a condition outcome not yet
+68. Daemon stop: TERM to running job groups, KILL as in 60, record their real end; a condition outcome not yet
     applied is recorded as broken off and its job put on hold.
 69. Job view: trigger, state (waiting for trigger, on hold, running, delivering, delivery uncertain, timed out,
     succeeded, failed, skipped, broken off), next time, last run with output paths, skipped count, error streak.
@@ -300,6 +302,10 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
     but remains listed until stopped. At most 64 registrations are kept at once.
 75. Stream jobs belong to the daemon and survive restarts of the lead's OMP process. They end when stopped, when
     their linked lane closes (10), or when the owner removes them.
+    On Unix each command runs in its own process group. If the daemon is interrupted, restart
+    the command only after establishing that its previous group is empty. An unknown launch
+    or a surviving group holds that job, not the daemon or other jobs. Never signal a process
+    from a saved job record. Processes that left the group are outside this check.
 
 ### G2. The lead's timers (added in 0.2.11)
 

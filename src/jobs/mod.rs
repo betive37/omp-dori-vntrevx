@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 use crate::config::{Config, Job, Owner, Trigger, Work};
 use crate::hub::supervisor::Supervisor;
@@ -116,7 +116,7 @@ pub(crate) struct Ctx {
     pub(crate) discord_intake: Arc<crate::relay::intake::Shared>,
     /// The Discord client, rebuilt when the token or settings change.
     discord: Mutex<Option<(String, Arc<Rest>)>>,
-    command_slots: Semaphore,
+    command_slots: Arc<Semaphore>,
     destination_slots: Arc<Semaphore>,
     running: Mutex<HashSet<String>>,
     commands_tx: mpsc::Sender<Command>,
@@ -169,7 +169,7 @@ impl Ctx {
             config_reload: AsyncMutex::new(()),
             discord_intake: Arc::default(),
             discord: Mutex::new(None),
-            command_slots: Semaphore::new(COMMAND_SLOTS),
+            command_slots: Arc::new(Semaphore::new(COMMAND_SLOTS)),
             destination_slots: Arc::new(Semaphore::new(DESTINATION_SLOTS)),
             running: Mutex::new(HashSet::new()),
             commands_tx,
@@ -230,16 +230,16 @@ impl Ctx {
     }
 
     /// Claims the job for one run, or returns `None` if a run is already in progress.
-    fn claim(self: &Arc<Self>, job: &Arc<Job>) -> Option<RunClaim> {
+    fn claim(self: &Arc<Self>, job: &Arc<Job>) -> Option<Arc<RunClaim>> {
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         if running.contains(&job.name) {
             return None;
         }
         running.insert(job.name.clone());
-        Some(RunClaim {
+        Some(Arc::new(RunClaim {
             ctx: Arc::clone(self),
             job: Arc::clone(job),
-        })
+        }))
     }
 
     fn release(&self, name: &str) {
@@ -264,25 +264,33 @@ impl Ctx {
     }
 }
 
-/// Runs a scheduled occurrence, or a manual dry tick when `scheduled_ms` is `None`.
-pub(crate) async fn perform(
-    ctx: &Ctx,
-    job: &Arc<Job>,
-    scheduled_ms: Option<i64>,
-    dry: bool,
-    consume: bool,
-) -> Result<Vec<EventRecord>, JobsError> {
-    match &job.work {
-        Work::Command { .. } => {
-            let request = run::Request {
-                job: Arc::clone(job),
-                scheduled_ms,
-                dry,
-                consume,
-            };
-            run::execute(ctx, request).await
+impl RunClaim {
+    async fn slot(&self) -> Result<OwnedSemaphorePermit, JobsError> {
+        Arc::clone(&self.ctx.command_slots)
+            .acquire_owned()
+            .await
+            .map_err(|_| JobsError::Stopped)
+    }
+
+    /// Runs a scheduled occurrence, or a manual dry tick when `scheduled_ms` is `None`.
+    async fn perform(
+        self: &Arc<Self>,
+        scheduled_ms: Option<i64>,
+        dry: bool,
+        consume: bool,
+    ) -> Result<Vec<EventRecord>, JobsError> {
+        match &self.job.work {
+            Work::Command { .. } => {
+                run::execute(run::Request {
+                    claim: Arc::clone(self),
+                    scheduled_ms,
+                    dry,
+                    consume,
+                })
+                .await
+            }
+            Work::Owner(kind) => owner::tick(self, kind, dry, scheduled_ms).await,
         }
-        Work::Owner(kind) => owner::tick(ctx, job, kind, dry, scheduled_ms).await,
     }
 }
 
@@ -376,7 +384,11 @@ impl Jobs {
                             exit_code: r.exit_code,
                             stdout_path: r.stdout_path.filter(|_| r.kept),
                             stderr_path: r.stderr_path.filter(|_| r.kept),
-                            note: "the time limit ends only the direct child; anything it detached keeps running".into(),
+                            note: if cfg!(unix) {
+                                "the time limit stops the job's process group; processes that left it can keep running"
+                            } else {
+                                "the time limit stops the job's process tree"
+                            }.into(),
                         }),
                     });
                 }
@@ -402,7 +414,7 @@ impl Jobs {
         let Some(claim) = self.ctx.claim(&job) else {
             return Err(JobsError::Busy(name.into()));
         };
-        perform(&claim.ctx, &claim.job, None, true, false).await
+        claim.perform(None, true, false).await
     }
 
     /// Puts a job on hold (`job disable`).
@@ -923,6 +935,111 @@ pub(crate) mod tests {
         // Dry state is kept apart from live state.
         let live = ctx.store.read(|r| r.memory("p", false)).await.unwrap();
         assert_eq!(live, []);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_owner_keeps_its_claim_and_command_slot_until_reaped() {
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+        // Group cleanup is a process-wide daemon policy; don't change it for parallel tests.
+        const FIXTURE: &str = "CATALY_TEST_GROUPED_TICK";
+        if std::env::var_os(FIXTURE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(FIXTURE, "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && log.contains("running 1 test"),
+                "{log}"
+            );
+            return;
+        }
+        let dir = crate::sys::fs::tests::scratch("job-reap");
+        let _groups = crate::sys::command::daemon_groups();
+        let script = "trap '' TERM; echo $$ > pid; while [ ! -f release ]; do sleep 0.05; done";
+        let cfg = format!(
+            "[jobs.mail]\nkind = \"items\"\ntimeout = \"1s\"\ncwd = {}\nargv = [\"sh\", \"-c\", \"{script}\"]\n{}",
+            config::file::toml_string(dir.to_str().unwrap()),
+            probe_config(&["true".into()], "")
+        );
+        let (ctx, _stop, _dir) = ctx_with(&cfg, "job-reap-ctx");
+        let jobs = jobs_of(&ctx);
+        let _others = ctx.command_slots.acquire_many(3).await.unwrap();
+        jobs.run_once("mail").await.unwrap();
+
+        // The deadline has returned to the caller, but the shell ignored TERM.
+        let pid = std::fs::read_to_string(dir.join("pid")).unwrap();
+        let pid = Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+        let status = || {
+            waitid(
+                WaitId::Pid(pid),
+                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+            )
+        };
+        assert!(status().unwrap().is_none());
+        assert!(matches!(
+            jobs.run_once("mail").await,
+            Err(JobsError::Busy(_))
+        ));
+        assert!(ctx.command_slots.try_acquire().is_err());
+        let fifth = jobs.run_once("p");
+        tokio::pin!(fifth);
+        assert!(
+            poll_fn(|cx| Poll::Ready(fifth.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+
+        std::fs::write(dir.join("release"), b"").unwrap();
+        let events = tokio::time::timeout(Duration::from_secs(10), fifth)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(events[0].kind, "probe.fired");
+        assert!(matches!(status(), Err(rustix::io::Errno::CHILD)));
+        assert!(!ctx.is_running("mail"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn dropping_a_probe_transfers_its_slot_and_claim_to_job_cleanup() {
+        use crate::sys::ancestry::birth;
+
+        let dir = crate::sys::fs::tests::scratch("job-reap");
+        let ready = dir.join("ready");
+        let script = format!(
+            "[IO.File]::WriteAllText('{}', [string]$PID); Start-Sleep -Seconds 60",
+            ready.display()
+        );
+        let argv = fixture_shell("", &script);
+        let (ctx, _stop, _dir) = ctx_with(&probe_config(&argv, ""), "job-reap-ctx");
+        let jobs = jobs_of(&ctx);
+        let _others = ctx.command_slots.acquire_many(3).await.unwrap();
+        let (pid, instance) = tokio::select! {
+            result = jobs.run_once("p") => panic!("early probe exit: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Ok(text) = std::fs::read_to_string(&ready)
+                        && let Ok(pid) = text.parse::<u32>()
+                    {
+                        break (pid, birth(pid).await.unwrap().unwrap());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => result.unwrap(),
+        };
+        // On this single-threaded runtime cleanup has not had a turn yet.
+        assert!(ctx.is_running("p"));
+        assert!(ctx.command_slots.try_acquire().is_err());
+        let _slot = tokio::time::timeout(Duration::from_secs(10), ctx.command_slots.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!ctx.is_running("p"));
+        assert_ne!(birth(pid).await.unwrap(), Some(instance));
     }
 
     #[tokio::test]

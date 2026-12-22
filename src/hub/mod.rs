@@ -456,8 +456,12 @@ pub(crate) fn run(paths: &Paths) -> ExitCode {
             return ExitCode::from(exit::FAILED);
         }
     };
+    #[cfg(unix)]
+    let groups = crate::sys::command::daemon_groups();
     let code = runtime.block_on(serve(&paths, config, store));
     runtime.shutdown_timeout(Duration::from_secs(1));
+    #[cfg(unix)]
+    drop(groups);
     if code == RESTART {
         return restart(hub_lock);
     }
@@ -783,6 +787,8 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         setup_completion: setup_completion::Completion::default(),
     });
     hub.setup_completion().await;
+    // Restore registrations before the bridge can start a command under the same name.
+    streams.resume().await;
     {
         // A worker's bridge channels reach the bridge, scoped to that worker's lanes (design 2.5).
         let weak = Arc::downgrade(&hub);
@@ -806,7 +812,6 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     }
     spawn_lead_tasks(&hub, &supervisor, &shutdown_rx);
     spawn_release_tasks(&hub, &supervisor, &shutdown_rx, release_layout);
-    streams.resume().await;
     let heartbeat = spawn_background(&supervisor, paths, omp, config_rx, jobs.ctx(), &shutdown_rx);
     #[cfg(unix)]
     let notifier = Arc::new(Notifier::from_env());
@@ -832,9 +837,13 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     notifier.stopping();
     log::info("hub stopping", &[("status", &code)]);
     let _ = shutdown_tx.send(true);
-    // The lead closes cleanly so the next start resumes the same session (check 12). Beside it,
-    // each relay's part try under way ends with its outcome stored.
-    tokio::join!(lead.shutdown(), tries_ended(&hub));
+    // Close the lead, finish any in-flight relay post and let a stream spawn commit its identity
+    // before tearing down the runtime that owns the child.
+    tokio::join!(
+        lead.shutdown(),
+        tries_ended(&hub),
+        streams.finish_launches()
+    );
     // Lanes end their input; the next hub brings them back on their files (decision 9).
     lanes.shutdown().await;
     // Then the worker connections: a worker closes what is left of its lanes when its stream ends.

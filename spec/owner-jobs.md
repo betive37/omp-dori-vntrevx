@@ -89,7 +89,8 @@ limits view and health report of the watch-schedule area (WS-xx), on dialogs and
    An overrun of the per-tick deadline cancels the tick, is reported once, and the next tick runs on schedule.
 9. At most one external command runs per job at a time, and at most four job commands run across the daemon. Each
    command has an argument vector (no shell), a timeout, an output cap, and is killed (TERM, KILL after 5 s) on
-   expiry.
+   expiry. Cancelling the tick does not free either the job or its command slot until the command has
+   been reaped.
 10. Dry-run: the tick runs fully, its events are written to the event log and given to the lead marked as dry, and
     no messenger post is made and no action is taken (no model change, no commit, no push, no hold). Dry-run state
     is kept apart and discarded when the job goes live; the first live tick takes its own baseline.
