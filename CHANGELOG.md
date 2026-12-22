@@ -2,9 +2,8 @@
 
 ## Unreleased
 
-- On Windows, a hub restart can recover an ended OMP when Windows denies
-  access to its PID but the process table confirms that the PID is gone.
-  Unverified ancestry still cannot authorize owner commands.
+- Long chats can take new messages while waiting for background work. Cataly keeps that work
+  running and waits until the conversation settles before switching to a new transcript.
 - On Windows, repeated chat and automatic updates can start while the hub is
   still reading `update.log`. A late result stays with the previous update.
 - Ask Cataly to review its standing guidance, once or every week. It proposes what to remove, merge
@@ -12,6 +11,8 @@
   to see the exact edits. Reply with the approval line shown for each file, keeping only the item
   numbers you want. The hub keeps a copy of the original. Off until you ask. Before rolling back,
   cancel the `guidance-review` timer and remove `guidance_files` from the config.
+- After a long absence, messages waiting for a stopped or held Cataly no longer
+  trigger a digest on every retry. One digest follows the first return to the lead.
 - `model.set` now refuses a model that OMP does not list and leaves the configuration
   unchanged. Previously the unknown model was saved, and after a chat restart Cataly
   stopped before it was ready and could not answer.
