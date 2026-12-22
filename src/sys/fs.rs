@@ -303,12 +303,17 @@ pub(crate) fn open_append_private(path: &Path) -> Result<File, FsError> {
 /// Replaces `path` atomically with `bytes`: write and flush a private temporary file, then publish it
 /// on the same filesystem and flush the change.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
-    publish(path, bytes, true, drop)
+    publish(path, bytes, Publication::Replace, drop)
+}
+
+/// Publish a fresh log. Readers and late writes from the prior attempt stay on its old file.
+pub(crate) fn start_private_log(path: &Path, head: &[u8]) -> Result<(), FsError> {
+    publish(path, head, Publication::Log, drop)
 }
 
 /// Creates `path` atomically with `bytes` like [`write_atomic`], but fails when `path` exists.
 pub(crate) fn create_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
-    publish(path, bytes, false, drop)
+    publish(path, bytes, Publication::Create, drop)
 }
 
 /// Like [`create_atomic`], handing the writer to `written` before publishing the name. On Unix
@@ -318,13 +323,20 @@ pub(crate) fn create_atomic_tracked(
     bytes: &[u8],
     written: impl FnOnce(File),
 ) -> Result<(), FsError> {
-    publish(path, bytes, false, written)
+    publish(path, bytes, Publication::Create, written)
+}
+
+#[derive(Clone, Copy)]
+enum Publication {
+    Create,
+    Replace,
+    Log,
 }
 
 fn publish(
     path: &Path,
     bytes: &[u8],
-    replace: bool,
+    mode: Publication,
     written: impl FnOnce(File),
 ) -> Result<(), FsError> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);

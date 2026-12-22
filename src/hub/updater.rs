@@ -276,7 +276,7 @@ async fn run(head: &str, plan: &Plan, tag: Option<&str>) -> Ended {
         Ok(exe) => exe,
         Err(e) => return Ended::NotStarted(e),
     };
-    if let Err(e) = crate::sys::fs::write_atomic(&plan.log, head.as_bytes()) {
+    if let Err(e) = crate::sys::fs::start_private_log(&plan.log, head.as_bytes()) {
         return Ended::NotStarted(e.to_string());
     }
     let ended = if plan.service {
