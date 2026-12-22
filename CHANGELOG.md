@@ -7,6 +7,8 @@
   a nullable column. Rolling back to 0.2.31 needs no database restore. That
   version ignores the column and leaves it empty for new messages.
 
+## 0.2.32 (2026-12-21)
+
 - `cataly status` and `cataly health` now distinguish a connected Discord Gateway from
   a working message handler. The hub warns about unreadable channels and processing delays
   even with no scheduled jobs. Temporarily inaccessible channels are checked again automatically
@@ -18,6 +20,9 @@
   requests. Review any completed work before asking again. The new `session.filtered`
   event records the masked error. Remove references to that event from the config before
   rolling back to 0.2.31 or earlier.
+- Neither macOS build has an Apple Developer ID signature or Apple notarization.
+  macOS may ask for approval or renewed privacy permissions. Cataly's signed
+  checksums still apply.
 
 ## 0.2.31 (2026-12-20)
 
