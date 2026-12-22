@@ -5,7 +5,7 @@
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
 use super::Reads;
-use crate::host::inbox::{batch_workflow, sender_workflow};
+use crate::host::inbox::{LEAD, batch_workflow, prompt_digest, sender_workflow};
 
 pub(crate) mod anchor;
 pub(crate) mod episode;
@@ -15,6 +15,11 @@ pub(crate) mod episode;
 /// an open one (pending, sent, in doubt, failed, or still read by a relay hand-off) never is, and
 /// admission never refuses for the cap.
 const RECEIPT_CAP: i64 = 512;
+/// A category question, not a direct thread question (which can also lack retained words).
+/// The relay's answer and the lane's turn may finish in either order.
+pub(super) const CATEGORY: &str = "h.relay = 'discord' AND h.thread_owner_text IS NULL \
+    AND EXISTS (SELECT 1 FROM lanes l WHERE l.key = h.target \
+                AND l.thread IS NOT ('discord:' || h.room))";
 /// Which receipt (alias `r`) may be evicted: its message was delivered (or it stored none, or the
 /// row is gone) and no relay hand-off still reads it again. No-inbox receipts stay while their
 /// lane is fenced: they may include the uncertain steering request.
@@ -430,8 +435,8 @@ pub(super) fn write(
             resent,
         } => {
             tx.execute(
-                "UPDATE receipts SET session = ?2 WHERE inbox_id IN \
-                 (SELECT id FROM inbox WHERE delivery_id = ?1)",
+                "UPDATE receipts SET session = ?2 WHERE (inbox_id, created_ms) IN \
+                 (SELECT id, created_ms FROM inbox WHERE delivery_id = ?1)",
                 params![id, handle],
             )?;
             tx.execute(
@@ -560,7 +565,8 @@ fn send_rows(
             params![id, d.id, now],
         )?;
         tx.execute(
-            "UPDATE receipts SET session = ?2 WHERE inbox_id = ?1",
+            "UPDATE receipts SET session = ?2 WHERE inbox_id = ?1 \
+             AND created_ms = (SELECT created_ms FROM inbox WHERE id = ?1)",
             params![id, d.handle],
         )?;
     }
@@ -580,10 +586,13 @@ fn trim_receipts(
             "DELETE FROM receipts WHERE rowid IN (SELECT r.rowid FROM receipts AS r \
              WHERE r.target = ?1 AND r.session = ?2 AND {SETTLED_RECEIPT} \
              AND (?4 IS NULL OR r.request_id <> ?4) \
+             AND (?1 = ?5 OR r.request_id NOT IN (SELECT h.request_id FROM handoffs h \
+                  WHERE h.target = ?1 AND h.state = 'delivered' \
+                  AND h.answer IN ('waiting', 'posting') AND {CATEGORY})) \
              ORDER BY r.created_ms, r.rowid \
              LIMIT max(0, (SELECT COUNT(*) FROM receipts WHERE target = ?1 AND session = ?2) - ?3))"
         ),
-        params![target, session, RECEIPT_CAP, keep],
+        params![target, session, RECEIPT_CAP, keep, LEAD],
     )
     .map(drop)
 }
@@ -778,13 +787,29 @@ fn resolve(
 pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
     anchor::maintain(tx)?;
     let finished = now - FINISHED_KEEP_MS;
+    // A queued retry still needs the original outcome. An open category answer also
+    // needs the exact batch and session that own the turn, even after queue settlement.
+    let proof = format!(
+        "FROM handoffs h JOIN receipts r ON (r.target, r.request_id) = (h.target, h.request_id) \
+         JOIN inbox i ON (i.id, i.target, i.created_ms) = (r.inbox_id, r.target, r.created_ms) \
+         WHERE i.owner = 1 AND i.sender = 'owner' AND (\
+             (h.state = 'handed' AND EXISTS (SELECT 1 FROM arrival_queue q \
+              WHERE (q.relay, q.room, q.message) = (h.relay, h.room, h.message))) \
+             OR (h.state IN ('handed', 'delivered') AND h.answer IN ('waiting', 'posting') \
+                 AND {CATEGORY}))"
+    );
     tx.execute(
-        "DELETE FROM inbox WHERE state IN ('delivered', 'failed') AND updated_ms < ?1",
+        &format!(
+            "DELETE FROM inbox WHERE state IN ('delivered', 'failed') AND updated_ms < ?1 \
+             AND id NOT IN (SELECT i.id {proof})"
+        ),
         [finished],
     )?;
     tx.execute(
-        "DELETE FROM deliveries WHERE state IN ('delivered', 'failed', 'superseded', 'misdelivered') \
-         AND sent_ms < ?1",
+        &format!(
+            "DELETE FROM deliveries WHERE state IN ('delivered', 'failed', 'superseded', 'misdelivered') \
+             AND sent_ms < ?1 AND id NOT IN (SELECT i.delivery_id {proof} AND i.delivery_id IS NOT NULL)"
+        ),
         [finished],
     )?;
     tx.execute(
@@ -805,15 +830,15 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
          AND NOT EXISTS (SELECT 1 FROM lead_bindings b WHERE b.handle = s.handle)",
         [now - ONCE_KEEP_MS],
     )?;
-    // Work session handles have no row in sessions. Keep a confirmed thread receipt
-    // through normal retention, still subject to the per-session cap (HOST req. 59-60).
+    // Work handles have no row in sessions. Keep confirmed thread and category
+    // receipts through normal retention; the turn can outlive the posted answer.
     tx.execute(
         &format!(
             "DELETE FROM receipts AS r WHERE r.session IS NOT NULL \
              AND NOT EXISTS (SELECT 1 FROM sessions WHERE handle = r.session) AND {SETTLED_RECEIPT} \
              AND ((r.target, r.request_id) NOT IN (\
-                 SELECT target, request_id FROM handoffs \
-                 WHERE state = 'delivered' AND thread_owner_text IS NOT NULL) \
+                 SELECT h.target, h.request_id FROM handoffs h \
+                 WHERE h.state = 'delivered' AND (h.thread_owner_text IS NOT NULL OR ({CATEGORY}))) \
              OR NOT EXISTS (SELECT 1 FROM inbox i WHERE i.id = r.inbox_id AND i.target = r.target \
                             AND i.created_ms = r.created_ms AND i.state = 'delivered'))"
         ),
@@ -827,7 +852,126 @@ pub(super) const NEWEST_DELIVERY: &str = "SELECT id FROM deliveries \
     WHERE target = ?1 AND state IN ('sent', 'delivered', 'in_doubt') \
     ORDER BY sent_ms DESC, rowid DESC LIMIT 1";
 
+/// A status read never needs inbox bodies or a transcript scan. The oldest outstanding
+/// write identifies the process whose busy turn may be holding confirmation.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InboxStatus {
+    pub(crate) waiting: usize,
+    pub(crate) notes: usize,
+    pub(crate) owners: usize,
+    pub(crate) pending_ms: Option<i64>,
+    pub(crate) sent: usize,
+    pub(crate) sent_ms: Option<i64>,
+    pub(crate) sent_handle: Option<String>,
+    pub(crate) sent_session: Option<String>,
+    pub(crate) in_doubt: usize,
+    pub(crate) doubt_ms: Option<i64>,
+}
+
+/// A bounded group of outstanding relay work. Only owner relay status needs the oldest route.
+pub(crate) struct RelayWait {
+    pub(crate) relay: String,
+    pub(crate) phase: String,
+    pub(crate) reason: String,
+    pub(crate) since_ms: i64,
+    pub(crate) count: usize,
+    pub(crate) room: String,
+    pub(crate) message: Option<String>,
+}
+
 impl Reads {
+    /// One row per kind, including managed workflows. With one MIN, SQLite takes the
+    /// handle and session from a row at that minimum. A resend starts a new write clock.
+    pub(crate) fn inbox_status(&self, target: &str) -> rusqlite::Result<InboxStatus> {
+        let mut stmt = self.0.prepare_cached(
+            "SELECT CASE WHEN i.state <> 'pending' THEN i.state WHEN i.owner THEN 'owner' \
+             WHEN i.urgent THEN 'urgent' ELSE 'note' END AS bucket, COUNT(*), \
+             MIN(CASE i.state WHEN 'sent' THEN COALESCE(d.sent_ms, i.updated_ms) \
+                 WHEN 'in_doubt' THEN i.updated_ms ELSE i.created_ms END), d.handle, d.session_id \
+             FROM inbox i LEFT JOIN deliveries d ON d.id = i.delivery_id \
+             WHERE i.target IN (?1, ?2) AND i.state IN ('pending', 'sent', 'in_doubt') GROUP BY bucket",
+        )?;
+        let mut rows = stmt.query(params![target, workflow_target(target)])?;
+        let mut status = InboxStatus::default();
+        while let Some(row) = rows.next()? {
+            let count = usize::try_from(row.get::<_, i64>(1)?).unwrap_or(usize::MAX);
+            match row.get::<_, String>(0)?.as_str() {
+                "urgent" => status.waiting += count,
+                "owner" => {
+                    status.waiting += count;
+                    status.owners = count;
+                    status.pending_ms = row.get(2)?;
+                }
+                "sent" => {
+                    status.sent = count;
+                    status.sent_ms = row.get(2)?;
+                    status.sent_handle = row.get(3)?;
+                    status.sent_session = row.get(4)?;
+                }
+                "in_doubt" => {
+                    status.in_doubt = count;
+                    status.doubt_ms = row.get(2)?;
+                }
+                "note" => status.notes = count,
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            }
+        }
+        Ok(status)
+    }
+
+    /// The start of the current stretch of holds, not the opening of the lane or the
+    /// time of a later history note that kept it held.
+    pub(crate) fn held_since(&self, key: &str) -> rusqlite::Result<Option<i64>> {
+        self.0
+            .prepare_cached(
+                "SELECT at_ms FROM lane_history WHERE key = ?1 AND state = 'held' AND seq > \
+             COALESCE((SELECT MAX(seq) FROM lane_history WHERE key = ?1 AND state <> 'held'), 0) \
+             ORDER BY seq LIMIT 1",
+            )?
+            .query_row([key], |row| row.get(0))
+            .optional()
+    }
+
+    /// Distinct clocks: intake and reply count requests, dispatch counts parts. Outstanding
+    /// obligations survive both the recent history window and abandonment of automatic answers.
+    /// Group before returning, with one representative route at each minimum, never message text.
+    pub(crate) fn relay_waits(&self, relay: Option<&str>) -> rusqlite::Result<Vec<RelayWait>> {
+        let mut stmt = self.0.prepare_cached(
+            "WITH waits(relay, phase, reason, since_ms, room, message) AS ( \
+                SELECT relay, 'intake', 'queued', created_ms, room, message FROM arrival_queue \
+                 WHERE (?1 IS NULL OR relay = ?1) \
+                UNION ALL SELECT relay, 'intake', 'held', updated_ms, room, NULL FROM positions \
+                 WHERE held IS NOT NULL AND (?1 IS NULL OR relay = ?1) \
+                UNION ALL SELECT o.relay, 'reply', CASE \
+                    WHEN h.answer IS NULL THEN 'handoff_missing' \
+                    WHEN h.answer IN ('abandoned', 'dropped', 'posting') THEN h.answer \
+                    WHEN h.state IN ('failed', 'in_doubt') THEN h.state ELSE 'unanswered' END, \
+                    o.admitted_ms, o.room, o.message FROM owed_replies o \
+                 LEFT JOIN handoffs h USING (relay, room, message) \
+                 WHERE o.settled_ms IS NULL AND (?1 IS NULL OR o.relay = ?1) \
+                UNION ALL SELECT relay, 'dispatch', CASE \
+                    WHEN retry_done THEN 'retry_unconfirmed' WHEN uncertain THEN 'post_unconfirmed' \
+                    ELSE 'post_or_retry_pending' END, created_ms, room, \
+                    CASE WHEN instr(source, '~') > 0 THEN substr(source, 1, instr(source, '~') - 1) \
+                         ELSE source END FROM outbox_parts \
+                 WHERE state = 'pending' AND (?1 IS NULL OR relay = ?1)) \
+             SELECT relay, phase, reason, MIN(since_ms), COUNT(*), room, message FROM waits \
+             GROUP BY relay, phase, reason ORDER BY 4",
+        )?;
+        stmt.query_map([relay], |row| {
+            Ok(RelayWait {
+                relay: row.get(0)?,
+                phase: row.get(1)?,
+                reason: row.get(2)?,
+                since_ms: row.get(3)?,
+                count: usize::try_from(row.get::<_, i64>(4)?).unwrap_or(usize::MAX),
+                room: row.get(5)?,
+                message: row.get(6)?,
+            })
+        })?
+        .collect()
+    }
+
     /// Records left starting or live (recovery, HOST req. 85).
     pub(crate) fn open_sessions(&self) -> rusqlite::Result<Vec<SessionRow>> {
         let mut stmt = self.0.prepare(&format!(
@@ -958,20 +1102,52 @@ impl Reads {
             .optional()
     }
 
+    /// SQLite can reuse a retired inbox ID. Read both sides in one snapshot and
+    /// require the original admission, including its physical mailbox and digest.
+    pub(crate) fn admission(
+        &self,
+        target: &str,
+        request_id: &str,
+    ) -> rusqlite::Result<Option<Admission>> {
+        self.0
+            .query_row(
+                "SELECT i.id, i.sender, i.text, i.urgent, i.owner, i.identity, i.state, \
+                 i.delivery_id, i.created_ms, i.target, r.digest, r.inbox_id IS NULL \
+                 FROM receipts r LEFT JOIN inbox i ON i.id = r.inbox_id AND i.created_ms = r.created_ms \
+                 WHERE r.target = ?1 AND r.request_id = ?2",
+                params![target, request_id],
+                |r| {
+                    if r.get::<_, bool>(11)? {
+                        return Ok(Admission::Reserved);
+                    }
+                    let Some(address) = r.get::<_, Option<String>>(9)? else {
+                        return Ok(Admission::Expired);
+                    };
+                    let row = inbox_from_row(r)?;
+                    let matches = if sender_workflow(&row.sender).is_some() {
+                        address.strip_prefix(WORKFLOW_TARGET_PREFIX) == Some(target)
+                    } else {
+                        address == target
+                    };
+                    if !matches || prompt_digest(&row.sender, &row.text) != r.get::<_, String>(10)? {
+                        return Ok(Admission::Expired);
+                    }
+                    Ok(Admission::Inbox(row))
+                },
+            )
+            .optional()
+    }
+
     /// The text a request ID put in `target`'s inbox, as handed over; `None` once it is gone.
     pub(crate) fn received_text(
         &self,
         target: &str,
         request_id: &str,
     ) -> rusqlite::Result<Option<String>> {
-        self.0
-            .query_row(
-                "SELECT i.text FROM receipts r JOIN inbox i ON i.id = r.inbox_id \
-                 WHERE r.target = ?1 AND r.request_id = ?2",
-                params![target, request_id],
-                |r| r.get(0),
-            )
-            .optional()
+        Ok(match self.admission(target, request_id)? {
+            Some(Admission::Inbox(row)) => Some(row.text),
+            _ => None,
+        })
     }
 
     /// Whether an owner message with this request ID would be stored now and its batch recorded
@@ -1000,6 +1176,14 @@ impl Reads {
         stmt.query_map(params![role, limit], |r| r.get(0))?
             .collect()
     }
+}
+
+/// A steer never entered the inbox. By contrast an expired admission may have
+/// reached OMP and must not be sent again.
+pub(crate) enum Admission {
+    Reserved,
+    Expired,
+    Inbox(InboxRow),
 }
 
 /// A stored receipt: its message digest and the inbox row it stored, if it stored one.
@@ -1601,6 +1785,75 @@ mod receipt_cap {
         for t in tasks {
             t.await.unwrap().unwrap();
         }
+    }
+
+    #[test]
+    fn category_proof_survives_the_cap_and_maintenance_until_settlement() -> rusqlite::Result<()> {
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        crate::store::schema::migrate(&mut db, std::path::Path::new("")).unwrap();
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "INSERT INTO lanes (key,state,thread,opened_ms,revision,record)
+             VALUES ('work','running','discord:thread',1,1,'{}');
+             INSERT INTO positions (relay,room,position,updated_ms) VALUES ('discord','room',1,1);
+             INSERT INTO handoffs (relay,room,message,seq,target,request_id,digest,state,
+                                    answer,created_ms,updated_ms)
+             VALUES ('discord','room','1',1,'work','discord:room:1','d','delivered','waiting',1,1);
+             INSERT INTO deliveries (id,target,handle,session_id,session_file,kind,text,state,created_ms,sent_ms)
+             VALUES ('batch','work','handle','session','file','wake','body','delivered',1,1);
+             INSERT INTO inbox (target,sender,text,urgent,owner,state,delivery_id,created_ms,updated_ms)
+             VALUES ('work','owner','body',1,1,'delivered','batch',1,1)",
+        )?;
+        tx.execute(
+            "INSERT INTO receipts (target,request_id,digest,inbox_id,created_ms,session)
+             VALUES ('work','discord:room:1',?1,1,1,'handle')",
+            [prompt_digest("owner", "body")],
+        )?;
+        tx.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < ?1)
+             INSERT INTO receipts (target,request_id,digest,created_ms,session)
+             SELECT 'work','steer-' || i,'steer',2,'handle' FROM n",
+            [RECEIPT_CAP],
+        )?;
+        trim_receipts(&tx, "work", "handle", None)?;
+        let retained = || -> rusqlite::Result<bool> {
+            tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM handoffs h JOIN receipts r USING (target,request_id)
+                 JOIN inbox i ON (i.id,i.target,i.created_ms) = (r.inbox_id,r.target,r.created_ms)
+                 JOIN deliveries d ON d.id=i.delivery_id AND d.handle=r.session
+                 WHERE h.room='room' AND d.id='batch')",
+                [],
+                |r| r.get(0),
+            )
+        };
+        assert!(retained()?);
+        assert_eq!(
+            tx.query_row("SELECT count(*) FROM receipts", [], |r| r.get::<_, i64>(0))?,
+            RECEIPT_CAP
+        );
+        let sweep = |now| {
+            maintain(&tx, now)?;
+            crate::store::relay::maintain(&tx, now)
+        };
+        sweep(60_000)?;
+        assert!(retained()?);
+        let old = FINISHED_KEEP_MS + 2;
+        for answer in ["waiting", "posting"] {
+            tx.execute("UPDATE handoffs SET answer = ?1", [answer])?;
+            sweep(old)?;
+            assert!(retained()?, "{answer}");
+        }
+        tx.execute(
+            "UPDATE handoffs SET answer = 'posted', updated_ms = ?1",
+            [old],
+        )?;
+        sweep(old + FINISHED_KEEP_MS + 1)?;
+        for table in ["handoffs", "inbox", "deliveries", "receipts"] {
+            let count: i64 =
+                tx.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+            assert_eq!(count, 0, "{table}");
+        }
+        Ok(())
     }
 
     /// Steering applies the same cap at reservation, without losing its current in-flight ID.

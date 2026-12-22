@@ -45,7 +45,7 @@ use crate::sys::{now_ms, secrets};
 const SPILL_BYTES: usize = 64 * 1024;
 /// The owed reply keeps this much of the request (DISC-OUT req. 32).
 const OWED_UNITS: usize = 500;
-/// A work session has a day to take a category message into its journal.
+/// A work session has a day from inbox admission to take a category message into its journal.
 const DESK_WAIT_MS: i64 = 24 * 60 * 60 * 1000;
 /// Lookups of an answer room that may fail per request before its answer stays in the request's
 /// room (DISC-OUT req. 25).
@@ -53,6 +53,13 @@ const LOOKUP_TRIES: usize = 3;
 /// Outbox suffix prefix for follow-ups pinned to their audience. The platform message ID
 /// doesn't contain `~`, and `p` is outside the hex digest alphabet.
 const PROMISE_OUTBOX: &str = "~p";
+
+/// A promise key is `~p` followed by a hex digest, never `~progress~…`.
+pub(crate) fn promise_outbox(suffix: &str) -> bool {
+    suffix
+        .strip_prefix(PROMISE_OUTBOX)
+        .is_some_and(|hash| !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
 
 pub(super) fn superkit_notice(command: Command, language: Language) -> &'static str {
     let english = language == Language::English;
@@ -629,9 +636,8 @@ impl<T: Runtime> Core<T> {
     }
 
     /// Posts the answers being posted, one delivery at a time in request order (DISC-OUT req. 28).
-    /// A delivery that cannot finish now holds back every later delivery of the same answering
-    /// session (the hand-off's target), in any room, restart results included; another session's
-    /// deliveries go on. A held delivery stays pending in the outbox for the next pass.
+    /// A pending delivery holds later retries in its conversation, including restart results.
+    /// Use the request room: a thread fallback or a moved reply does not change that order.
     async fn post_answers(self: &Arc<Self>, restart_results: &[HandoffRow]) -> Result<(), String> {
         let (posting, restart_sources) = self.posting(restart_results).await?;
         let deliveries = posting.iter().map(|h| (h, h.message.as_str())).chain(
@@ -639,15 +645,15 @@ impl<T: Runtime> Core<T> {
                 .iter()
                 .zip(restart_sources.iter().map(String::as_str)),
         );
-        let mut held: HashSet<&str> = HashSet::new();
+        let mut held = HashSet::new();
         for (h, source) in deliveries {
             if *self.stop.borrow() {
                 break;
             }
-            if !held.contains(h.target.as_str())
-                && !self.post_parts(h, source, true, &mut None).await?
+            let conversation = (&h.target, &h.room);
+            if !held.contains(&conversation) && !self.post_parts(h, source, true, &mut None).await?
             {
-                held.insert(&h.target);
+                held.insert(conversation);
             }
         }
         Ok(())
@@ -888,10 +894,7 @@ impl<T: Runtime> Core<T> {
         movement: &mut Option<RoomMove>,
     ) -> Result<Option<PartOutcome>, String> {
         let suffix = source.strip_prefix(&h.message).unwrap_or(source);
-        // A promise key is `~p` followed by a hex digest, never `~progress~…`.
-        let may_move = !suffix
-            .strip_prefix(PROMISE_OUTBOX)
-            .is_some_and(|hash| hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        let may_move = !promise_outbox(suffix);
         if part.uncertain {
             let duplicate_safe = self.post.repeatable
                 && crate::relay::discord::replay_window(part.attempted_ms).is_some();
@@ -1681,16 +1684,9 @@ impl<T: Runtime> Core<T> {
         {
             return Ok(Step::Deferred);
         }
-        let mut text = self.spill(inbound, self.text_for(inbound).await);
-        if saved.is_none() {
-            self.remember_owner(inbound).await;
-        }
-        let request_id = saved.map_or_else(
-            || self.request_id(&row.room, &row.message),
-            |h| h.request_id.clone(),
-        );
         // Only a message handed to Cataly needs a lead reminder (OPC-57).
-        let route = self.lane_route(&row.room, &mut text, saved).await?;
+        let mut routing = String::new();
+        let route = self.lane_route(&row.room, &mut routing, saved).await?;
         let words = route.thread_words(inbound, &source);
         let (lane, words) = match route {
             LaneRoute::Deferred => return Ok(Step::Deferred),
@@ -1702,6 +1698,13 @@ impl<T: Runtime> Core<T> {
                 words.map(|text| OwnerWords::Thread { text, run_id }),
             ),
         };
+        if saved.is_none() {
+            self.remember_owner(inbound).await;
+        }
+        let request_id = saved.map_or_else(
+            || self.request_id(&row.room, &row.message),
+            |h| h.request_id.clone(),
+        );
         let handed = RelayWrite::Handed {
             relay: self.name.into(),
             room: row.room.clone(),
@@ -1729,23 +1732,41 @@ impl<T: Runtime> Core<T> {
                     return Ok(Step::Deferred);
                 }
             }
+            // Pin the route before deferring. A reload cannot redirect a waiting question.
+            if self.name == crate::relay::discord::intake::NAME
+                && self.lanes.room_waits(&key, &row.room).await?
+            {
+                return Ok(Step::Deferred);
+            }
             self.mark_seen(&row.room, &row.message);
-            let message = Message {
-                sender: "owner".into(),
-                text,
-                urgent: true,
-                owner: true,
-                identity: None,
-                request_id: Some(request_id),
-            };
+            let message =
+                Self::owner_message(self.handoff_text(inbound, &routing).await, request_id);
             return match self.lanes.hand_off(&key, message).await {
                 Ok(r) => self.apply(row, &r, &key).await,
                 Err(refused) => self.hold(&row.room, &row.message, &refused).await,
             };
         }
-        let text = self.answer_notice(row, text);
+        let text = self.answer_notice(row, self.handoff_text(inbound, &routing).await);
         self.lead_hand_off(row, handed, text, request_id, read_at)
             .await
+    }
+
+    fn owner_message(text: String, request_id: String) -> Message {
+        Message {
+            sender: "owner".into(),
+            text,
+            urgent: true,
+            owner: true,
+            identity: None,
+            request_id: Some(request_id),
+        }
+    }
+
+    /// Read context and spill large content only once the destination can take it.
+    async fn handoff_text(&self, inbound: &Inbound, routing: &str) -> String {
+        let mut text = self.spill(inbound, self.text_for(inbound).await);
+        text.push_str(routing);
+        text
     }
 
     /// Discord can recover before the session. Keep its hand-off queued instead of admitting
@@ -1784,10 +1805,7 @@ impl<T: Runtime> Core<T> {
             }
             return Ok(LaneRoute::Work(h.target.clone()));
         }
-        // A failed read is "no work session" as before, but never hands the room to `answer_work`.
-        let owner = self.lanes.thread_route(self.name, room).await;
-        let read = owner.is_ok();
-        let mut route = owner.ok().flatten();
+        let mut route = self.lanes.thread_route(self.name, room).await?;
         let in_work_thread = route.is_some();
         // With `[lead] lane_threads = "lead"` the lead takes a lane's thread too, told whose it is
         // (or which lanes claim it), and passes the lane its part with `lane.send`; a
@@ -1800,10 +1818,7 @@ impl<T: Runtime> Core<T> {
         }
         // A Discord message no work session's thread takes goes to the work session its category
         // names (`answer_work`), if open; it answers in this room with its turn's last words.
-        if !in_work_thread
-            && read
-            && let Some(key) = self.answer_work_for(room).await?
-        {
+        if !in_work_thread && let Some(key) = self.answer_work_for(room).await? {
             // A category's desk may fail recovery. Leave new requests unpinned so the
             // next round can resolve the category again instead of retrying a dead desk.
             if self.awaiting_resume(&key) {
@@ -2084,9 +2099,9 @@ impl<T: Runtime> Core<T> {
         h: &HandoffRow,
     ) -> Result<Step, String> {
         let receipt = if h.target == inbox::LEAD {
-            self.lead.receipt(&h.request_id).await?
+            self.lead.handoff_receipt(&h.request_id).await?
         } else {
-            self.lanes.receipt(&h.target, &h.request_id).await
+            self.lanes.receipt(&h.target, &h.request_id).await?
         };
         match receipt {
             // Confirmed or released meanwhile: its target has it, or gets it again.
@@ -2231,14 +2246,7 @@ impl<T: Runtime> Core<T> {
     ) -> Result<Receipt, String> {
         self.lead
             .deliver_live(
-                Message {
-                    sender: "owner".into(),
-                    text,
-                    urgent: true,
-                    owner: true,
-                    identity: None,
-                    request_id: Some(request_id),
-                },
+                Self::owner_message(text, request_id),
                 read_at.map(|at| (at, self.wake_latency.clone())),
             )
             .await
@@ -2252,9 +2260,9 @@ impl<T: Runtime> Core<T> {
         inbound: &Inbound,
     ) -> Result<Step, String> {
         let receipt = if h.target == inbox::LEAD {
-            self.lead.receipt(&h.request_id).await?
+            self.lead.handoff_receipt(&h.request_id).await?
         } else {
-            self.lanes.receipt(&h.target, &h.request_id).await
+            self.lanes.receipt(&h.target, &h.request_id).await?
         };
         match receipt {
             Some(r) => self.apply(row, &r, &h.target).await,
@@ -2505,7 +2513,9 @@ impl<T: Runtime> Core<T> {
             .read(move |r| {
                 let mut open = r.answers_open(name)?;
                 if name == crate::relay::discord::intake::NAME {
-                    open.extend(r.work_answers_open(name)?);
+                    // A pinned route can wait behind the other room's turn for any length
+                    // of time. Only an admitted request has an answer clock.
+                    open.extend(r.work_answers_open(name, true)?);
                 }
                 Ok((
                     open,

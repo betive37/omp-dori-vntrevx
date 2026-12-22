@@ -33,6 +33,7 @@ mod starts;
 mod startup;
 mod status;
 mod supervisor;
+mod thread_start;
 mod workspace;
 
 use std::collections::HashMap;
@@ -54,7 +55,7 @@ use crate::log;
 use crate::omp::Omp;
 use crate::params as p;
 use crate::relay::discord::Snowflake;
-use crate::store::lanes::{JournalRow, LaneDone, LaneRow, LaneWrite, Revision};
+use crate::store::lanes::{LaneDone, LaneRow, LaneWrite, Revision};
 use crate::store::lead::OwnerAdmission;
 use crate::store::{Store, StoreError};
 use crate::sys::latency::Latency;
@@ -262,6 +263,12 @@ impl LaneDialog {
     }
 }
 
+/// A start carries its admission through preparation and every supervised attempt.
+struct Admission<'a> {
+    exe: PathBuf,
+    _slot: Option<starts::Slot<'a>>,
+}
+
 /// The lanes of this hub.
 pub(crate) struct Lanes<R: Runtime> {
     env: Env<R>,
@@ -275,6 +282,8 @@ pub(crate) struct Lanes<R: Runtime> {
     /// The messages running opens make threads from (`thread_from`), each with whether a kickoff
     /// comes: marked for the whole open, before anything is journaled ([`Self::made_thread`]).
     threading: Mutex<Vec<(String, String, bool)>>,
+    /// One first Discord thread creation per source message; independent of the lane's start.
+    thread_starts: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     /// At most one proof task per lane; slow commands must not delay another lane's supervision.
     proving: Mutex<std::collections::HashSet<String>>,
     /// What the model barrier last found for a headless lane that keeps working (O11), by key.
@@ -329,6 +338,7 @@ impl<R: Runtime> Lanes<R> {
             desk_change: AsyncMutex::new(()),
             open_requests: Mutex::new(Vec::new()),
             threading: Mutex::default(),
+            thread_starts: Mutex::default(),
             proving: Mutex::default(),
             model_found: Mutex::default(),
             proof_queue: AsyncMutex::default(),
@@ -796,27 +806,26 @@ impl<R: Runtime> Lanes<R> {
     async fn admission(
         &self,
         config: &Config,
+        key: Option<&str>,
         worker: Option<&str>,
         owner: bool,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<Admission<'_>, String> {
         if let Some(worker) = worker {
-            return self.remote_admission(config, worker, owner).await;
+            return self.remote_admission(config, key, worker, owner).await;
         }
         let exe = self.env.omp.session_path(&config.omp.path)?;
         (self.env.bridge_link)()?;
-        let live = self.live_map().values().filter(|s| s.alive()).count();
-        // The lead's slot is reserved while a lead is configured, running or not, so the cap never
-        // keeps the lead from starting or waking (plan §7); the lead's own start counts no lanes.
+        // A configured lead keeps its slot even while asleep; waking never waits on lanes.
         let lead = config.lead.is_some() || (self.env.lead_live)();
-        let sessions = live + usize::from(lead);
-        if !owner && sessions >= usize::try_from(config.sessions.cap).unwrap_or(usize::MAX) {
-            return Err(format!(
-                "the session cap of {} is reached",
-                config.sessions.cap
-            ));
-        }
+        let cap = config.sessions.cap;
+        let slot = self.reserve_slot(key, crate::worker::Place::Local, |lanes| {
+            if !owner && lanes + usize::from(lead) >= usize::try_from(cap).unwrap_or(usize::MAX) {
+                return Err(format!("the session cap of {cap} is reached"));
+            }
+            Ok(())
+        })?;
         self.overlay(config)?;
-        Ok(exe)
+        Ok(Admission { exe, _slot: slot })
     }
 
     /// DESIGN 9.2 for the terminal runtime. A headless lane is fenced when `get_state.usageLimit`
@@ -952,7 +961,7 @@ impl<R: Runtime> Lanes<R> {
             "cancel" => text(self.cancel_queued(key()?).await?),
             "admission" => Ok(
                 match self
-                    .admission(&self.cfg(), p::WORKER.text(input), false)
+                    .admission(&self.cfg(), None, p::WORKER.text(input), false)
                     .await
                 {
                     Ok(_) => json!({ "admit": true, "detail": "a start may go ahead now" }),
@@ -1361,9 +1370,7 @@ impl<R: Runtime> Lanes<R> {
         }
         if let Some(m) = stored.as_object_mut() {
             m.insert(p::REQUEST.name().to_string(), json!(text));
-            if p::ORIGIN.raw(input).is_some() {
-                m.insert(p::ORIGIN.name().to_string(), json!(tag));
-            }
+            m.insert(p::ORIGIN.name().to_string(), json!(tag));
         }
         Ok(())
     }
@@ -1423,7 +1430,7 @@ impl<R: Runtime> Lanes<R> {
         {
             return Err(stop(errors, e));
         }
-        let open = match p::parse::<OpenInput>(&stored) {
+        let mut open = match p::parse::<OpenInput>(&stored) {
             Ok(open) => open,
             Err(e) => return Err(stop(errors, format!("work.open: {e}"))),
         };
@@ -1439,6 +1446,11 @@ impl<R: Runtime> Lanes<R> {
             None
         };
         let valid = record::validate(&open, &config.lanes).map_err(|e| errors.push(e));
+        // Keep the verified origin on the lane and in queued work, but preserve request
+        // digests from before thread_from alone populated the record's origin.
+        if p::ORIGIN.raw(input).is_none() {
+            open.origin = None;
+        }
         match valid {
             Ok(valid) if errors.is_empty() => {
                 Self::lead_workflow(caller, input)?;
@@ -1719,7 +1731,7 @@ impl<R: Runtime> Lanes<R> {
         digest: &str,
         thread_from: Option<&str>,
         has_kickoff: bool,
-    ) -> Result<(Record, Revision, PathBuf, Option<String>), String> {
+    ) -> Result<(Record, Revision, Admission<'_>, Option<String>), String> {
         let prior = self.open_row(&valid.key).await?;
         let reserved = self.workspace_reservation(valid, digest).await?;
         let empty = valid.checkout.is_none();
@@ -1738,9 +1750,10 @@ impl<R: Runtime> Lanes<R> {
         if empty && prior.is_none() {
             self.preflight_empty_owner(valid).await?;
         }
-        let exe = self
+        let admission = self
             .admission(
                 config,
+                Some(&valid.key),
                 valid.worker.as_deref(),
                 valid.owner_word.is_some()
                     || prior
@@ -1778,7 +1791,7 @@ impl<R: Runtime> Lanes<R> {
                 .save(&rec, Some(rev), Some("retrying the original open".into()))
                 .await?;
             let note = rec.worker.as_deref().map(workspace::empty_workspace_note);
-            return Ok((rec, rev, exe, note));
+            return Ok((rec, rev, admission, note));
         }
         let mut rec = Self::build(valid, config, crate::host::random_hex(8));
         rec.empty_kickoff_pending = empty && has_kickoff;
@@ -1795,7 +1808,7 @@ impl<R: Runtime> Lanes<R> {
         let (rev, note) = self
             .allocate_workspace(&mut rec, valid, reserved, worker_link.as_deref())
             .await?;
-        Ok((rec, rev, exe, note))
+        Ok((rec, rev, admission, note))
     }
 
     async fn preflight_empty_owner(&self, valid: &record::Validated) -> Result<(), String> {
@@ -1851,7 +1864,7 @@ impl<R: Runtime> Lanes<R> {
             None
         };
         let config = self.cfg();
-        let (rec, rev, exe, note) = self
+        let (rec, rev, admission, note) = self
             .prepare_open(
                 &config,
                 &valid,
@@ -1871,7 +1884,7 @@ impl<R: Runtime> Lanes<R> {
             .start(
                 rec,
                 rev,
-                exe,
+                admission,
                 &config,
                 startup::Ownership::FreshAttempt,
                 &mut replies::Reply::default(),
@@ -1970,146 +1983,6 @@ impl<R: Runtime> Lanes<R> {
             }
         }
         Ok(())
-    }
-
-    fn thread_source(source: &str) -> Result<(&str, &str), String> {
-        source
-            .strip_prefix("discord:")
-            .and_then(|r| r.split_once('/'))
-            .filter(|(r, m)| record::origin_ok(&format!("discord:{r}/{m}")))
-            .ok_or_else(|| "thread_from must be discord:<room>/<message>".into())
-    }
-
-    /// The thread journal's entry for `source`.
-    async fn journal(&self, source: &str) -> Result<Option<JournalRow>, String> {
-        let src = source.to_string();
-        self.env
-            .store
-            .read(move |r| r.journal(&src))
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    /// A thread for the lane from the owner's message, journaled before the request (DISC-OUT
-    /// req. 53-57). Discord gives a message one thread: once another lane's thread from it is
-    /// confirmed, this lane's thread is a thread of its own beside the message, journaled under
-    /// `<source>#<key>` (req. 55).
-    async fn thread_for(&self, key: &str, title: &str, source: &str) -> Result<String, String> {
-        let (room, message) = Self::thread_source(source)?;
-        let fingerprint = crate::config::sha256_hex(format!("create:{room}:{title}").as_bytes());
-        let first = self.journal(source).await?;
-        let alone = first
-            .as_ref()
-            .is_some_and(|j| j.state == "confirmed" && j.thread.is_some() && j.lane != key);
-        let entry = if alone {
-            format!("{source}#{key}")
-        } else {
-            source.to_string()
-        };
-        let k = key.to_string();
-        if let Some(other) = self
-            .env
-            .store
-            .read(move |r| r.journal_of_lane(&k))
-            .await
-            .map_err(|e| e.to_string())?
-            && other != entry
-        {
-            return Err("this work session already has a thread creation".into());
-        }
-        let earlier = if alone {
-            self.journal(&entry).await?
-        } else {
-            first
-        };
-        if let Some(j) = earlier {
-            return match (j.state.as_str(), j.thread) {
-                ("confirmed", Some(t)) if j.operation == fingerprint && j.lane == key => Ok(format!("discord:{t}")),
-                ("created", Some(t)) if j.operation == fingerprint && j.lane == key => Err(Self::unlinked_thread(&t, "the source link was not confirmed")),
-                _ => Err("a thread creation for this message is pending or differs; nothing was recreated".into()),
-            };
-        }
-        let journal = |state: &str, thread: Option<String>| LaneWrite::Journal {
-            source: entry.clone(),
-            lane: key.to_string(),
-            parent: room.to_string(),
-            operation: fingerprint.clone(),
-            state: state.to_string(),
-            thread,
-        };
-        self.write_thread_journal(journal("pending", None)).await?;
-        let cut: String = title.chars().take(100).collect();
-        match self.env.threads.create(room, message, &cut, alone).await {
-            Ok(thread) => self.finish_thread(thread, journal).await,
-            Err((false, why)) => {
-                let _ = self
-                    .env
-                    .store
-                    .lanes(LaneWrite::JournalDrop {
-                        source: entry.clone(),
-                    })
-                    .await;
-                Err(format!("thread not created: {why}"))
-            }
-            Err((true, why)) => Err(format!("thread creation uncertain, left pending: {why}")),
-        }
-    }
-
-    /// Make the acknowledged ID durable before the membership or source link request.
-    async fn finish_thread(
-        &self,
-        NewThread {
-            id,
-            opener,
-            add_owner,
-        }: NewThread,
-        journal: impl Fn(&str, Option<String>) -> LaneWrite,
-    ) -> Result<String, String> {
-        let state = if opener.is_some() {
-            "created"
-        } else {
-            "confirmed"
-        };
-        self.write_thread_journal(journal(state, Some(id.clone())))
-            .await
-            .map_err(|e| format!("Discord created thread {id}; recording it failed: {e}"))?;
-        if let Some(add_owner) = add_owner {
-            add_owner.await;
-        }
-        if let Some(link) = opener {
-            let seed = format!("link:{id}");
-            let posted = match self.env.threads.post(&id, &link, &seed, &[]).await {
-                Posted::Confirmed => self
-                    .write_thread_journal(journal("confirmed", Some(id.clone())))
-                    .await
-                    .map_err(|e| format!("recording the confirmed source link failed: {e}")),
-                Posted::Rejected(why) => Err(format!("source link rejected: {why}")),
-                Posted::Uncertain(why) => Err(format!("source link uncertain: {why}")),
-            };
-            posted.map_err(|why| Self::unlinked_thread(&id, &why))?;
-        }
-        Ok(format!("discord:{id}"))
-    }
-
-    async fn write_thread_journal(&self, write: LaneWrite) -> Result<(), String> {
-        match self
-            .env
-            .store
-            .lanes(write)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            LaneDone::Refused(why) => Err(why),
-            _ => Ok(()),
-        }
-    }
-
-    fn unlinked_thread(id: &str, why: &str) -> String {
-        format!(
-            "Discord created thread {id}, but the work session was not opened: {why}. \
-             Check the thread and add the source link if missing, then open with \
-             thread=\"discord:{id}\" and the original message as origin, without thread_from or kickoff."
-        )
     }
 
     /// The kickoff may have reached the agent: keep record and process, mark it for inspection.
@@ -2730,20 +2603,8 @@ impl<R: Runtime> Lanes<R> {
         &self,
         key: &str,
         request_id: &str,
-    ) -> Option<crate::host::inbox::Receipt> {
-        let (t, i) = (key.to_string(), request_id.to_string());
-        let found = self
-            .env
-            .store
-            .read(move |r| r.receipt(&t, &i))
-            .await
-            .ok()??;
-        let id = found.inbox_id?;
-        Some(
-            self.mailbox(key)
-                .receipt(Some(request_id.to_string()), id)
-                .await,
-        )
+    ) -> Result<Option<Receipt>, String> {
+        self.mailbox(key).lookup(request_id).await
     }
 
     /// The thread's status from lane state (DESIGN 12.2 C17). A closed lane leaves the thread
@@ -3210,6 +3071,42 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn replacing_a_live_session_leaves_exactly_one_slot_for_competing_starts() {
+        use crate::host::testing::{Fake, spec};
+        use crate::worker::Place;
+
+        let (store, _writer, dir) = crate::store::tests::open_temp("lane-slots");
+        let (lanes, rec) = registration_lane(store, &dir).await;
+        let fake = Fake::start();
+        let (session, _) = fake.bind(spec("old", None)).await.unwrap();
+        lanes.live_map().insert(rec.key.clone(), session);
+        let _restart = lanes
+            .reserve_slot(Some(&rec.key), Place::Local, |_| Ok(()))
+            .unwrap();
+
+        // Keep the winner's slot through both decisions, then abandon it before spawn.
+        let barrier = std::sync::Barrier::new(2);
+        let compete = |key: &str| {
+            barrier.wait();
+            lanes.reserve_slot(Some(key), Place::Local, |used| {
+                (used < 2).then_some(()).ok_or_else(|| "full".into())
+            })
+        };
+        let (one, two) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| compete("other"));
+            (compete("here"), other.join().unwrap())
+        });
+        assert_ne!(one.is_ok(), two.is_ok());
+        drop((one, two));
+        lanes
+            .reserve_slot(Some("next"), Place::Local, |used| {
+                assert_eq!(used, 1);
+                Ok(())
+            })
+            .unwrap();
+    }
+
     /// The relay can finish posting before the work session's turn-end task gets to its words.
     #[tokio::test]
     async fn only_a_matching_external_handoff_owns_the_turn_even_after_posting() {
@@ -3248,7 +3145,7 @@ mod tests {
                 stop: "stop".into(),
             };
             assert_eq!(
-                lanes.relay_answers(&rec, 1, Some(assistant)).await,
+                lanes.relay_answers(&rec, 1, Some(assistant)).await.unwrap(),
                 expected,
                 "{room}, {target}, {answer}"
             );
@@ -3706,6 +3603,32 @@ mod tests {
             "{second:?}"
         );
         assert_eq!(threads.made.lock().unwrap().len(), 1, "nothing made again");
+    }
+
+    #[tokio::test]
+    async fn a_sibling_opener_does_not_block_other_siblings() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("parallel-siblings");
+        let threads = with_opener(
+            vec![
+                Ok("51".into()),
+                Ok("52".into()),
+                Err((false, "no permission".into())),
+            ],
+            None,
+        );
+        let lanes = making(&store, &dir, &threads);
+        lanes.thread_for("first", "First", SOURCE).await.unwrap();
+        let mut second = std::pin::pin!(lanes.thread_for("second", "Second", SOURCE));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut second => panic!("opener has no answer: {result:?}"),
+                () = threads.posting.notified() => {}
+            }
+            let third = lanes.thread_for("third", "Third", SOURCE).await;
+            assert_eq!(third, Err("thread not created: no permission".into()));
+        })
+        .await
+        .expect("another sibling can reach Discord while the opener waits");
     }
 
     #[tokio::test]

@@ -1479,6 +1479,58 @@ fn lead_tool(b: &mut Bridge, session: &Value, call: &str, input: Value) -> (Stri
     )
 }
 
+/// The first session already has a worker hold. A second fits exactly, and owns that
+/// slot before its thread exists; neither consumes the hub's remaining slot.
+#[test]
+fn a_worker_counts_a_live_and_a_pending_start_once_each() {
+    let fake = FakeDiscord::start();
+    let (mut hub, repo) = lane_hub("[sessions]\ncap = 2\n");
+    let token = hub.private_file("token", "fake-token");
+    fake.channel(CH, 0, None);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n{}",
+        repo.display(),
+        fake.config(&token, OWNER, &[CH])
+    ));
+    let worker = WorkerBox::new(&hub, "box", 22);
+    enrol(&hub, &worker, "dev@box", &["--work", "2"]);
+    start(&mut hub);
+    hub.until(WAIT, || {
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
+    });
+    let (mut bridge, meta) = lead_bridge(&hub);
+    let input = |key: &str| {
+        json!({
+            "key":key, "title":key, "request":"Run on box.", "worker":"box", "cwd":repo,
+            "checks":[{"kind":"command","argv":["true"]}]
+        })
+    };
+    let first = lane(&hub, "open", &input("box-live")).unwrap();
+    assert_eq!(first["outcome"], "started", "{first}");
+
+    let source = 800_000_000_000_000_401u64;
+    fake.say(FakeDiscord::message(CH, source, OWNER, "Start another job"));
+    let route = format!("/channels/{CH}/messages/{source}/threads");
+    let held = fake.hold("POST", &route);
+    let mut second = input("box-pending");
+    second["op"] = json!("work.open");
+    second["thread_from"] = json!(format!("discord:{CH}/{source}"));
+    let opening =
+        std::thread::spawn(move || lead_tool(&mut bridge, &meta["session"], "second", second));
+    fake.wait(WAIT, |f| {
+        (!f.calls("POST", &route).is_empty()).then_some(())
+    });
+    let refused = lane(&hub, "open", &input("box-third")).unwrap_err();
+    assert!(refused.contains("its maximum of 2"), "{refused}");
+    assert_eq!(lane(&hub, "admission", &json!({})).unwrap()["admit"], true);
+    drop(held);
+    let (text, error) = opening.join().unwrap();
+    assert!(!error && text.contains("started"), "{text}");
+    assert_eq!(lane(&hub, "admission", &json!({})).unwrap()["admit"], true);
+    hub.stop();
+}
+
 #[test]
 fn worker_open_warns_when_local_git_status_fails() {
     let (mut hub, repo) = lane_hub("");

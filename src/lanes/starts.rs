@@ -2,15 +2,75 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::{Notify, watch};
+
+use super::Lanes;
+use crate::host::{Control as _, Runtime};
+use crate::worker::Place;
 
 #[derive(Default)]
 pub(super) struct Starts {
     pub(super) stopping: AtomicBool,
     active: Mutex<HashMap<String, (String, watch::Sender<bool>)>>,
+    /// From admission (before thread creation) until the live session takes over.
+    pending: Mutex<HashMap<Arc<str>, Place>>,
     finished: Notify,
+}
+
+pub(super) struct Slot<'a> {
+    starts: &'a Starts,
+    key: Arc<str>,
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.starts
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
+    }
+}
+
+impl<R: Runtime> Lanes<R> {
+    /// Check and claim under one lock. A probe has no key and claims nothing. Count the
+    /// union by key: an owner restart replaces a live session, and a successful start
+    /// publishes its session before dropping its slot.
+    pub(super) fn reserve_slot(
+        &self,
+        key: Option<&str>,
+        place: Place,
+        check: impl FnOnce(usize) -> Result<(), String>,
+    ) -> Result<Option<Slot<'_>>, String> {
+        let mut pending = self
+            .starts
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(key) = key
+            && pending.contains_key(key)
+        {
+            return Err(format!("busy: lane {key} is already starting"));
+        }
+        let live = self
+            .live_map()
+            .iter()
+            .filter(|(key, s)| {
+                !pending.contains_key(key.as_str()) && s.alive() && s.place() == place
+            })
+            .count();
+        check(live + pending.values().filter(|p| **p == place).count())?;
+        Ok(key.map(|key| {
+            let key = Arc::<str>::from(key);
+            pending.insert(Arc::clone(&key), place);
+            Slot {
+                starts: &self.starts,
+                key,
+            }
+        }))
+    }
 }
 
 pub(super) struct Starting<'a> {

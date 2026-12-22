@@ -606,21 +606,97 @@ impl Reads {
         ).optional()
     }
 
-    /// Whether the lane recorded a report in `run` after `after` and no later than `until`.
-    pub(crate) fn reported_between(
+    /// A pending or unconfirmed delivery can still enter the next batch. A confirmed one
+    /// matters only until this child has finished its turn. Do not mix the two answer routes
+    /// (the lane's own thread vs. the category relay) in that batch or turn.
+    /// A batch prepared before a turn boundary may be taken after it. A fresh idle
+    /// readback, however, ends the turn even when the confirmation commits later.
+    pub(crate) fn other_answer_route(
+        &self,
+        key: &str,
+        room: &str,
+        active: Option<(&str, i64, bool)>,
+    ) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM lanes l JOIN handoffs h ON h.target = l.key \
+             JOIN receipts r ON (r.target, r.request_id) = (h.target, h.request_id) \
+             JOIN inbox i ON (i.id, i.target, i.created_ms) = (r.inbox_id, r.target, r.created_ms) \
+             WHERE l.key = ?1 AND l.thread LIKE 'discord:%' AND h.relay = 'discord' \
+             AND (l.thread = 'discord:' || h.room) <> (l.thread = 'discord:' || ?2) \
+             AND h.state IN ('handed', 'delivered') AND i.owner = 1 AND i.sender = 'owner' \
+             AND (i.state IN ('pending', 'sent') OR (r.session = ?3 AND i.state = 'delivered' \
+             AND EXISTS (SELECT 1 FROM deliveries d WHERE d.id = i.delivery_id \
+             AND d.handle = r.session AND d.target = l.key \
+             AND (d.sent_ms >= ?4 OR (?5 AND d.confirmed_ms >= ?4))))))",
+            params![
+                key,
+                room,
+                active.map(|a| a.0),
+                active.map(|a| a.1),
+                active.is_some_and(|a| a.2)
+            ],
+            |r| r.get(0),
+        )
+    }
+
+    /// Candidates for the last owner input this child took, newest first. A sent batch
+    /// may still be queued in OMP. No batch older than a confirmed one can win.
+    /// Include batches still in flight across `after`: the hub records the send before
+    /// the RPC write. A late confirmation can also belong to an earlier turn, so only
+    /// a batch sent in this window can name the room without a matching journal event.
+    pub(crate) fn lane_owner_input(
+        &self,
+        key: &str,
+        handle: &str,
+        after: i64,
+        until: i64,
+    ) -> rusqlite::Result<Vec<(Option<String>, String, bool)>> {
+        let mut stmt = self.0.prepare(
+            "SELECT CASE WHEN d.sent_ms >= ?3 THEN h.room END, d.id, d.state = 'delivered' \
+             FROM receipts r \
+             JOIN inbox i ON (i.id, i.target, i.created_ms) = (r.inbox_id, r.target, r.created_ms) \
+             JOIN deliveries d ON d.id = i.delivery_id AND d.handle = r.session AND d.target = r.target \
+             JOIN handoffs h ON (h.target, h.request_id) = (r.target, r.request_id) \
+             WHERE r.target = ?1 AND r.session = ?2 AND h.relay = 'discord' \
+             AND h.state IN ('handed', 'delivered', 'in_doubt') AND i.owner = 1 AND i.sender = 'owner' \
+             AND i.state IN ('sent', 'delivered', 'in_doubt') AND d.sent_ms <= ?4 \
+             AND (d.sent_ms >= ?3 OR d.confirmed_ms >= ?3 OR d.state = 'sent') \
+             GROUP BY d.id ORDER BY MAX(i.id) DESC",
+        )?;
+        let mut rows = stmt.query(params![key, handle, after, until])?;
+        let mut candidates = Vec::new();
+        while let Some(row) = rows.next()? {
+            let confirmed = row.get(2)?;
+            candidates.push((row.get(0)?, row.get(1)?, confirmed));
+            if confirmed {
+                break;
+            }
+        }
+        Ok(candidates)
+    }
+
+    /// A report can speak only for the owner input already consumed when it was made.
+    /// Prefer a confirmed post to an uncertain one, and never count a definite refusal.
+    pub(crate) fn turn_report(
         &self,
         key: &str,
         run: &str,
         after: i64,
         until: i64,
-    ) -> rusqlite::Result<bool> {
-        self.0.query_row(
-            "SELECT EXISTS (SELECT 1 FROM reports WHERE key = ?1 AND run_id = ?2 \
-             AND at_ms > ?3 AND at_ms <= ?4)",
-            params![key, run, after, until],
-            |r| r.get(0),
-        )
+        input: Option<&str>,
+    ) -> rusqlite::Result<Option<String>> {
+        self.0
+            .query_row(
+                "SELECT relay FROM reports WHERE key = ?1 AND run_id = ?2 \
+                 AND at_ms > ?3 AND at_ms <= ?4 AND relay NOT LIKE 'failed:%' \
+                 AND (?5 IS NULL OR json_extract(evidence, '$.thread_input') = ?5) \
+                 ORDER BY relay = 'posted' DESC, relay = 'not posted' DESC, number DESC LIMIT 1",
+                params![key, run, after, until, input],
+                |r| r.get(0),
+            )
+            .optional()
     }
+
     pub(crate) fn journal(&self, source: &str) -> rusqlite::Result<Option<JournalRow>> {
         self.0
             .query_row(
@@ -691,6 +767,95 @@ mod tests {
              VALUES ('a', 1, 'r1', 1, 'progress', 'result', '{}', 0, 'not posted');"#,
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn maintenance_preserves_the_active_answer_route_until_turn_end() {
+        for (first, other) in [("10", "20"), ("20", "10")] {
+            let (store, _writer, dir) = crate::store::tests::open_temp("active-answer-route");
+            let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+            db.execute_batch(
+                r#"INSERT INTO lanes (key, state, thread, opened_ms, revision, record)
+                   VALUES ('a', 'running', 'discord:10', 1, 0, '{"handle":"child"}');"#,
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO handoffs (relay, room, message, seq, target, request_id, digest, state,
+                 answer, created_ms, updated_ms, thread_owner_text)
+                 VALUES ('discord', ?1, '12', 12, 'a', 'req', 'd', 'handed', 'waiting', 1, 1, ?2)",
+                params![first, (first == "10").then_some("question")],
+            )
+            .unwrap();
+            // A pinned category hand-off prevents retirement, but its day to reach
+            // the journal cannot start until there is a real inbox admission.
+            if first == "20" {
+                let (retiring, answering) = store
+                    .read(|r| {
+                        Ok((
+                            r.work_answers_open("discord", false)?,
+                            r.work_answers_open("discord", true)?,
+                        ))
+                    })
+                    .await
+                    .unwrap();
+                assert!(matches!(retiring.as_slice(), [h] if h.request_id == "req"));
+                assert_eq!(answering, Vec::new());
+            }
+            db.execute_batch(
+                "INSERT INTO inbox (id, target, sender, text, urgent, owner, state, delivery_id,
+                 created_ms, updated_ms)
+                 VALUES (1, 'a', 'owner', 'question', 1, 1, 'delivered', 'batch', 90000000, 90000001);
+                 INSERT INTO receipts (target, request_id, digest, inbox_id, created_ms, session)
+                 VALUES ('a', 'req', 'd', 1, 90000000, 'child');
+                 INSERT INTO deliveries (id, target, handle, session_id, session_file, kind,
+                 text, state, created_ms, sent_ms, confirmed_ms)
+                 VALUES ('batch', 'a', 'child', 's', 'file', 'steer', 'question',
+                         'delivered', 90000000, 90000000, 90000001);",
+            )
+            .unwrap();
+            if first == "20" {
+                let open = store
+                    .read(|r| r.work_answers_open("discord", true))
+                    .await
+                    .unwrap();
+                assert!(matches!(open.as_slice(), [h] if h.created_ms == 90_000_000));
+            }
+            db.execute_batch("UPDATE handoffs SET state = 'delivered', updated_ms = 90000001;")
+                .unwrap();
+            store.maintain(90_600_000).await.unwrap();
+            let (opposite, same, idle, open) = store
+                .read(move |r| {
+                    let active = Some(("child", 90_000_000, true));
+                    Ok((
+                        r.other_answer_route("a", other, active)?,
+                        r.other_answer_route("a", first, active)?,
+                        r.other_answer_route("a", other, Some(("child", 90_000_002, false)))?,
+                        r.work_answers_open("discord", true)?,
+                    ))
+                })
+                .await
+                .unwrap();
+            assert!(opposite && !same && !idle, "{first} then {other}");
+            // The same batch could have been prepared just before the prior turn ended.
+            // Confirmation after the boundary protects an active turn, not an idle desk.
+            db.execute("UPDATE deliveries SET sent_ms = 89999999", [])
+                .unwrap();
+            let (busy, idle) = store
+                .read(move |r| {
+                    Ok((
+                        r.other_answer_route("a", other, Some(("child", 90_000_000, true)))?,
+                        r.other_answer_route("a", other, Some(("child", 90_000_000, false)))?,
+                    ))
+                })
+                .await
+                .unwrap();
+            assert!(busy && !idle, "{first} then {other}");
+            if first == "20" {
+                assert!(matches!(open.as_slice(), [h] if h.created_ms == 90_000_000));
+            } else {
+                assert_eq!(open, Vec::new());
+            }
+        }
     }
 
     #[tokio::test]

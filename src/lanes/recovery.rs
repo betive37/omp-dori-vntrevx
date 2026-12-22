@@ -26,16 +26,17 @@ impl<R: Runtime> Lanes<R> {
         &self,
         config: &crate::config::Config,
         rec: &Record,
-    ) -> Result<PathBuf, String> {
-        let exe = self
+    ) -> Result<super::Admission<'_>, String> {
+        let admission = self
             .admission(
                 config,
+                Some(&rec.key),
                 rec.worker.as_deref(),
                 rec.pending_reopen.as_ref().is_some_and(|p| p.owner),
             )
             .await?;
         self.tern_spend(rec).await?;
-        Ok(exe)
+        Ok(admission)
     }
 
     /// `None` is the legacy no-journal case: the caller must still prove a free lease.
@@ -292,8 +293,8 @@ impl<R: Runtime> Lanes<R> {
             return "start unconfirmed; held for inspection".into();
         }
         let config = self.cfg();
-        let exe = match self.admit_restart(&config, &rec).await {
-            Ok(exe) => exe,
+        let admission = match self.admit_restart(&config, &rec).await {
+            Ok(admission) => admission,
             Err(e) => {
                 rec.lost = Some(format!("not restarted: {e}"));
                 let _ = self.save(&rec, Some(rev), Some(format!("lost: {e}"))).await;
@@ -316,7 +317,7 @@ impl<R: Runtime> Lanes<R> {
             .start(
                 rec,
                 rev,
-                exe,
+                admission,
                 &config,
                 super::startup::Ownership::ResumeExisting((id.clone(), PathBuf::from(&file))),
                 &mut super::replies::Reply::default(),

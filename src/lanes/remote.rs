@@ -178,9 +178,10 @@ impl<R: Runtime> Lanes<R> {
     pub(super) async fn remote_admission(
         &self,
         config: &Config,
+        key: Option<&str>,
         worker: &str,
         owner: bool,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<super::Admission<'_>, String> {
         let exe = self
             .env
             .omp
@@ -191,15 +192,20 @@ impl<R: Runtime> Lanes<R> {
             .get(worker)
             .ok_or_else(|| format!("no worker named {worker}"))?;
         let link = self.worker_up(worker).await?;
-        let used = link.lanes.load(std::sync::atomic::Ordering::Acquire);
-        if !owner && used >= usize::try_from(settings.lanes).unwrap_or(usize::MAX) {
-            return Err(format!(
-                "{worker} runs {used} work session(s), its maximum of {}",
-                settings.lanes
-            ));
-        }
+        let slot = self.reserve_slot(key, Place::Worker(worker.into()), |lanes| {
+            // A worker hold can already belong to a pending start. It is a floor, not
+            // another session to add to the hub's count.
+            let used = lanes.max(link.lanes.load(std::sync::atomic::Ordering::Acquire));
+            if !owner && used >= usize::try_from(settings.lanes).unwrap_or(usize::MAX) {
+                return Err(format!(
+                    "{worker} runs {used} work session(s), its maximum of {}",
+                    settings.lanes
+                ));
+            }
+            Ok(())
+        })?;
         self.overlay(config)?;
-        Ok(exe)
+        Ok(super::Admission { exe, _slot: slot })
     }
 
     /// The worker's clone of the hub checkout's origin, fetched, and a worktree at the requested

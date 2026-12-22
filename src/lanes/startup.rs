@@ -73,7 +73,7 @@ impl<R: Runtime> Lanes<R> {
         self: &Arc<Self>,
         mut rec: Record,
         mut rev: Revision,
-        exe: PathBuf,
+        admission: super::Admission<'_>,
         config: &Config,
         ownership: Ownership,
         reply: &mut super::replies::Reply,
@@ -90,7 +90,7 @@ impl<R: Runtime> Lanes<R> {
             let spec = self
                 .start_spec(&rec, crate::host::random_hex(8), ownership.identity())
                 .map_err(|e| StartError::Refused(e.to_string()))?;
-            let runtime = (self.env.make)(config, &exe, rec.runtime);
+            let runtime = (self.env.make)(config, &admission.exe, rec.runtime);
             let launch = supervisor::Launch {
                 record: &mut rec,
                 revision: &mut rev,
@@ -114,6 +114,7 @@ impl<R: Runtime> Lanes<R> {
         };
         self.live_map()
             .insert(rec.key.clone(), Arc::clone(&session));
+        drop(admission);
         rec.session_id = Some(started.session_id.clone());
         rec.session_file = Some(started.file.clone());
         rec.pid = started.pid;

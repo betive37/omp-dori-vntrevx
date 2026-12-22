@@ -354,6 +354,40 @@ fn a_category_answer_with_a_work_send_steer_is_only_posted_to_its_request() {
     );
 }
 
+/// In a single run, a steer after a final message can produce a second final before
+/// `agent_end`. The first answers the category; the second belongs to the thread.
+#[test]
+fn a_late_work_send_gets_its_own_answer_after_the_category_reply() {
+    let fake = FakeDiscord::start();
+    let thread = "800000000000000307";
+    let (mut hub, file, asked) = desk_hub(&fake, thread);
+    desk_idle(&hub);
+    hub.fixture("omp", "hold", Some("DESK_HOLD"));
+    hub.fixture("omp", "hold-busy", Some(""));
+    hub.fixture("omp", "early-answer.json", Some("\"CATEGORY_REPLY\""));
+    hub.fixture("omp", "lane-answer.json", Some("\"STEER_REPLY\""));
+    fake.say(FakeDiscord::message(CH, asked, OWNER, "DESK_HOLD question"));
+    in_file(&hub, &file, "CATEGORY_REPLY");
+    desk_working(&hub);
+    hub.call(
+        "lane",
+        json!({"op":"send", "key":"w-3", "text":"Late detail", "steer":true, "id":"late"}),
+    )
+    .unwrap();
+    in_file(&hub, &file, "Late detail");
+    hub.fixture("omp", "release", Some(""));
+    fake.wait(WAIT, |f| posts_with(f, CH, "CATEGORY_REPLY").pop());
+    fake.wait(WAIT, |f| posts_with(f, thread, "STEER_REPLY").pop());
+    assert!(hub.stop().success());
+    assert_eq!(replies_to(&fake, CH, "CATEGORY_REPLY"), [asked.to_string()]);
+    assert_eq!(posts_with(&fake, thread, "STEER_REPLY").len(), 1);
+    assert_eq!(posts_with(&fake, CH, "STEER_REPLY"), Vec::<String>::new());
+    assert_eq!(
+        posts_with(&fake, thread, "CATEGORY_REPLY"),
+        Vec::<String>::new()
+    );
+}
+
 /// A steer that enters a running turn is answered as before: the final message replies to the
 /// last request, not twice or against a boundary that doesn't exist.
 #[test]
@@ -688,7 +722,8 @@ fn a_category_answer_backlog_keeps_each_room_and_request() {
         (!f.calls("POST", &route).is_empty()).then_some(())
     });
     assert_eq!(fake.bot_messages(CH), Vec::<Value>::new());
-    assert_eq!(fake.bot_messages(CH2), Vec::<Value>::new());
+    fake.wait(WAIT, |f| posts_with(f, CH2, "BACKLOG_SECOND").pop());
+    assert_eq!(posts_with(&fake, CH, "BACKLOG_THIRD"), Vec::<String>::new());
     fake.unscript_in(CH);
     for &(room, marker, _) in &asked {
         fake.wait(WAIT, |f| posts_with(f, room, marker).pop());

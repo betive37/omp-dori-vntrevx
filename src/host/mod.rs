@@ -208,7 +208,7 @@ impl Timing {
 /// The distinction within a working readback that matters to inbox delivery. An interrupted
 /// background wait is idle for input, but still awaiting for rollover.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Activity {
+pub(crate) enum Activity {
     Streaming,
     Awaiting,
     Other,
@@ -556,7 +556,7 @@ pub(crate) struct Snapshot {
     #[serde(skip)]
     pub(crate) turn_ended_ms: Option<i64>,
     #[serde(skip)]
-    activity: Activity,
+    pub(crate) activity: Activity,
     /// The hub's own interrupt ended a turn that still awaits background work: OMP starts no turn
     /// for that work, so the session takes input and its inbox goes out, while stop, update,
     /// idle-sleep, rollover and a work session's close wait for OMP to settle (HOST req. 62).
