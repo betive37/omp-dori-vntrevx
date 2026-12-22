@@ -4179,6 +4179,67 @@ fn owner_return_brings_one_digest_to_the_lead() {
     assert!(hub.stop().success());
 }
 
+/// A category overrides the global thread policy. Only the parent-room message reaches Cataly.
+#[test]
+fn direct_work_thread_messages_leave_the_away_digest_for_the_lead() {
+    const CATEGORY: &str = "600000000000000900";
+    let fake = FakeDiscord::start();
+    let thread = "800000000000000086";
+    let (mut hub, file, first) = lane_thread_to_lead(
+        &fake,
+        thread,
+        "lane_threads = \"cataly\"\n",
+        &format!("[lead.categories.{CATEGORY}]\nwork_threads = \"work\"\n"),
+        Some(CATEGORY),
+    );
+    fake.say(FakeDiscord::message(CH, first, OWNER, "before leaving"));
+    let original = first.to_string();
+    fake.wait(WAIT, |f| {
+        f.creates()
+            .into_iter()
+            .find(|c| reference(c).as_deref() == Some(&original))
+    });
+    // Age the real hand-off instead of waiting through the configured absence.
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE meta SET value = value - 86400000 WHERE key = 'owner_last_ms'",
+            [],
+        )
+        .unwrap(),
+        1
+    );
+    let digests = || {
+        hub.events()
+            .iter()
+            .filter(|e| e["kind"] == "owner.digest")
+            .count()
+    };
+    for n in 1..=3 {
+        let text = format!("work thread question {n}");
+        fake.say(FakeDiscord::message(thread, first + n, OWNER, &text));
+        hub.until(WAIT, || {
+            std::fs::read_to_string(&file)
+                .unwrap_or_default()
+                .contains(&text)
+                .then_some(())
+        });
+    }
+    assert_eq!(digests(), 0);
+    let back = FakeDiscord::message(CH, first + 4, OWNER, "back with Cataly");
+    fake.say(back.clone());
+    fake.gw(Gw::Dispatch("MESSAGE_CREATE", back));
+    hub.until(WAIT, || {
+        requests(&hub)
+            .iter()
+            .any(|r| r.contains("back with Cataly"))
+            .then_some(())
+    });
+    hub.until(WAIT, || (digests() > 0).then_some(()));
+    assert_eq!(digests(), 1);
+    assert!(hub.stop().success());
+}
+
 /// Messages sent while Cataly cannot take them are tried again every round. The owner's return
 /// still brings one digest, once Cataly takes the first of them.
 #[test]

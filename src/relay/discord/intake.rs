@@ -1867,16 +1867,6 @@ impl<T: Runtime> Intake<T> {
             self.pipeline.core.taken(row).await?;
             return Ok(Step::Done);
         }
-        let previous = self
-            .store
-            .read(|r| r.meta("owner_last_ms"))
-            .await
-            .ok()
-            .flatten()
-            .and_then(|v| v.parse::<i64>().ok());
-        let away = crate::jobs::duration_ms(self.settings().away);
-        // A stop word is no return: it would wake Cataly with a digest right after stopping it.
-        let stop_word = self.pipeline.core.stop_word(&inbound);
         // A configured work session can claim any snowflake. Only Discord's watch
         // scope can attest that it really names a thread, including a listed one.
         let source =
@@ -1889,18 +1879,13 @@ impl<T: Runtime> Intake<T> {
             .pipeline
             .core
             .hand_off(row, &inbound, read_at, source)
-            .await;
-        // A deferred message is tried again every round and moves `owner_last_ms` only once it is
-        // handed over: until then the owner's return has not reached anyone.
-        let handed = matches!(step, Ok(Step::Done | Step::Waiting));
-        if let Some(previous) = previous
-            && handed
-            && !stop_word
-            && now_ms() - previous >= away
+            .await?;
+        if let Step::OwnerInterval { previous_ms, at_ms } = step
+            && at_ms.saturating_sub(previous_ms) >= crate::jobs::duration_ms(self.settings().away)
         {
-            self.digest(previous);
+            self.digest(previous_ms);
         }
-        step
+        Ok(step)
     }
 }
 
