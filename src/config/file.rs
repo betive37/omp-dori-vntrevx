@@ -37,6 +37,11 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    /// The underlying file, independent of its spelling or which link led to it.
+    pub(crate) fn file_id(&self) -> Option<(u64, u64)> {
+        self.identity.map(|(volume, file, ..)| (volume, file))
+    }
+
     pub(crate) fn digest(&self) -> String {
         self.bytes
             .as_deref()

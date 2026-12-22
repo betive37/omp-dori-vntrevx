@@ -47,7 +47,7 @@ fn hub() -> (FakeDiscord, TestHub, PathBuf, PathBuf) {
         private(&mine, MINE);
         private(&more, MORE);
         format!(
-            "instructions = \"{}\"\nguidance_files = [\"{}\"]\n",
+            "answers = \"tool\"\ninstructions = \"{}\"\nguidance_files = [\"{}\"]\n",
             mine.display(),
             more.display()
         )
@@ -56,22 +56,65 @@ fn hub() -> (FakeDiscord, TestHub, PathBuf, PathBuf) {
     (fake, hub, mine, more)
 }
 
-/// Every combination of the conditions: the first one unmet names the refusal, the file keeps its
-/// bytes and the owner's message is not spent, so the last call, with all met, still runs on it.
+/// The approval code is taken from the actual outbound message, never from a model answer.
+fn posted(fake: &FakeDiscord) -> (String, String) {
+    let post = fake
+        .bot_messages(CH)
+        .into_iter()
+        .rev()
+        .find_map(|m| {
+            let text = m["content"].as_str()?;
+            text.starts_with("Guidance proposal")
+                .then(|| text.to_string())
+        })
+        .unwrap();
+    let line = post.lines().last().unwrap();
+    let (command, _) = line.rsplit_once(' ').unwrap();
+    assert!(command.starts_with("approve guidance "), "{post}");
+    (command.into(), post)
+}
+
+/// Discord carries send time in the snowflake. Advance past even the last millisecond of
+/// registration so the next message is demonstrably later, without changing the hub's clock.
+fn fresh_id(hub: &TestHub) -> u64 {
+    let millis = || {
+        let elapsed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        u64::try_from(elapsed.as_millis()).unwrap() - 1_420_070_400_000
+    };
+    let start = millis();
+    hub.until(WAIT, || {
+        let now = millis();
+        (now > start).then_some(now << 22)
+    })
+}
+
+fn reply(fake: &FakeDiscord, hub: &TestHub, room: &str, text: &str) -> String {
+    let id = fresh_id(hub);
+    fake.say(FakeDiscord::message(room, id, OWNER, text));
+    hub.until(WAIT, || handed(hub, id).then_some(()));
+    format!("discord:{room}/{id}")
+}
+
+fn apply(message: &str) -> Value {
+    json!({ "op": "guidance.apply", "message": message })
+}
+
 #[test]
-fn every_unmet_condition_refuses_and_leaves_the_owners_message_unspent() {
+fn invalid_proposals_cannot_change_the_files() {
     let (fake, mut hub, mine, more) = hub();
     let (mut b, meta) = lead_bridge(&hub);
     let s = meta["session"].clone();
-    let said = owner_says(&fake, &hub, 800_000_000_000_000_701, "1222-1 please");
+    let said = owner_says(&fake, &hub, superkit_message_base(), "show guidance here");
     let (review, err) = lead_tool(&mut b, &s, "review", json!({ "op": "guidance.review" }));
     assert!(!err, "{review}");
     let now = digest(&review, &mine);
     let copy = mine.with_file_name(format!("mine.md.{}.bak", &now[..12]));
-    // Refusals of the edits themselves: none repeats the text, spends the message or keeps a copy.
     let edit = |old: &str, new: &str| json!({ "old": old, "new": new });
     for (n, (edits, why)) in [
-        (json!([]), "change nothing"),
+        (json!([]), "1 to 16"),
+        (json!(vec![edit("Korean", "English"); 17]), "1 to 16"),
         (json!([edit("", "Korean")]), "old is empty"),
         (json!([edit(".\n", "Korean")]), "more than once"),
         (
@@ -85,7 +128,7 @@ fn every_unmet_condition_refuses_and_leaves_the_owners_message_unspent() {
     .into_iter()
     .enumerate()
     {
-        let input = json!({ "op": "guidance.apply", "message": said.own, "path": mine,
+        let input = json!({ "op": "guidance.propose", "message": said.own, "path": mine,
                             "digest": now, "edits": edits });
         let (answer, err) = lead_tool(&mut b, &s, &format!("edits{n}"), input);
         assert!(err && answer.contains(why), "{why}: {answer}");
@@ -101,56 +144,106 @@ fn every_unmet_condition_refuses_and_leaves_the_owners_message_unspent() {
         &format!("{MORE}{}", "x".repeat((1 << 20) - MORE.len())),
     );
     let (full, _) = lead_tool(&mut b, &s, "full", json!({ "op": "guidance.review" }));
-    let input = json!({ "op": "guidance.apply", "message": said.own, "path": more,
+    let input = json!({ "op": "guidance.propose", "message": said.own, "path": more,
                         "digest": digest(&full, &more), "edits": [edit("Korean", "Korean!")] });
     let (answer, err) = lead_tool(&mut b, &s, "grow", input);
     assert!(err && answer.contains("larger than 1 MiB"), "{answer}");
     assert_eq!(copies(&more), Vec::<PathBuf>::new());
-    for met in 0_u8..64 {
-        let is = |bit: u8| met & (1 << bit) != 0;
-        mode(&mine, if is(2) { 0o600 } else { 0o644 });
-        if is(5) {
-            let _ = std::fs::remove_file(&copy);
-        } else {
-            private(&copy, "someone else's");
-        }
-        let old = if is(4) {
-            "Use the old script until May.\n"
-        } else {
-            "Answer in English."
-        };
-        let input = json!({
-            "op": "guidance.apply",
-            "message": if is(0) { &said.own } else { &said.stranger },
-            "path": if is(1) { mine.clone() } else { hub.root.join("other.md") },
-            "digest": if is(3) { now.clone() } else { "0".repeat(64) },
-            "edits": [{ "old": old, "new": "" }],
-        });
-        let (answer, err) = lead_tool(&mut b, &s, &format!("apply{met}"), input);
-        for text in TEXT {
-            assert!(
-                !answer.contains(text),
-                "{met:06b} repeats {text:?}: {answer}"
-            );
-        }
-        let expected = match (0..6).find(|bit| !is(*bit)) {
-            Some(0) => "not an owner message",
-            Some(1) => "not a file guidance.review lists",
-            Some(2) => "chmod go",
-            Some(3) => "review it again",
-            Some(4) => "edit 1: old is not in the file",
-            Some(_) => "holds something else",
-            None => "1 edit(s) made",
-        };
-        assert!(answer.contains(expected), "{met:06b}: {answer}");
-        assert_eq!(err, met != 63, "{met:06b}: {answer}");
-        let kept = if err {
-            MINE
-        } else {
-            "Answer in Korean.\nNever spend money.\n"
-        };
-        assert_eq!(read(&mine), kept, "{met:06b}");
+    drop(b);
+    hub.stop();
+}
+
+#[test]
+fn rejected_writes_leave_the_exact_selection_available() {
+    let (fake, mut hub, mine, more) = hub();
+    let (mut b, meta) = lead_bridge(&hub);
+    let s = meta["session"].clone();
+    let said = owner_says(&fake, &hub, superkit_message_base(), "show guidance here");
+    let (review, err) = lead_tool(&mut b, &s, "review", json!({ "op": "guidance.review" }));
+    assert!(!err, "{review}");
+    let now = digest(&review, &mine);
+    let copy = mine.with_file_name(format!("mine.md.{}.bak", &now[..12]));
+    let edit = |old: &str, new: &str| json!({ "old": old, "new": new });
+    let proposal = json!({
+        "op": "guidance.propose", "message": said.own, "path": mine, "digest": now,
+        "edits": [edit("Use the old script until May.\n", ""), edit("Korean", "English")]
+    });
+    let unrelated = reply(&fake, &hub, CH, "how is the review going?");
+    for (i, (field, value, why)) in [
+        ("message", json!(unrelated), "show guidance here"),
+        ("path", json!(hub.root.join("other.md")), "not a file"),
+        ("digest", json!("0".repeat(64)), "review it again"),
+        ("message", json!(said.stranger), "not an owner message"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut bad = proposal.clone();
+        bad[field] = value;
+        let (answer, err) = lead_tool(&mut b, &s, &format!("bad-{i}"), bad);
+        assert!(err && answer.contains(why), "{answer}");
     }
+    assert!(
+        fake.bot_messages(CH)
+            .iter()
+            .all(|m| !m["content"].as_str().unwrap().contains("approve guidance "))
+    );
+    let (answer, err) = lead_tool(&mut b, &s, "propose", proposal);
+    assert!(!err, "{answer}");
+    let (code, post) = posted(&fake);
+    assert!(post.contains(&now) && post.contains("mine.md"), "{post}");
+    assert!(post.contains("1. \"Use the old script until May.\\n\" -> \"\""));
+    assert!(post.contains("2. \"Korean\" -> \"English\""));
+    assert!(post.ends_with(&format!("{code} 1,2")));
+    let id = fresh_id(&hub);
+    let mut edited = FakeDiscord::message(CH, id, OWNER, &format!("{code} 2"));
+    edited["edited_timestamp"] = json!("2026-01-01T00:00:01Z");
+    fake.say(edited);
+    hub.until(WAIT, || handed(&hub, id).then_some(()));
+    let (why, err) = lead_tool(&mut b, &s, "edited", apply(&format!("discord:{CH}/{id}")));
+    assert!(err && why.contains("original, unedited"), "{why}");
+    let superseded = reply(&fake, &hub, CH, &format!("{code} 2"));
+    let approval = reply(&fake, &hub, CH, &format!("{code} 1"));
+    let (why, err) = lead_tool(&mut b, &s, "stale", apply(&superseded));
+    assert!(err && why.contains("supersedes"), "{why}");
+    for (field, value) in [
+        ("path", json!(more)),
+        ("digest", json!(now)),
+        ("edits", json!([edit("Never spend money.", "")])),
+    ] {
+        let mut extra = apply(&approval);
+        extra[field] = value;
+        let (answer, err) = lead_tool(&mut b, &s, &format!("extra-{field}"), extra);
+        assert!(err && answer.contains("only op and message"), "{answer}");
+    }
+    mode(&mine, 0o644);
+    let (why, err) = lead_tool(&mut b, &s, "public", apply(&approval));
+    assert!(err && why.contains("chmod go"), "{why}");
+    mode(&mine, 0o600);
+    private(&mine, &format!("{MINE}Mine.\n"));
+    let (why, err) = lead_tool(&mut b, &s, "changed", apply(&approval));
+    assert!(err && why.contains("review it again"), "{why}");
+    assert_eq!(read(&mine), format!("{MINE}Mine.\n"));
+    assert!(!copy.exists());
+    private(&mine, MINE);
+    // Replacing the configured node with another file of identical bytes is not an approval
+    // for that other file. Restore the very same node to retry.
+    let original = hub.root.join("original");
+    std::fs::rename(&mine, &original).unwrap();
+    private(&mine, MINE);
+    let (why, err) = lead_tool(&mut b, &s, "other-file", apply(&approval));
+    assert!(err && why.contains("review it again"), "{why}");
+    assert!(!copy.exists());
+    std::fs::rename(&original, &mine).unwrap();
+    private(&copy, "someone else's");
+    let (why, err) = lead_tool(&mut b, &s, "backup", apply(&approval));
+    assert!(err && why.contains("holds something else"), "{why}");
+    assert_eq!(read(&copy), "someone else's");
+    assert_eq!(read(&mine), MINE);
+    std::fs::remove_file(&copy).unwrap();
+    let (done, err) = lead_tool(&mut b, &s, "approved", apply(&approval));
+    assert!(!err && done.contains("1 edit(s) made"), "{done}");
+    assert_eq!(read(&mine), "Answer in Korean.\nNever spend money.\n");
     assert_eq!(read(&copy), MINE);
     assert_eq!(
         std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
@@ -160,90 +253,116 @@ fn every_unmet_condition_refuses_and_leaves_the_owners_message_unspent() {
     hub.stop();
 }
 
-/// One answer changes each file once, also over a hub restart; a forward or a quoted message is no
-/// answer, a file edited since the review and a symlink are left alone, and no event keeps the text.
 #[test]
-fn one_answer_changes_each_reviewed_file_once() {
+fn only_the_later_approval_in_the_posted_room_selects_a_live_proposal_once() {
     let (fake, mut hub, mine, more) = hub();
     let (mut b, meta) = lead_bridge(&hub);
-    let mut s = meta["session"].clone();
-    let said = owner_says(&fake, &hub, 800_000_000_000_000_711, "1222-1 and 1222-2");
+    let s = &meta["session"];
+    let base = superkit_message_base();
+    let said = owner_says(&fake, &hub, base, "review guidance here");
     let mut n = 0;
-    let mut call = |b: &mut Bridge, s: &Value, input: Value| {
+    let mut call = |input: Value| {
         n += 1;
-        lead_tool(b, s, &format!("guidance{n}"), input)
+        lead_tool(&mut b, s, &format!("guidance{n}"), input)
     };
     let review = json!({ "op": "guidance.review" });
-    let apply = |path: &Path, digest: &str, old: &str, message: &str| {
-        json!({ "op": "guidance.apply", "message": message, "path": path, "digest": digest,
-                "edits": [{ "old": old, "new": "" }] })
-    };
-
-    let (first, err) = call(&mut b, &s, review.clone());
+    let (first, err) = call(review.clone());
     assert!(!err, "{first}");
     for text in TEXT {
         assert!(!first.contains(text), "{first}");
     }
-    let (at_mine, at_more) = (digest(&first, &mine), digest(&first, &more));
-    let line = "Answer in Korean.\n";
-    for message in [&said.forward, &said.quoted] {
-        let (why, err) = call(&mut b, &s, apply(&more, &at_more, line, message));
+    let proposal = |path: &Path| {
+        json!({ "op": "guidance.propose", "message": said.own, "path": path,
+                "digest": digest(&first, path), "edits": [
+                    {"old": "Answer in Korean.\n", "new": ""},
+                ] })
+    };
+    let (answer, err) = call(proposal(&mine));
+    assert!(!err, "{answer}");
+    let (old, _) = posted(&fake);
+    let early = base + 4;
+    fake.say(FakeDiscord::message(CH, early, OWNER, &format!("{old} 1")));
+    hub.until(WAIT, || handed(&hub, early).then_some(()));
+    let (why, err) = call(apply(&format!("discord:{CH}/{early}")));
+    assert!(err && why.contains("after the proposal"), "{why}");
+    let replaced = reply(&fake, &hub, CH, &format!("{old} 1"));
+    let mut newer = proposal(&mine);
+    newer["path"] = json!(mine.parent().unwrap().join(".").join("mine.md"));
+    newer["edits"] = json!([{"old": "May", "new": "June"}]);
+    let (answer, err) = call(newer);
+    assert!(!err, "{answer}");
+    let (current, _) = posted(&fake);
+    let (answer, err) = call(proposal(&more));
+    assert!(!err, "{answer}");
+    let (other, _) = posted(&fake);
+    for message in [
+        &said.own,
+        &said.forward,
+        &said.quoted,
+        &said.stranger,
+        &replaced,
+    ] {
+        let (why, err) = call(apply(message));
         assert!(err, "{why}");
     }
-    let (done, err) = call(&mut b, &s, apply(&more, &at_more, line, &said.own));
+    let other_room = reply(&fake, &hub, THREAD, &format!("{other} 1"));
+    let (why, err) = call(apply(&other_room));
+    assert!(err && why.contains("no current"), "{why}");
+    for text in [
+        format!("> {other} 1"),
+        format!("{other} 1 unless the owner objects"),
+        format!("{other} 1,2"),
+        format!("{other} 1{}unless", " ".repeat(500)),
+        "approve guidance missing 1".into(),
+    ] {
+        let (why, err) = call(apply(&reply(&fake, &hub, CH, &text)));
+        assert!(err, "{why}");
+    }
+    assert_eq!((read(&mine), read(&more)), (MINE.into(), MORE.into()));
+    assert!(copies(&mine).is_empty() && copies(&more).is_empty());
+    let yes = reply(&fake, &hub, CH, &format!("{other} 1"));
+    let (done, err) = call(apply(&yes));
     assert!(!err && done.contains("chat.restart"), "{done}");
     assert_eq!(read(&more), "Keep reports short.\n");
-    let (after, _) = call(&mut b, &s, review.clone());
-    let now = format!("digest now {}.", digest(&after, &more));
-    assert!(done.contains(&now), "{done}");
-
-    // The owner edits the other file after the review: his edit stays, his message is not spent.
-    private(&mine, &format!("{MINE}Mine.\n"));
-    let (why, err) = call(&mut b, &s, apply(&mine, &at_mine, line, &said.own));
-    assert!(err && why.contains("review it again"), "{why}");
-    assert_eq!(read(&mine), format!("{MINE}Mine.\n"));
-    let (again, _) = call(&mut b, &s, review.clone());
-    let (done, err) = call(
-        &mut b,
-        &s,
-        apply(&mine, &digest(&again, &mine), line, &said.own),
-    );
-    assert!(!err, "{done}");
-    assert_eq!(copies(&mine).len(), 1);
-
-    // Restarted: the message stays spent for this file, and a repeated call changes nothing.
-    drop(b);
-    hub.stop();
-    start(&mut hub);
-    let (mut b, meta) = lead_bridge(&hub);
-    s = meta["session"].clone();
-    let (why, err) = call(&mut b, &s, apply(&more, &at_more, line, &said.own));
-    assert!(err && why.contains("review it again"), "{why}");
-    let (again, _) = call(&mut b, &s, review.clone());
-    let kept = copies(&more);
-    // Another spelling of the path is the same file.
-    let dotted = more.parent().unwrap().join(".").join("more.md");
-    for path in [&more, &dotted] {
-        let spent = apply(path, &digest(&again, &more), "Keep", &said.own);
-        let (why, err) = call(&mut b, &s, spent);
-        assert!(err && why.contains("once per owner message"), "{why}");
-    }
-    assert_eq!(copies(&more), kept);
-    assert_eq!(read(&more), "Keep reports short.\n");
-
-    let target = hub.root.join("target.md");
-    std::fs::rename(&more, &target).unwrap();
-    std::os::unix::fs::symlink(&target, &more).unwrap();
-    let (again, err) = call(&mut b, &s, review);
-    assert!(
-        !err && again.contains("cannot be changed") && again.contains("symlink"),
-        "{again}"
-    );
+    assert_eq!(read(&mine), MINE);
+    let (after, _) = call(review.clone());
+    assert!(done.contains(&format!("digest now {}.", digest(&after, &more))));
+    let (why, err) = call(apply(&yes));
+    assert!(err && why.contains("no current"), "{why}");
     let events = serde_json::to_string(&hub.events()).unwrap();
     assert!(events.contains("guidance.apply"), "the change is on record");
     for text in TEXT {
         assert!(!events.contains(text), "{text:?} is in the events");
     }
+    let pending = reply(&fake, &hub, CH, &format!("{current} 1"));
+    drop(b);
+    hub.stop();
+    start(&mut hub);
+    let (mut b, meta) = lead_bridge(&hub);
+    let s = &meta["session"];
+    for (key, message) in [("spent", yes), ("pending", pending)] {
+        let (why, err) = lead_tool(&mut b, s, key, apply(&message));
+        assert!(err && why.contains("no current"), "{why}");
+    }
+    assert_eq!(read(&mine), MINE);
+    drop(b);
+    hub.stop();
+}
+
+#[test]
+fn the_review_refuses_symlinks() {
+    let (_fake, mut hub, _mine, more) = hub();
+    let (mut b, meta) = lead_bridge(&hub);
+    let s = &meta["session"];
+    let review = json!({ "op": "guidance.review" });
+    let target = hub.root.join("target.md");
+    std::fs::rename(&more, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &more).unwrap();
+    let (again, err) = lead_tool(&mut b, s, "symlink", review);
+    assert!(
+        !err && again.contains("cannot be changed") && again.contains("symlink"),
+        "{again}"
+    );
     drop(b);
     hub.stop();
 }

@@ -428,11 +428,11 @@ params! {
     /// A submission's evidence.
     EVIDENCE: "evidence", Type::Text, "what shows it (a link or path), and what you did not check", [Lead, Lane], false;
     /// A worktree path.
-    PATH: "path", Type::Text, "a worktree path; guidance.apply: the file as guidance.review lists it", [Lead, Lane], false;
+    PATH: "path", Type::Text, "a worktree path; guidance.propose: the file as guidance.review lists it", [Lead, Lane], false;
     /// The reviewed state of a guidance file.
-    DIGEST: "digest", Type::Text, "guidance.apply: the file's digest as guidance.review lists it", [Lead], false;
+    DIGEST: "digest", Type::Text, "guidance.propose: the file's digest as guidance.review lists it", [Lead], false;
     /// Changes to a guidance file.
-    EDITS: "edits", Type::Each(&Type::Object(EDIT_FIELDS)), "guidance.apply: the changes to the file, all or none", [Lead], false;
+    EDITS: "edits", Type::Each(&Type::Object(EDIT_FIELDS)), "guidance.propose: 1 to 16 numbered changes to show the owner, in order", [Lead], false;
     /// Who the work session needs a reply from.
     NEEDS: "needs", Type::Choice(&["owner", "cataly", "lead"]), "who needs to respond: owner or cataly (lead is deprecated)", [Lane], false;
     /// A voice request ID.

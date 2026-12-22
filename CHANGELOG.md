@@ -3,9 +3,10 @@
 ## Unreleased
 
 - Ask Cataly to review its standing guidance, once or every week. It proposes what to remove, merge
-  or move in `[cataly] instructions` and the new `[cataly] guidance_files`, and changes only the items
-  you name, keeping a copy of the original. Off until you ask. Before rolling back, cancel the
-  `guidance-review` timer and remove `guidance_files` from the config.
+  or move in `[cataly] instructions` and the new `[cataly] guidance_files`. Send `show guidance here`
+  to see the exact edits. Reply with the approval line shown for each file, keeping only the item
+  numbers you want. The hub keeps a copy of the original. Off until you ask. Before rolling back,
+  cancel the `guidance-review` timer and remove `guidance_files` from the config.
 
 ## 0.2.32 (2026-12-21)
 

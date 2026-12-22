@@ -241,9 +241,22 @@ fn remove_if(path: &Path, text: &str) {
     }
 }
 
+/// Refuse ambiguous or extra markers too: `find` alone would miss a second block.
+pub(super) fn same_block(old: &str, new: &str) -> bool {
+    fn block(text: &str) -> Option<&str> {
+        find(text).and_then(|(at, ..)| text.get(at))
+    }
+    let original = block(old);
+    let count = usize::from(original.is_some());
+    original == block(new)
+        && [old, new]
+            .iter()
+            .all(|text| text.matches(OPEN).count() == count && text.matches(CLOSE).count() == count)
+}
+
 /// The name and the text of the block in `old`, and where it sits: from its opening line to the
 /// line after its closing one.
-pub(super) fn find(old: &str) -> Option<(std::ops::Range<usize>, Option<String>, Option<String>)> {
+fn find(old: &str) -> Option<(std::ops::Range<usize>, Option<String>, Option<String>)> {
     let close = old.find(CLOSE)?;
     let start = old.get(..close)?.rfind(OPEN)?;
     let mut end = close + CLOSE.len();

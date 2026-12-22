@@ -649,11 +649,16 @@ inviting the bot.
   direct message). `pr.follow`/`pr.unfollow` need no `message` (owner decision of 2026-12-07):
   following a PR only reads it and reports to the owner, and unfollowing undoes it.
 - `guidance.review` returns the fixed review procedure (`assets/guidance-review.md`) and the digests of
-  `[cataly] instructions` and `guidance_files`. `guidance.apply` edits one of them per owner message and
-  file: the digest must still match, every `old` text must occur exactly once, the persona block stays
-  as it is and a copy of the original is kept beside the file. The hub does not prove that the edits are
-  the items the owner named; Cataly reads his answer. The op is the safe way to change these files, not
-  a security boundary: Cataly's ordinary file tools can still write them. The weekly run is one of
+  `[cataly] instructions` and `guidance_files`. A timer requests a review and counts only. On a
+  fresh, explicit owner request to see the text here, `guidance.propose` validates and posts one numbered
+  list of exact replacements per file with a fresh approval code. Only a confirmed post counts.
+  `guidance.apply` takes a citation only: an original owner message sent and admitted after the post
+  in its actual room must say `approve guidance <code> <numbers>` and nothing else. A newer selection
+  supersedes an earlier one. The hub applies those numbered items once, while the same configured
+  file and digest still match. A replacement proposal, 24 hours or a hub restart ends the old one.
+  Every `old` text must occur exactly once, the persona block stays as it is and a copy of the
+  original is kept beside the file. This is not a sandbox: Cataly's ordinary file tools can still
+  write these files. The weekly run is one of
   Cataly's timers, so a missed Monday fires once at the next start.
 - Work session overrides with `message` use the same `word` and `once`: `work.open` past the session or
   worker cap, `work.close` despite unsent work or open checks, and `work.reopen` of a live work session.

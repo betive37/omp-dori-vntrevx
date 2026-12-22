@@ -626,14 +626,27 @@ You can also ask for a single review at any time. If the hub was off at that tim
 once when it starts again.
 
 A review covers the `instructions` file and `guidance_files`, nothing else. Cataly looks for
-duplicates, temporary rules that have ended and outdated reference, and posts numbered proposals
-in reply to the message you asked in: what to remove, merge or move, the original text, the reason and
-what keeps the same obligation. If a scheduled review finds nothing to propose, it posts nothing.
+duplicates, temporary rules that have ended and outdated references. It reports how many changes
+it suggests, without quoting your files. If a scheduled review finds nothing to propose, it posts
+nothing. A timer never authorizes posting the file text or changing anything.
 
-Nothing changes until you answer with the items you want. Cataly then makes those edits with
-`guidance.apply`, which:
+To see the exact edits, send `show guidance here` (or `여기서 지침 보여줘`) by itself where
+it is safe to show them. To request a review and its proposals together, send `review guidance here`.
+Cataly needs that original message within 24 hours. It explains what to remove, merge or move,
+why, and what keeps the same obligation.
 
-- needs your own message, and takes it once for each file;
+For each file the hub posts the exact replacements, numbered in order, and a line like
+`approve guidance 3d79e83661e0b288 1,2,3`. **Nothing changes until you send that line yourself.**
+To accept only items 1 and 3, send `approve guidance 3d79e83661e0b288 1,3` with the code from
+your proposal. Use a new, unedited message in the same room or thread, with no other words,
+quotes or formatting. Send one reply per file. The approval line is the same in both languages.
+To accept nothing, do nothing.
+
+Each proposal fits one message (up to 16 items), replaces the previous one for that file and
+expires after 24 hours or a hub restart. A successful approval ends the whole proposal, including
+items you left out. For a different selection, ask for another proposal. `guidance.apply`:
+
+- takes only a reference to your reply, never replacement text or a file name from Cataly;
 - refuses if the file changed after the review, if a text to replace is missing or occurs more than
   once, or if an edit would touch the persona block;
 - keeps the original beside the file as `<name>.<first 12 digits of its digest>.bak`. These copies are never deleted for you.
@@ -642,9 +655,10 @@ Each file must be a regular file of yours with mode 0600 or stricter (`chmod go=
 symlink. Cataly reads `instructions` when its session next starts. Listing a file in `guidance_files`
 only puts it under review; it does not load it into a session.
 
-Cataly decides which edits your answer means; the hub cannot check that they match the items you
-named. This is the safe way to make such changes, not a security boundary: Cataly's ordinary file
-tools can still write these files.
+Review the exact text before replying. The hub checks which edits you approved, not whether they
+are good advice. The proposed text goes through the usual chat outbox; review only files whose
+contents may be shown in that room. This is not a sandbox: Cataly's ordinary file tools can still
+write these files.
 
 Before rolling back to a version without this feature, cancel the timer and remove `guidance_files`.
 
