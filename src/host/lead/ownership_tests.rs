@@ -30,6 +30,44 @@ async fn prebind_crash_reconciliation_requires_the_recorded_process_to_exit() {
     );
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn an_image_alone_or_an_invalid_birth_cannot_prove_exit() {
+    let pid = std::process::id();
+    for saved in [
+        None,
+        Some(""),
+        Some("windows:0000000000000000"),
+        Some("old"),
+    ] {
+        assert_eq!(
+            process_exit(Some(pid), saved, Some("different.exe".into()), false).await,
+            Ok(Cleanup::Unknown)
+        );
+    }
+    // A journal from before bound observations must not supply a name for the fallback.
+    let old: Evidence = serde_json::from_str(
+        r#"{"pid":12,"birth":"windows:0000000000000001","image":"omp.exe","reaped":false}"#,
+    )
+    .unwrap();
+    assert!(old.bound_image.is_none());
+}
+
+/// The journal names the image of the process it records.
+#[cfg(windows)]
+#[tokio::test]
+async fn the_journal_records_the_process_image() {
+    let dir = crate::sys::fs::tests::scratch("startup-owner-image");
+    let owner = Ownership::prepare(&dir, "attempt").unwrap();
+    owner.spawned(Some(std::process::id())).await.unwrap();
+    let (_, evidence) = read_journal(&dir, "attempt").unwrap().unwrap();
+    let recorded = evidence.bound_image.unwrap();
+    let own = std::env::current_exe().unwrap();
+    assert!(recorded.eq_ignore_ascii_case(own.file_name().unwrap().to_str().unwrap()));
+    assert_eq!(evidence.birth, birth(std::process::id()).await.unwrap());
+    assert_eq!(reconcile(&dir, "attempt").await, Ok(Cleanup::Unknown));
+}
+
 #[tokio::test]
 async fn only_a_worker_reap_confirms_a_remote_attempt() {
     use crate::host::lead::Lease;

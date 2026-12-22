@@ -9,6 +9,9 @@
   Unverified ancestry still cannot authorize owner commands.
 - On Windows, repeated chat and automatic updates can start while the hub is
   still reading `update.log`. A late result stays with the previous update.
+- A Windows hub can resume a conversation when another program takes the old
+  OMP's PID and Windows denies access to it. Without reliable evidence that
+  the old process is gone, Cataly still waits rather than start a second writer.
 - Ask Cataly to review its standing guidance, once or every week. It proposes what to remove, merge
   or move in `[cataly] instructions` and the new `[cataly] guidance_files`. Send `show guidance here`
   to see the exact edits. Reply with the approval line shown for each file, keeping only the item

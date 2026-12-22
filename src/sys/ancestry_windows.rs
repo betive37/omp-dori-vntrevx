@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use winsafe::{HPROCESS, HPROCESSLIST, co, guard::CloseHandleGuard};
+use winsafe::{HPROCESS, HPROCESSLIST, PROCESSENTRY32, co, guard::CloseHandleGuard};
 
 use super::{Chain, ChainEnd, MAX_DEPTH};
 
@@ -54,6 +54,11 @@ fn created(process: &Process) -> Result<u64, String> {
     Ok(time)
 }
 
+fn live_creation(process: &Process) -> Result<Option<u64>, String> {
+    let creation = created(process)?;
+    Ok(live(process)?.then_some(creation))
+}
+
 fn instance(creation: u64) -> String {
     format!("windows:{creation:016x}")
 }
@@ -80,8 +85,7 @@ fn birth_with(
             return Ok(None);
         }
     };
-    let creation = created(&process)?;
-    Ok(live(&process)?.then(|| instance(creation)))
+    Ok(live_creation(&process)?.map(instance))
 }
 
 /// The live PID's native creation time (Windows FILETIME, in 100 ns units).
@@ -96,18 +100,167 @@ pub(crate) async fn birth(pid: u32) -> Result<Option<String>, String> {
     .map_err(|e| format!("process identity task: {e}"))?
 }
 
-fn parent_pids() -> Result<HashMap<u32, u32>, String> {
-    let mut snapshot = HPROCESSLIST::CreateToolhelp32Snapshot(co::TH32CS::SNAPPROCESS, None)
-        .map_err(|err| format!("CreateToolhelp32Snapshot: {err}"))?;
-    let mut parents = HashMap::new();
-    for (n, entry) in snapshot.iter_processes().enumerate() {
-        if n == MAX_PROCESSES {
-            return Err("Toolhelp process table exceeds its limit".into());
+fn saved_creation(saved: &str) -> Option<u64> {
+    let hex = saved.strip_prefix("windows:")?;
+    if hex.len() != 16 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok().filter(|&time| time != 0)
+}
+
+async fn image_query<T: Send + 'static>(
+    inspect: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::time::timeout(BIRTH_TIMEOUT, tokio::task::spawn_blocking(inspect))
+        .await
+        .map_err(|_| "process table query timed out".to_string())?
+        .map_err(|e| format!("process table task: {e}"))?
+}
+
+/// The image is optional. Keep the original birth even if the PID changed hands, the table
+/// failed or the process exited during the snapshot. Never save an image from such a snapshot.
+pub(crate) async fn bound_image(pid: u32, saved: &str) -> Option<String> {
+    let expected = saved_creation(saved)?;
+    image_query(move || {
+        let Open::Handle(process) = open_status(pid)? else {
+            return Ok(None);
+        };
+        if created(&process)? != expected {
+            return Ok(None);
         }
-        let entry = entry.map_err(|err| format!("read Toolhelp process entry {n}: {err}"))?;
+        let image = process_image(pid)?;
+        // The handle still being live proves it held this PID throughout the snapshot.
+        Ok(if live(&process)? { image } else { None })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Only a denied open warrants an image comparison. In particular, a failed wait, time query
+/// or timed-out task is not evidence of PID reuse. With no bound name use ordinary birth proof.
+pub(crate) async fn process_exited(
+    pid: u32,
+    saved: &str,
+    image: Option<String>,
+) -> Result<bool, String> {
+    let Some(expected) = saved_creation(saved) else {
+        return Ok(false);
+    };
+    let Some(image) = image.filter(|name| valid_image(name)) else {
+        return Ok(birth(pid).await?.as_deref() != Some(saved));
+    };
+    image_query(move || {
+        let opened = open_status(pid)?;
+        observed_exit(pid, expected, &image, opened, process_image)
+    })
+    .await
+}
+
+fn observed_exit(
+    pid: u32,
+    expected: u64,
+    saved: &str,
+    opened: Open,
+    read_image: impl FnOnce(u32) -> Result<Option<String>, String>,
+) -> Result<bool, String> {
+    let current = match opened {
+        Open::Absent => return Ok(true),
+        Open::Handle(process) => return Ok(live_creation(&process)? != Some(expected)),
+        Open::Denied => read_image(pid)?,
+    };
+    // A complete table can independently prove absence. A present process keeps its image
+    // name for life, so only a different name proves that the recorded process has exited.
+    if let Some(current) = current
+        && current
+            .chars()
+            .flat_map(char::to_uppercase)
+            .eq(saved.chars().flat_map(char::to_uppercase))
+    {
+        return Err(format!("OpenProcess({pid}): {}", co::ERROR::ACCESS_DENIED));
+    }
+    Ok(true)
+}
+
+fn valid_image(name: &str) -> bool {
+    // A Windows file component fits in 255 UTF-16 units. Never compare a full/truncated
+    // Toolhelp buffer, a path, or a decoding error (winsafe reports one as "PARSING ERROR: ...").
+    !name.trim().is_empty()
+        && !name.ends_with([' ', '.'])
+        && !name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|', '\u{fffd}'])
+        && !name.contains(char::is_control)
+        && name.encode_utf16().count() <= 255
+        && !device_name(name)
+}
+
+fn device_name(name: &str) -> bool {
+    // DOS device names are reserved even with a file extension.
+    let stem = name.split_once('.').map_or(name, |(s, _)| s).trim_end();
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+    {
+        return true;
+    }
+    stem.split_at_checked(3).is_some_and(|(prefix, suffix)| {
+        let mut digits = suffix.chars();
+        (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+            && matches!(digits.next(), Some('1'..='9' | '¹' | '²' | '³'))
+            && digits.next().is_none()
+    })
+}
+
+fn process_image(pid: u32) -> Result<Option<String>, String> {
+    let mut snapshot = process_list()?;
+    table_image(pid, entries(&mut snapshot))
+}
+
+fn table_image<'a>(
+    pid: u32,
+    rows: impl Iterator<Item = Result<&'a PROCESSENTRY32, String>>,
+) -> Result<Option<String>, String> {
+    let own = std::process::id();
+    let mut own_rows = 0_u32;
+    let mut found = None;
+    for row in rows {
+        let entry = row?;
+        own_rows += u32::from(entry.th32ProcessID == own);
+        if entry.th32ProcessID == pid {
+            let name = entry.szExeFile();
+            if found.is_some() || !valid_image(&name) {
+                return Err(format!("ambiguous or invalid process image for PID {pid}"));
+            }
+            found = Some(name);
+        }
+    }
+    if own_rows != 1 {
+        return Err("Toolhelp process table does not identify the caller".into());
+    }
+    Ok(found)
+}
+
+fn parent_pids() -> Result<HashMap<u32, u32>, String> {
+    let mut snapshot = process_list()?;
+    let mut parents = HashMap::new();
+    for entry in entries(&mut snapshot) {
+        let entry = entry?;
         parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
     }
     Ok(parents)
+}
+
+fn process_list() -> Result<CloseHandleGuard<HPROCESSLIST>, String> {
+    HPROCESSLIST::CreateToolhelp32Snapshot(co::TH32CS::SNAPPROCESS, None)
+        .map_err(|err| format!("CreateToolhelp32Snapshot: {err}"))
+}
+
+fn entries(snapshot: &mut HPROCESSLIST) -> impl Iterator<Item = Result<&PROCESSENTRY32, String>> {
+    snapshot.iter_processes().enumerate().map(|(n, entry)| {
+        if n == MAX_PROCESSES {
+            return Err("Toolhelp process table exceeds its limit".into());
+        }
+        entry.map_err(|err| format!("read Toolhelp process entry {n}: {err}"))
+    })
 }
 
 pub(super) fn snapshot(pid: u32) -> Chain {

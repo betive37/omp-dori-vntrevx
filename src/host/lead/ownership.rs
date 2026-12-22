@@ -8,6 +8,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::host::startup::Cleanup;
+#[cfg(windows)]
+use crate::sys::ancestry::process_exited;
 use crate::sys::fs;
 use crate::worker::attempt::{AttemptState, Reaped, birth};
 
@@ -20,6 +22,9 @@ const EXIT_POLL: Duration = Duration::from_millis(50);
 struct Evidence {
     pid: Option<u32>,
     birth: Option<String>,
+    /// Only a Windows image verified against this birth, never an older PID-only observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bound_image: Option<String>,
     reaped: bool,
     #[serde(default)]
     created_ms: i64,
@@ -79,6 +84,7 @@ impl Ownership {
         let evidence = Evidence {
             pid: None,
             birth: None,
+            bound_image: None,
             reaped: false,
             created_ms: crate::sys::now_ms(),
             session: None,
@@ -107,12 +113,20 @@ impl Ownership {
             Some(pid) => birth(pid).await?,
             None => None,
         };
+        #[cfg(windows)]
+        let bound_image = match (pid, birth.as_deref()) {
+            (Some(pid), Some(saved)) => crate::sys::ancestry::bound_image(pid, saved).await,
+            _ => None,
+        };
+        #[cfg(not(windows))]
+        let bound_image = None;
         let mut evidence = self
             .evidence
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         evidence.pid = pid;
         evidence.birth = birth;
+        evidence.bound_image = bound_image;
         self.save(&evidence)
     }
 
@@ -165,14 +179,19 @@ impl Ownership {
     }
 
     pub(crate) async fn exited(&self) -> Result<Cleanup, String> {
-        let (pid, saved, reaped) = {
+        let (pid, saved, image, reaped) = {
             let evidence = self
                 .evidence
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (evidence.pid, evidence.birth.clone(), evidence.reaped)
+            (
+                evidence.pid,
+                evidence.birth.clone(),
+                evidence.bound_image.clone(),
+                evidence.reaped,
+            )
         };
-        process_exit(pid, saved.as_deref(), reaped).await
+        process_exit(pid, saved.as_deref(), image, reaped).await
     }
 
     /// The recorded process's exit, polled for at most `wait`; at once without its identity.
@@ -350,25 +369,35 @@ pub(crate) async fn reconcile(state: &Path, handle: &str) -> Result<Cleanup, Str
         };
         return owner.close_terminal(Duration::ZERO).await;
     }
-    process_exit(evidence.pid, evidence.birth.as_deref(), evidence.reaped).await
+    process_exit(
+        evidence.pid,
+        evidence.birth.as_deref(),
+        evidence.bound_image,
+        evidence.reaped,
+    )
+    .await
 }
 
 async fn process_exit(
     pid: Option<u32>,
     saved: Option<&str>,
+    image: Option<String>,
     reaped: bool,
 ) -> Result<Cleanup, String> {
     if reaped {
         return Ok(Cleanup::LocalReaped);
     }
     match (pid, saved) {
-        (Some(pid), Some(saved)) => match birth(pid).await? {
-            None => Ok(Cleanup::LocalReaped),
-            Some(current) if current != saved => Ok(Cleanup::LocalReaped),
-            Some(_) => Ok(Cleanup::Unknown),
-        },
+        (Some(pid), Some(saved)) if process_exited(pid, saved, image).await? => {
+            Ok(Cleanup::LocalReaped)
+        }
         _ => Ok(Cleanup::Unknown),
     }
+}
+
+#[cfg(not(windows))]
+async fn process_exited(pid: u32, saved: &str, _image: Option<String>) -> Result<bool, String> {
+    Ok(birth(pid).await?.as_deref() != Some(saved))
 }
 
 /// Reconciles attempt `handle`: from its journal here when `worker` is `None`, else by asking the
