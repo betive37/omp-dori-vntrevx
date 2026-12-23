@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 
 use super::life::goal_to;
 use super::record::{Record, State};
-use super::{Lanes, RestartNotice};
+use super::{Lanes, Refusal, RestartNotice};
 use crate::host::dialogs::GoalStatus;
 use crate::host::lead::ownership;
 use crate::host::startup::{Cleanup, Recovery};
@@ -22,11 +22,11 @@ const REQUESTS_HANDED_OVER: &str = "requests_handed_over";
 const REQUEST_NOTES: usize = 300;
 
 impl<R: Runtime> Lanes<R> {
-    pub(super) async fn admit_restart(
+    async fn admit_restart(
         &self,
         config: &crate::config::Config,
         rec: &Record,
-    ) -> Result<super::Admission<'_>, String> {
+    ) -> Result<super::Admission<'_>, Refusal> {
         let admission = self
             .admission(
                 config,
@@ -35,7 +35,7 @@ impl<R: Runtime> Lanes<R> {
                 rec.pending_reopen.as_ref().is_some_and(|p| p.owner),
             )
             .await?;
-        self.tern_spend(rec).await?;
+        self.tern_spend(rec).await.map_err(Refusal::Denied)?;
         Ok(admission)
     }
 
@@ -129,19 +129,25 @@ impl<R: Runtime> Lanes<R> {
     /// Hub start (LANE req. 70; decision 9): finish recorded intents, bring every lane that was
     /// running back on its exact file once the lease is free, resume goals that were active, leave
     /// held lanes held, then report the resumed-session and unanswered-message counts.
-    pub(super) async fn recover(self: &Arc<Self>, restart_notice: RestartNotice) {
+    pub(super) async fn recover(
+        self: &Arc<Self>,
+        restart_notice: RestartNotice,
+    ) -> Vec<(String, String)> {
+        let mut waiting = Vec::new();
         let rows = match self.env.store.read(|r| r.lanes(true)).await {
             Ok(rows) => rows,
             Err(e) => {
                 log::warn("lane recovery skipped", &[("error", &e)]);
-                return;
+                return waiting;
             }
         };
         let mut had_work = false;
         for row in rows {
             had_work |= row.state == State::Running.name() || row.state == State::Starting.name();
-            Box::pin(self.recover_one(&row.key)).await;
-            let (this, key) = (Arc::clone(self), row.key.clone());
+            if let Some(run) = Box::pin(self.recover_one(&row.key, None)).await {
+                waiting.push((row.key.clone(), run));
+            }
+            let (this, key) = (Arc::clone(self), row.key);
             crate::sys::spawn_detached(async move { this.unposted_progress(&key).await });
         }
         let mut resumed: Vec<String> = self
@@ -197,6 +203,22 @@ impl<R: Runtime> Lanes<R> {
         }
         self.nudge.notify_one();
         self.prune_attempts().await;
+        waiting
+    }
+
+    /// Only startup can put a run on this list. A later process exit is not a request to start it.
+    pub(super) async fn resume_waiting(self: &Arc<Self>, waiting: &mut Vec<(String, String)>) {
+        if waiting.is_empty() || self.local_runtime(&self.cfg()).is_err() {
+            return;
+        }
+        for (key, run) in std::mem::take(waiting) {
+            if self.starts.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some(run) = Box::pin(self.recover_one(&key, Some(&run))).await {
+                waiting.push((key, run));
+            }
+        }
     }
 
     /// The requests a 0.2.10 lead left open, once: nothing reads the request log since 0.2.11, so
@@ -256,63 +278,71 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    pub(super) async fn recover_one(self: &Arc<Self>, key: &str) -> String {
+    /// Returns the run still waiting for a local runtime, never a failed launch.
+    pub(super) async fn recover_one(
+        self: &Arc<Self>,
+        key: &str,
+        waiting: Option<&str>,
+    ) -> Option<String> {
         let Ok(_turn) = self.turn(key).await else {
-            return "busy".into();
+            return waiting.map(str::to_owned);
         };
         let Ok((mut rec, rev)) = self.load(key).await else {
-            return "record unreadable".into();
+            return waiting.map(str::to_owned);
         };
+        // A reopen has its own persisted episode, even between resuming and delivering its note.
+        let reopening = rec.pending_reopen.is_some();
+        let was_active =
+            !reopening && matches!(rec.state, State::Running | State::Rejected | State::Claimed);
+        if let Some(run) = waiting
+            && (run != rec.run_id || !was_active || rec.intent.is_some() || rec.lost.is_none())
+        {
+            return None;
+        }
         if rec.intent.is_some() {
-            return match self.finish_close(rec, rev).await {
-                Ok(done) => format!("{done} (finished the recorded close)"),
-                Err(e) => format!("close held: {e}"),
-            };
+            let _ = self.finish_close(rec, rev).await;
+            return None;
         }
-        match self.recovery_hold(&rec).await {
-            Ok(Some(reason)) => return format!("held: {reason}; work retained"),
-            Ok(None) => {}
-            Err(reason) => return format!("held: recovery state unreadable: {reason}"),
-        }
-        if !rec.open() || self.session(key).is_some() {
-            return "already closed or live".into();
+        if !rec.open() || self.session(key).is_some() || self.recovery_hold(&rec).await != Ok(None)
+        {
+            return None;
         }
         if self.unassigned_desk(&rec)
             && let Ok(_change) = self.desk_change.try_lock()
             && self.retire_unused(rec.clone(), rev).await
         {
-            return "category unassigned".into();
+            return None;
         }
         let (Some(id), Some(file)) = (rec.session_id.clone(), rec.session_file.clone()) else {
-            return self.recover_without_session(&mut rec, rev).await;
+            self.recover_without_session(&mut rec, rev).await;
+            return None;
         };
         if rec.state == State::Starting {
             let _ = self
                 .unconfirmed(&mut rec, rev, "the hub stopped during the start")
                 .await;
-            return "start unconfirmed; held for inspection".into();
+            return None;
         }
         let config = self.cfg();
         let admission = match self.admit_restart(&config, &rec).await {
             Ok(admission) => admission,
-            Err(e) => {
-                rec.lost = Some(format!("not restarted: {e}"));
-                let _ = self.save(&rec, Some(rev), Some(format!("lost: {e}"))).await;
-                return format!("lost: {e}");
+            Err(refusal) => {
+                let defer = was_active && matches!(refusal, Refusal::LocalRuntime(_));
+                let why = String::from(refusal);
+                rec.lost = Some(format!("not restarted: {why}"));
+                self.save(&rec, Some(rev), Some(format!("lost: {why}")))
+                    .await
+                    .ok()?;
+                return defer.then_some(rec.run_id);
             }
         };
         rec.lost = None;
-        let was_active = matches!(rec.state, State::Running | State::Rejected | State::Claimed);
-        let reopening = rec.pending_reopen.is_some();
         let desk = rec.desk_draft.is_some() && !reopening;
         if reopening {
             rec.prev = Some(State::Running);
             rec.state = State::Held;
         }
-        let rev = match self.save(&rec, Some(rev), None).await {
-            Ok(r) => r,
-            Err(e) => return format!("not restarted: {e}"),
-        };
+        let rev = self.save(&rec, Some(rev), None).await.ok()?;
         let outcome = self
             .start(
                 rec,
@@ -323,49 +353,33 @@ impl<R: Runtime> Lanes<R> {
                 &mut super::replies::Reply::default(),
             )
             .await;
-        if outcome != "started" {
-            return format!("not restarted: {outcome}");
-        }
-        let Some(session) = self.session(key) else {
-            return format!("not restarted: {outcome}");
-        };
         // A managed desk never has a goal to resume. Its verified binding may be a new draft.
-        if desk {
-            return "restarted".into();
+        if outcome != "started" || desk {
+            return None;
         }
+        let session = self.session(key)?;
         if session.snapshot().session_id.as_deref() != Some(id.as_str()) {
-            return "restarted on another session; held for inspection".into();
+            return None;
         }
         if reopening {
-            return match self.finish_reopen(key).await {
-                Ok(done) => done,
-                Err(why) => {
-                    self.reopen_failed_locked(key, &why).await;
-                    format!("held: {why}; reopen intent and work retained")
-                }
-            };
-        }
-        if !was_active {
-            return "restarted; stays held (goal paused)".into();
-        }
-        self.resume_recovered_goal(key, &*session).await
-    }
-
-    async fn resume_recovered_goal(&self, key: &str, session: &R::Session) -> String {
-        match goal_to(
-            session,
-            "resume",
-            &[GoalStatus::Active, GoalStatus::Complete],
-        )
-        .await
-        {
-            Ok(g) => format!("restarted; goal {g:?}").to_lowercase(),
-            Err(e) => {
-                self.keep(key, |r| r.lost = Some(format!("goal not resumed: {e}")))
-                    .await;
-                format!("restarted; goal not resumed: {e}")
+            if let Err(why) = self.finish_reopen(key).await {
+                self.reopen_failed_locked(key, &why).await;
             }
+        } else if was_active
+            && let Err(e) = goal_to(
+                &*session,
+                "resume",
+                &[GoalStatus::Active, GoalStatus::Complete],
+            )
+            .await
+        {
+            // The session is live. A missing or paused goal is not a lost session.
+            log::warn("lane goal not resumed", &[("lane", &key), ("error", &e)]);
         }
+        if waiting.is_some() {
+            self.flush_inbox(key, &session, true).await;
+        }
+        None
     }
 
     /// Hub shutdown: lanes are closed with end of input so their files stay theirs; the next hub
@@ -383,9 +397,9 @@ impl<R: Runtime> Lanes<R> {
 }
 
 impl<R: Runtime> Lanes<R> {
-    async fn recover_without_session(&self, rec: &mut Record, rev: Revision) -> String {
+    async fn recover_without_session(&self, rec: &mut Record, rev: Revision) {
         if rec.state != State::Starting {
-            return "no session to restart".into();
+            return;
         }
         if rec.retryable_empty_open()
             && self.previous_exit(rec).await == Ok(Some(Cleanup::NotSpawned))
@@ -394,13 +408,13 @@ impl<R: Runtime> Lanes<R> {
             let why = "no writer spawned; retry the original open (work.start if queued)";
             super::cleanup::hold_failed(rec, why);
             self.announce_hold(rec, rev, why).await;
-            return format!("held: {why}; work retained");
+            return;
         }
         self.unconfirmed(
             rec,
             rev,
             "the hub stopped during startup; writer ownership is unknown; work retained",
         )
-        .await
+        .await;
     }
 }

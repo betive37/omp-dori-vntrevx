@@ -60,8 +60,8 @@ struct State {
     today: Option<(jiff::civil::Date, u32)>,
     today_others: Option<(jiff::civil::Date, u32)>,
     last: Option<String>,
-    /// 한국AI통신: the number's resident agent connection, when incoming calls are on.
-    agent: Option<koreaaitel::Agent>,
+    /// Published before the handshake so a simultaneous dial shares that same connection.
+    agent: Option<watch::Receiver<Option<koreaaitel::Agent>>>,
     /// The resident connection's last problem, for `phone.status`.
     line_error: Option<String>,
 }
@@ -157,52 +157,71 @@ fn line_key(
     ))
 }
 
-enum LineEnd {
-    Disabled,
-    Stopped,
+/// The line owns the handshake, including withdrawal on cancellation or failure.
+struct PublishedAgent<'a> {
+    phone: &'a Phone,
+    ready: watch::Sender<Option<koreaaitel::Agent>>,
+}
+
+impl Drop for PublishedAgent<'_> {
+    fn drop(&mut self) {
+        self.phone.state().agent = None;
+    }
+}
+
+/// The call owns its slot from admission through delivery of the result.
+struct CallSlot {
+    phone: Arc<Phone>,
+    resident: Option<watch::Receiver<Option<koreaaitel::Agent>>>,
+}
+
+impl CallSlot {
+    async fn agent(&mut self) -> Option<koreaaitel::Agent> {
+        let mut resident = self.resident.take()?;
+        let ready = resident.wait_for(Option::is_some).await.ok()?;
+        ready.clone()
+    }
+}
+
+impl Drop for CallSlot {
+    fn drop(&mut self) {
+        self.phone.state().running = None;
+    }
 }
 
 /// Keeps the number's agent connection while incoming calls are on: accepts matching caller IDs,
 /// refuses the rest, and lends the connection to Cataly's own calls (so no other connection is
 /// needed). Reconnects with backoff; lets go when the setting turns off.
-async fn line(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) {
-    let mut backoff = Duration::from_secs(5);
+async fn line(hub: &Arc<Hub>) {
+    let mut backoff = crate::sys::backoff::Backoff::new(Duration::from_secs(5), LINE_BACKOFF_MAX);
     loop {
-        let wait = match hold(&hub, &mut stop).await {
-            Ok(LineEnd::Stopped) => return,
-            Ok(LineEnd::Disabled) => {
-                let mut s = hub.phone.state();
-                s.agent = None;
-                s.line_error = None;
-                Duration::from_secs(30)
-            }
+        let started = tokio::time::Instant::now();
+        let wait = match hold(hub).await {
+            Ok(()) => Duration::from_secs(30),
             Err(why) => {
                 crate::log::warn("phone line closed", &[("why", &why)]);
                 let taken = why.contains("another program");
-                {
-                    let mut s = hub.phone.state();
-                    s.agent = None;
-                    s.line_error = Some(why);
+                hub.phone.state().line_error = Some(why);
+                backoff.reset_after(started.elapsed(), LINE_BACKOFF_MAX);
+                if taken {
+                    LINE_BACKOFF_MAX
+                } else {
+                    backoff.next_delay()
                 }
-                let wait = if taken { LINE_BACKOFF_MAX } else { backoff };
-                backoff = (backoff * 2).min(LINE_BACKOFF_MAX);
-                wait
             }
         };
-        tokio::select! {
-            _ = stop.changed() => return,
-            () = tokio::time::sleep(wait) => {}
-        }
+        tokio::time::sleep(wait).await;
     }
 }
 
-/// If enabled, hold one agent connection until it closes, the settings change or the hub stops.
-async fn hold(hub: &Arc<Hub>, stop: &mut watch::Receiver<bool>) -> Result<LineEnd, String> {
+/// If enabled, hold one agent connection until it closes or the settings change.
+async fn hold(hub: &Arc<Hub>) -> Result<(), String> {
     // Keep only the line identity across reloads, not the config snapshot or the credentials.
     let (kat, from, file) = {
         let config = hub.config();
         let Some(settings) = wants_line(&config) else {
-            return Ok(LineEnd::Disabled);
+            hub.phone.state().line_error = None;
+            return Ok(());
         };
         let phone::Line::KoreaAiTel(kat) = phone::Line::read(settings, &hub.paths.config_file)?
         else {
@@ -214,18 +233,16 @@ async fn hold(hub: &Arc<Hub>, stop: &mut watch::Receiver<bool>) -> Result<LineEn
             .ok_or("the 070 number (from) is not set")?;
         (kat, from, settings.koreaaitel_file.clone())
     };
-    let agent = kat.agent(&from).await?;
+    let Some(line) = hub.phone.begin_line() else {
+        return Ok(());
+    };
+    let (agent, mut events) = kat.agent(&from).await?;
     drop(kat);
-    let mut events = agent.subscribe();
-    {
-        let mut s = hub.phone.state();
-        s.agent = Some(agent.clone());
-        s.line_error = None;
-    }
+    hub.phone.state().line_error = None;
+    line.ready.send_replace(Some(agent.clone()));
     crate::log::info("phone line open", &[("number", &phone::mask(&from))]);
     loop {
         tokio::select! {
-            _ = stop.changed() => return Ok(LineEnd::Stopped),
             () = tokio::time::sleep(Duration::from_secs(30)) => {
                 // Only a change to the line itself reconnects, and never under a running call.
                 let key = (from.as_str(), file.as_deref(), agent.api());
@@ -522,6 +539,32 @@ impl Phone {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whichever starts first owns opening the carrier connection. A call may outlive the line.
+    fn begin_line(&self) -> Option<PublishedAgent<'_>> {
+        let mut state = self.state();
+        if state.running.is_some() {
+            return None;
+        }
+        let (ready, resident) = watch::channel(None);
+        state.agent = Some(resident);
+        Some(PublishedAgent { phone: self, ready })
+    }
+
+    fn begin_call(self: &Arc<Self>, call: Running) -> Result<CallSlot, String> {
+        let mut state = self.state();
+        if let Some(r) = &state.running {
+            return Err(format!(
+                "call {} is still running; one call at a time",
+                r.id
+            ));
+        }
+        state.running = Some(call);
+        Ok(CallSlot {
+            phone: Arc::clone(self),
+            resident: state.agent.clone(),
+        })
+    }
+
     fn save(&self, pending: &[Pending]) {
         let file = self.dir.join(phone::PENDING_FILE);
         let written = crate::sys::fs::ensure_private_dir(&self.dir)
@@ -560,16 +603,20 @@ impl Phone {
         true
     }
 
-    /// The escalation loop: due ones are dropped, moved or called.
+    /// Both loops belong to this run. A slow escalation does not block incoming calls, and a
+    /// restart drops the old line before the supervisor opens the next one.
     pub(crate) async fn run(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Result<(), String> {
-        crate::sys::spawn_detached(line(Arc::clone(&hub), stop.clone()));
-        loop {
-            tokio::select! {
-                _ = stop.changed() => return Ok(()),
-                () = tokio::time::sleep(TICK) => {}
-            }
-            Self::tick(&hub).await;
+        tokio::select! {
+            _ = stop.changed() => {}
+            () = line(&hub) => {}
+            () = async {
+                loop {
+                    tokio::time::sleep(TICK).await;
+                    Self::tick(&hub).await;
+                }
+            } => {}
         }
+        Ok(())
     }
 
     async fn tick(hub: &Arc<Hub>) {
@@ -760,32 +807,21 @@ fn start(
         ask,
         why,
     )?;
-    plan.agent.clone_from(&hub.phone.state().agent);
     let inbound = ask.incoming.is_some();
-    {
-        let mut s = hub.phone.state();
-        if let Some(r) = &s.running {
-            return Err(format!(
-                "call {} is still running; one call at a time",
-                r.id
-            ));
-        }
-        s.running = Some(Running {
-            id: id.to_string(),
-            question: match &ask.callee {
-                Some(n) => format!(
-                    "a call to {} for the owner: {}",
-                    phone::mask(n),
-                    ask.question
-                ),
-                None => ask.question.clone(),
-            },
-            live: (!inbound).then(|| phone::record::Files::new(&hub.phone.dir, id).live),
-        });
-    }
+    let mut slot = hub.phone.begin_call(Running {
+        id: id.to_string(),
+        question: match &ask.callee {
+            Some(n) => format!(
+                "a call to {} for the owner: {}",
+                phone::mask(n),
+                ask.question
+            ),
+            None => ask.question.clone(),
+        },
+        live: (!inbound).then(|| phone::record::Files::new(&hub.phone.dir, id).live),
+    })?;
     let other = ask.callee.is_some();
-    if ask.incoming.is_none() && !hub.phone.count(settings, today, other) {
-        hub.phone.state().running = None;
+    if !inbound && !hub.phone.count(settings, today, other) {
         return Err(if other {
             format!(
                 "today's {} calls to other people are used up (others_daily_calls)",
@@ -800,17 +836,25 @@ fn start(
     }
     if !inbound {
         phone::record::prune(&hub.phone.dir, settings.keep_days.max(1), Some(id));
-    } else if let (Some(agent), Some(call)) = (&plan.agent, &plan.incoming) {
-        agent.send(serde_json::json!({"event": "call.accept", "callId": call.call}));
     }
     let (hub, keep_days) = (Arc::clone(hub), settings.keep_days);
     let stop = hub.shutdown.clone();
     crate::sys::spawn_detached(async move {
+        if matches!(plan.line, phone::Line::KoreaAiTel(_)) {
+            plan.agent = slot.agent().await;
+        }
+        if *stop.borrow() {
+            return;
+        }
+        if let (Some(agent), Some(call)) = (&plan.agent, &plan.incoming) {
+            agent.send(serde_json::json!({"event": "call.accept", "callId": call.call}));
+        }
         let outcome = phone::call::run(plan, stop).await;
         finish_call(&hub, &outcome, inbound).await;
         if !inbound && keep_days == 0 {
             phone::record::prune(&hub.phone.dir, 0, None);
         }
+        drop(slot);
     });
     Ok(format!(
         "calling now (call {id}); the result comes back as [event phone.ended]. While it runs, \
@@ -840,7 +884,6 @@ async fn finish_call(hub: &Hub, outcome: &phone::call::Outcome, inbound: bool) {
         answer
     };
     let mut s = hub.phone.state();
-    s.running = None;
     let ended_by = if outcome.ended_by.is_empty() {
         String::new()
     } else {
@@ -898,7 +941,9 @@ async fn status(hub: &Hub) -> Result<String, String> {
         let line = {
             let st = hub.phone.state();
             match (&st.agent, &st.line_error) {
-                (Some(a), _) if a.is_open() => "line held (unverified intake only)".to_string(),
+                (Some(a), _) if a.borrow().as_ref().is_some_and(koreaaitel::Agent::is_open) => {
+                    "line held (unverified intake only)".to_string()
+                }
                 (_, Some(e)) => format!("line not held: {e}"),
                 _ => "line not held yet".into(),
             }
@@ -1969,6 +2014,37 @@ mod tests {
         assert_eq!(room_of("[discord 123/456]").as_deref(), Some("discord:123"));
         assert_eq!(room_of("irc:1"), None);
         assert_eq!(room_of("discord:"), None);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_call_releases_the_number_even_if_the_handshake_failed() {
+        let dir = crate::sys::fs::tests::scratch("phone-slot");
+        let phone = Phone::new(&dir);
+        let call = || Running {
+            id: "test".into(),
+            question: "test".into(),
+            live: None,
+        };
+        let line = phone.begin_line().unwrap();
+        let mut slot = phone.begin_call(call()).unwrap();
+        drop(line);
+        assert!(slot.agent().await.is_none());
+        assert!(phone.begin_line().is_none());
+        assert!(phone.begin_call(call()).is_err());
+
+        let task = tokio::spawn(async move {
+            let _slot = slot;
+            std::future::pending::<()>().await;
+        });
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let next = phone.begin_call(call()).unwrap();
+        let failed = tokio::spawn(async move {
+            let _slot = next;
+            panic!("call interrupted while posting its result");
+        });
+        assert!(failed.await.unwrap_err().is_panic());
+        assert!(phone.begin_line().is_some());
     }
 
     #[test]

@@ -26,7 +26,7 @@ use crate::jobs::ops::render::LeadState;
 use crate::log;
 use crate::relay::http::status_class;
 pub(crate) use crate::relay::intake::Shared;
-use crate::relay::intake::{Stop, supervise};
+use crate::relay::intake::{Source, Stop, supervise};
 use crate::relay::pipeline::{Arrival, HandoffSource, Pipeline, Step};
 use crate::relay::superkit::Command;
 use crate::relay::text::{self, Checks, DISCORD_LIMIT};
@@ -544,17 +544,12 @@ pub(crate) struct Intake<T: Runtime> {
     tap_retired: Mutex<bool>,
 }
 
-/// A task aborted when its handle is dropped.
-struct AbortOnDrop<'a>(
-    tokio::task::JoinHandle<()>,
-    Option<(&'a Tap, &'a Mutex<bool>)>,
-);
+/// Cancelling `Gateway::run` bypasses its normal link-down callback.
+struct RetireTap<'a>(Option<(&'a Tap, &'a Mutex<bool>)>);
 
-impl Drop for AbortOnDrop<'_> {
+impl Drop for RetireTap<'_> {
     fn drop(&mut self) {
-        self.0.abort();
-        // Cancelling Gateway::run bypasses its normal link-down callback.
-        if let Some((tap, retired)) = self.1 {
+        if let Some((tap, retired)) = self.0 {
             let mut retired = retired.lock().unwrap_or_else(PoisonError::into_inner);
             *retired = true;
             (tap.seen)(Seen::Down);
@@ -1016,19 +1011,17 @@ impl<T: Runtime> Intake<T> {
             presence: presence.as_ref().map(Presence::follow),
             presence_gap: gateway::PRESENCE_GAP,
         };
-        let (fatal_tx, mut fatal_rx) = tokio::sync::oneshot::channel();
         self.shared.set(|h| h.state = "connecting".into());
-        // The connection ends with this run, so a restarted intake never meets an old one.
-        let _connection = {
+        let _tap = RetireTap(self.active_tap().map(|tap| (tap, &self.tap_retired)));
+        let mut connection = {
             let me = Arc::clone(&self);
             let stop = shutdown.clone();
-            AbortOnDrop(
-                crate::sys::spawn(async move {
-                    let end = gateway.run(&me, stop).await;
-                    let _ = fatal_tx.send(end);
-                }),
-                self.active_tap().map(|tap| (tap, &self.tap_retired)),
-            )
+            Source::spawn(async move {
+                gateway
+                    .run(&me, stop)
+                    .await
+                    .map_or(Stop::Shutdown, Stop::Fatal)
+            })
         };
         let mut events = self.lead.follow();
         loop {
@@ -1055,6 +1048,7 @@ impl<T: Runtime> Intake<T> {
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => return Stop::Shutdown,
+                end = connection.join() => return end,
                 _ = config.changed() => {
                     let config = Arc::clone(&config.borrow_and_update());
                     let voice = self.tap.0.as_ref().is_some_and(|t| (t.wanted)(&config));
@@ -1082,12 +1076,6 @@ impl<T: Runtime> Intake<T> {
                     Err(broadcast::error::RecvError::Closed) => events = self.lead.follow(),
                 },
                 () = tokio::time::sleep(tick) => {}
-                end = &mut fatal_rx => {
-                    return match end {
-                        Ok(Some(reason)) => Stop::Fatal(reason),
-                        _ => Stop::Shutdown,
-                    };
-                }
                 () = self.shared.kick.notified() => return Stop::Again,
             }
         }

@@ -646,8 +646,6 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         Ok(jobs) => jobs,
         Err(e) => {
             refuse(&format!("cataly hub: job recovery: {e}"));
-            #[cfg(unix)]
-            let _ = std::fs::remove_file(&paths.socket);
             return exit::FAILED;
         }
     };
@@ -736,7 +734,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     {
         let (jobs, state, stop) = (jobs.clone(), paths.state_dir.clone(), shutdown_rx.clone());
         let activation = superkit_activation.clone();
-        supervisor.spawn("superkit", move || {
+        supervisor.spawn_optional("superkit", move || {
             crate::omp::superkit::run(
                 jobs.clone(),
                 state.clone(),
@@ -813,7 +811,16 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     }
     spawn_lead_tasks(&hub, &supervisor, &shutdown_rx);
     spawn_release_tasks(&hub, &supervisor, &shutdown_rx, release_layout);
-    let heartbeat = spawn_background(&supervisor, paths, omp, config_rx, jobs.ctx(), &shutdown_rx);
+    let heartbeat = spawn_background(
+        &supervisor,
+        paths,
+        omp,
+        config_rx,
+        jobs.ctx(),
+        &shutdown_rx,
+        #[cfg(unix)]
+        &listener,
+    );
     #[cfg(unix)]
     let notifier = Arc::new(Notifier::from_env());
     let marker = paths.stall_marker();
@@ -854,8 +861,6 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     // A voice call, told to stop with the rest, finishes its accounting while the store is open.
     #[cfg(feature = "voice")]
     hub.voice.wound_down().await;
-    #[cfg(unix)]
-    let _ = std::fs::remove_file(&paths.socket);
     code
 }
 
@@ -1292,6 +1297,7 @@ fn spawn_background(
     config: watch::Receiver<Arc<Config>>,
     ctx: &Arc<Ctx>,
     shutdown: &watch::Receiver<bool>,
+    #[cfg(unix)] listener: &Arc<socket::Listener>,
 ) -> Heartbeat {
     {
         // The probe runs after the socket answers, off the start-up path (DESIGN 2.3).
@@ -1304,7 +1310,16 @@ fn spawn_background(
     let heartbeat = Heartbeat::default();
     {
         let (beat, stop) = (heartbeat.clone(), shutdown.clone());
-        supervisor.spawn("heartbeat", move || beat_loop(beat.clone(), stop.clone()));
+        #[cfg(unix)]
+        let listener = Arc::clone(listener);
+        supervisor.spawn("heartbeat", move || {
+            beat_loop(
+                beat.clone(),
+                stop.clone(),
+                #[cfg(unix)]
+                Arc::clone(&listener),
+            )
+        });
     }
     {
         let (ctx, stop) = (Arc::clone(ctx), shutdown.clone());
@@ -1328,7 +1343,7 @@ fn spawn_release_tasks(
     let resumed: crate::jobs::update::ResumedView = Arc::new(move || view.resumed());
     let hub = Arc::clone(hub);
     let auto: crate::jobs::update::AutoStart = Arc::new(move |latest| updater::auto(&hub, latest));
-    supervisor.spawn("update", move || {
+    supervisor.spawn_optional("update", move || {
         crate::jobs::update::run(
             jobs.clone(),
             layout.clone(),
@@ -1395,11 +1410,20 @@ fn start_detector(
     .map(drop)
 }
 
-async fn beat_loop(beat: Heartbeat, mut stop: watch::Receiver<bool>) -> Result<(), String> {
+async fn beat_loop(
+    beat: Heartbeat,
+    mut stop: watch::Receiver<bool>,
+    #[cfg(unix)] listener: Arc<socket::Listener>,
+) -> Result<(), String> {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
-            _ = tick.tick() => beat.beat(),
+            _ = tick.tick() => {
+                beat.beat();
+                // The control task checks its own path. Never put filesystem I/O on the heartbeat.
+                #[cfg(unix)]
+                listener.check.notify_one();
+            }
             _ = stop.changed() => return Ok(()),
         }
     }

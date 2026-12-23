@@ -64,6 +64,58 @@ fn second_hub_names_the_first_and_stale_socket_is_replaced() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn losing_the_socket_path_preserves_the_hub_and_its_connected_clients() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixStream;
+
+    let mut hub = TestHub::new("");
+    hub.start();
+    let pid = hub.pid();
+    let path = hub.socket();
+    let mut client = BufReader::new(UnixStream::connect(&path).unwrap());
+    client
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let status = r#"{"v":1,"id":1,"method":"status"}"#;
+    let mut connected_pid = || {
+        writeln!(client.get_mut(), "{status}").unwrap();
+        let mut line = String::new();
+        client.read_line(&mut line).unwrap();
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()["ok"]["pid"].clone()
+    };
+    assert_eq!(connected_pid(), pid);
+    let dir = path.parent().unwrap();
+    std::fs::rename(dir, dir.with_file_name("moved")).unwrap();
+    hub.until(Duration::from_secs(5), || hub.try_request(status));
+    assert_eq!(hub.json(&["status", "--json"])["pid"], pid);
+    assert_eq!(connected_pid(), pid);
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(path.parent().unwrap()), 0o700);
+    assert_eq!(mode(&path), 0o600);
+    assert!(hub.stop().success());
+    assert!(!exists(&path));
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_never_unlinks_a_replacement_control_socket() {
+    use std::os::unix::net::UnixListener;
+
+    let mut hub = TestHub::new("");
+    hub.start();
+    let path = hub.socket();
+    let other = path.with_extension("new");
+    let replacement = UnixListener::bind(&other).unwrap();
+    std::fs::rename(other, &path).unwrap();
+    assert!(hub.stop().success());
+    assert!(std::os::unix::net::UnixStream::connect(&path).is_ok());
+    drop(replacement);
+}
+
 #[test]
 fn protocol_version_mismatch_and_unknown_method() {
     let mut hub = TestHub::new("");
@@ -315,6 +367,33 @@ fn invalid_config_is_refused_with_its_path_and_the_previous_stays() {
     let refused = hub.cli(&["hub"]);
     assert_eq!(refused.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&refused.stderr).contains("hub.log_level"));
+}
+
+#[test]
+fn reload_keeps_the_running_config_during_replacement_but_accepts_zero_jobs() {
+    let mut hub = TestHub::new("");
+    hub.start();
+    let path = hub.config_path();
+    let saved = path.with_extension("saved");
+    std::fs::rename(&path, &saved).unwrap();
+    for text in [None, Some(""), Some(" \t\r\n")] {
+        if let Some(text) = text {
+            std::fs::write(&path, text).unwrap();
+        }
+        assert_eq!(hub.cli(&["config", "reload"]).status.code(), Some(1));
+        let status = hub.json(&["status", "--json"]);
+        assert_eq!(status["jobs"], 1);
+        assert!(status["config_error"].is_string());
+        if text.is_none() {
+            std::fs::rename(&saved, &path).unwrap();
+        }
+    }
+    std::fs::write(&path, "[update]\ncheck = false\n").unwrap();
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    let status = hub.json(&["status", "--json"]);
+    assert_eq!(status["jobs"], 0);
+    assert!(status["config_error"].is_null());
+    hub.stop();
 }
 
 #[test]

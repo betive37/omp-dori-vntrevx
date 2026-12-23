@@ -7,6 +7,88 @@ pub(super) fn db(hub: &TestHub) -> rusqlite::Connection {
 }
 
 #[test]
+fn a_missing_goal_does_not_block_recovery_or_lose_the_live_session() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "review", &json!({}));
+    let before = record(&hub, "review");
+    hub.stop();
+    let id = before["session_id"].as_str().unwrap();
+    std::fs::remove_file(data(&hub).join(format!("goal-{id}"))).unwrap();
+
+    start(&mut hub);
+    hub.until(Duration::from_secs(10), || {
+        hub.json(&["status", "--json"])["resumed"]
+            .is_object()
+            .then_some(())
+    });
+    let after = record(&hub, "review");
+    assert_eq!(after["session_id"], before["session_id"]);
+    assert_eq!(after["live"], true);
+    assert!(after["lost"].is_null());
+    set_goal_in_a_turn(&hub, &after, "active");
+    lane(&hub, "send", &json!({"key":"review","text":"after-goal"})).unwrap();
+    let file = before["session_file"].as_str().unwrap();
+    hub.until(WAIT, || {
+        std::fs::read_to_string(file)
+            .unwrap()
+            .contains("after-goal")
+            .then_some(())
+    });
+    assert!(record(&hub, "review")["lost"].is_null());
+    hub.stop();
+}
+
+#[test]
+fn restoring_the_bridge_resumes_only_the_waiting_run_without_another_kickoff() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "saved", &json!({"brief": "distinct kickoff"}));
+    open(&hub, "retired", &json!({}));
+    let before = record(&hub, "saved");
+    hub.stop();
+
+    let link = hub.link_bridge();
+    let old = hub.root.join("old-bridge.ts");
+    std::fs::write(&old, "previous version").unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&old, &link).unwrap();
+    start(&mut hub);
+    for key in ["saved", "retired"] {
+        hub.until(WAIT, || {
+            let rec = record(&hub, key);
+            (rec["live"] == false && rec["lost"].as_str()?.contains("not this version"))
+                .then_some(())
+        });
+    }
+    lane(&hub, "stop", &json!({"key":"retired","reason":"later"})).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    hub.link_bridge();
+    // A normal lane change wakes the existing pass, without waiting for its minute backstop.
+    open(&hub, "sibling", &json!({}));
+    let after = hub.until(WAIT, || {
+        let rec = record(&hub, "saved");
+        (rec["live"] == true && rec["lost"].is_null() && goal(&hub, &rec["session_id"]) == "active")
+            .then_some(rec)
+    });
+    for field in ["session_id", "session_file", "run_id"] {
+        assert_eq!(after[field], before[field]);
+    }
+    let prompts = std::fs::read_to_string(data(&hub).join("prompts")).unwrap();
+    assert_eq!(prompts.matches("distinct kickoff").count(), 1);
+    let launches = std::fs::read_to_string(data(&hub).join("launch")).unwrap();
+    let retired = record(&hub, "retired");
+    assert_eq!(retired["live"], false);
+    assert_eq!(
+        launches
+            .matches(retired["session_id"].as_str().unwrap())
+            .count(),
+        1
+    );
+    hub.stop();
+}
+
+#[test]
 fn legacy_lane_resumes_without_a_startup_journal() {
     let (mut hub, _) = lane_hub("");
     start(&mut hub);

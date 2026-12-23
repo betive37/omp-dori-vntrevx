@@ -468,8 +468,6 @@ where
     let deadline = tokio::time::Instant::now() + CLOSE_WAIT + KILL_GRACE + Duration::from_secs(5);
     if let Some(task) = bridge {
         let _ = task.await;
-        #[cfg(unix)]
-        let _ = std::fs::remove_file(&worker.socket);
     }
     replies.abort();
     // Drain requests still recording or starting a child before waiting on registered children.
@@ -647,7 +645,7 @@ async fn wait_for_takeover(listener: BridgeListener) {
 }
 
 #[cfg(unix)]
-type BridgeListener = tokio::net::UnixListener;
+type BridgeListener = crate::hub::socket::Binding;
 #[cfg(unix)]
 type BridgeStream = tokio::net::UnixStream;
 #[cfg(windows)]
@@ -657,7 +655,7 @@ type BridgeStream = crate::sys::pipe::Stream;
 
 #[cfg(unix)]
 fn bind_bridge(path: &Path) -> Result<BridgeListener, String> {
-    crate::hub::socket::bind(path).map_err(|e| e.to_string())
+    BridgeListener::bind(path).map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]
@@ -667,7 +665,7 @@ fn bind_bridge(path: &Path) -> Result<BridgeListener, String> {
 
 #[cfg(unix)]
 async fn accept_bridge(listener: &BridgeListener) -> std::io::Result<BridgeStream> {
-    listener.accept().await.map(|(stream, _)| stream)
+    listener.incoming().await
 }
 
 #[cfg(windows)]
@@ -1825,7 +1823,7 @@ mod tests {
     async fn bridge_accept_recovers_after_temporary_errors() {
         let root = crate::sys::fs::tests::scratch("worker-bridge");
         let path = root.join("w.sock");
-        let listener = crate::hub::socket::bind(&path).unwrap();
+        let listener = bind_bridge(&path).unwrap();
         let mut client = UnixStream::connect(&path).await.unwrap();
         let (worker_end, hub_end) = tokio::io::duplex(256 * 1024);
         let (wr, ww) = tokio::io::split(worker_end);

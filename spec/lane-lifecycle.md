@@ -376,6 +376,8 @@ qualifies. This grants no authority to the work session.
     brings its lanes back the same way. Report a summary line per lane to the lead. Batches written to a lane before
     the restart follow the session-host delivery rule (107): a batch on a worker whose connection dropped is never
     written again automatically.
+    If local OMP or the bridge was unavailable before launch, resume the same active run once it is ready,
+    subject to normal admission and ownership checks. A failed goal resume does not make a live session lost.
     Owner-paused or held lanes without a pending explicit reopen intent stay down. A pending reopen continues
     its recorded episode and step (65), not a new reopen; once that episode's window closed, or a fenced start
     ended it, the same reopen continues in a fresh episode (session-host 104). Legacy records without startup

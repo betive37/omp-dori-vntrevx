@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- After a restart, local work sessions wait for OMP and the bridge to be ready, then resume on
+  their original conversations. A missing goal no longer blocks recovery or marks a live session lost.
+- Reloading a missing or blank config keeps the current settings and message intake running.
+  Update and Superkit errors no longer restart the whole hub.
+- On Unix, the hub restores a missing control socket without dropping connected clients.
+  Restarting message or phone intake no longer leaves the previous listener running.
+  An outgoing call can share the incoming line even while it is connecting.
 - Discord recovers missed messages in known rooms even when the active thread list is
   temporarily unavailable. Each room still receives its messages in order.
 - After an unexpected stop, Cataly checks once whether OMP is still using the conversation.

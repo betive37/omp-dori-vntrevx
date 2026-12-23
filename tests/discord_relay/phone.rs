@@ -237,13 +237,7 @@ async fn upgrade(mut stream: TcpStream, key: &str) -> Socket {
     WebSocketStream::from_raw_socket(stream, Role::Server, None).await
 }
 
-async fn handle_inbound(
-    stream: TcpStream,
-    base: std::net::SocketAddr,
-    arrive: Arc<Notify>,
-    finish: Arc<Notify>,
-    model: mpsc::Sender<[Value; 3]>,
-) {
+async fn carrier_head(stream: TcpStream) -> (TcpStream, String, Option<String>) {
     let mut read = BufReader::new(stream);
     let mut request = String::new();
     read.read_line(&mut request).await.unwrap();
@@ -260,7 +254,17 @@ async fn handle_inbound(
             key = Some(value.trim().to_string());
         }
     }
-    let mut stream = read.into_inner();
+    (read.into_inner(), request, key)
+}
+
+async fn handle_inbound(
+    stream: TcpStream,
+    base: std::net::SocketAddr,
+    arrive: Arc<Notify>,
+    finish: Arc<Notify>,
+    model: mpsc::Sender<[Value; 3]>,
+) {
+    let (mut stream, request, key) = carrier_head(stream).await;
     if let Some(key) = key {
         let mut ws = upgrade(stream, &key).await;
         if request.contains("/agent/listen?") {
@@ -362,6 +366,52 @@ fn inbound_fixtures(hub: &TestHub, base: std::net::SocketAddr) -> std::path::Pat
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
     dir
+}
+
+#[test]
+fn a_dial_during_the_incoming_handshake_shares_the_numbers_connection() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = runtime.block_on(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
+    inbound_fixtures(&hub, listener.local_addr().unwrap());
+    hub.start();
+    ready(&hub);
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    fake.say(FakeDiscord::message(CH, OWNER_TEST, OWNER, "Call me now."));
+    wait_handed(&hub, &OWNER_TEST.to_string());
+    let next = || async {
+        let (stream, _) = listener.accept().await.unwrap();
+        carrier_head(stream).await
+    };
+    let (stream, request, key) =
+        runtime.block_on(async { tokio::time::timeout(WAIT, next()).await.unwrap() });
+    assert!(request.contains("/agent/listen?"), "{request}");
+    // Admit the call before answering the resident connection's WebSocket handshake.
+    let (said, error) = lead.tool(&json!({
+        "op":"phone.call", "question":"This is your direct phone test.",
+        "message":format!("discord:{CH}/{OWNER_TEST}")
+    }));
+    assert!(!error, "{said}");
+    runtime.block_on(async {
+        let mut ws = upgrade(stream, &key.unwrap()).await;
+        let hello = tokio::time::timeout(WAIT, receive(&mut ws)).await.unwrap();
+        assert_eq!(hello["event"], "agent.hello");
+        let (mut dial, request, _) = tokio::time::timeout(WAIT, next()).await.unwrap();
+        assert!(
+            request.starts_with("POST /v1/accounts/AC1a2b3c4d/calls "),
+            "{request}"
+        );
+        dial.write_all(
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    });
+    assert!(hub.stop().success());
 }
 
 #[test]

@@ -269,6 +269,20 @@ struct Admission<'a> {
     _slot: Option<starts::Slot<'a>>,
 }
 
+/// Only a missing local prerequisite can defer an existing session's startup.
+enum Refusal {
+    LocalRuntime(String),
+    Denied(String),
+}
+
+impl From<Refusal> for String {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::LocalRuntime(why) | Refusal::Denied(why) => why,
+        }
+    }
+}
+
 /// The lanes of this hub.
 pub(crate) struct Lanes<R: Runtime> {
     env: Env<R>,
@@ -801,6 +815,12 @@ impl<R: Runtime> Lanes<R> {
         Ok(())
     }
 
+    fn local_runtime(&self, config: &Config) -> Result<PathBuf, String> {
+        let exe = self.env.omp.session_path(&config.omp.path)?;
+        (self.env.bridge_link)()?;
+        Ok(exe)
+    }
+
     /// Admission for every open, reopen and restart (LANE req. 18; C14): the session cap is the one
     /// limit. A lane on a worker is admitted by that worker's rules (docs/design/workers.md 2.6).
     async fn admission(
@@ -809,22 +829,27 @@ impl<R: Runtime> Lanes<R> {
         key: Option<&str>,
         worker: Option<&str>,
         owner: bool,
-    ) -> Result<Admission<'_>, String> {
+    ) -> Result<Admission<'_>, Refusal> {
         if let Some(worker) = worker {
-            return self.remote_admission(config, key, worker, owner).await;
+            return self
+                .remote_admission(config, key, worker, owner)
+                .await
+                .map_err(Refusal::Denied);
         }
-        let exe = self.env.omp.session_path(&config.omp.path)?;
-        (self.env.bridge_link)()?;
+        let exe = self.local_runtime(config).map_err(Refusal::LocalRuntime)?;
         // A configured lead keeps its slot even while asleep; waking never waits on lanes.
         let lead = config.lead.is_some() || (self.env.lead_live)();
         let cap = config.sessions.cap;
-        let slot = self.reserve_slot(key, crate::worker::Place::Local, |lanes| {
-            if !owner && lanes + usize::from(lead) >= usize::try_from(cap).unwrap_or(usize::MAX) {
-                return Err(format!("the session cap of {cap} is reached"));
-            }
-            Ok(())
-        })?;
-        self.overlay(config)?;
+        let slot = self
+            .reserve_slot(key, crate::worker::Place::Local, |lanes| {
+                if !owner && lanes + usize::from(lead) >= usize::try_from(cap).unwrap_or(usize::MAX)
+                {
+                    return Err(format!("the session cap of {cap} is reached"));
+                }
+                Ok(())
+            })
+            .map_err(Refusal::Denied)?;
+        self.overlay(config).map_err(Refusal::Denied)?;
         Ok(Admission { exe, _slot: slot })
     }
 
@@ -965,7 +990,7 @@ impl<R: Runtime> Lanes<R> {
                     .await
                 {
                     Ok(_) => json!({ "admit": true, "detail": "a start may go ahead now" }),
-                    Err(e) => json!({ "admit": false, "detail": e }),
+                    Err(e) => json!({ "admit": false, "detail": String::from(e) }),
                 },
             ),
             other => Err(format!(

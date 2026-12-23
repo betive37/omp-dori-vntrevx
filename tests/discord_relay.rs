@@ -6725,8 +6725,16 @@ fn discord_keeps_answering_after_reloading_to_zero_jobs() {
 
     std::fs::write(&path, "[jobs.broken]\nkind = \"unknown\"\n").unwrap();
     assert!(!hub.cli(&["config", "reload"]).status.success());
-    ask_tool_lead(&hub, &fake, first + 1, "after a rejected reload");
+    let second = ask_tool_lead(&hub, &fake, first + 1, "after a rejected reload");
     assert_eq!(bot_reply(&fake, first + 1), "still here");
+    hub.until(WAIT, || owed_settled(&hub, &second).then_some(()));
+
+    std::fs::write(&path, "").unwrap();
+    assert!(!hub.cli(&["config", "reload"]).status.success());
+    std::fs::remove_file(&path).unwrap();
+    assert!(!hub.cli(&["config", "reload"]).status.success());
+    ask_tool_lead(&hub, &fake, first + 2, "while the config is being replaced");
+    assert_eq!(bot_reply(&fake, first + 2), "still here");
     assert_eq!(hub.json(&["status", "--json"])["pid"], hub.pid());
     assert!(hub.stop().success());
 }

@@ -20,7 +20,16 @@ enum Progress {
 
 /// Startup and reload both migrate before publishing settings that can start the lead.
 pub(crate) fn load(state: &Path, config_file: &Path) -> Result<Config, String> {
-    let mut config = config::load(config_file).map_err(|errors| config::describe(&errors))?;
+    load_for(state, config_file, config::FileMode::Optional)
+}
+
+pub(crate) fn reload(state: &Path, config_file: &Path) -> Result<Config, String> {
+    load_for(state, config_file, config::FileMode::Reload)
+}
+
+fn load_for(state: &Path, config_file: &Path, mode: config::FileMode) -> Result<Config, String> {
+    let mut config =
+        config::load_file(config_file, mode).map_err(|errors| config::describe(&errors))?;
     migrate(state, config_file, &mut config)?;
     Ok(config)
 }

@@ -38,7 +38,7 @@ const HOLD_RETRIES: [Duration; 3] = [
     Duration::from_secs(4),
 ];
 
-/// Recovery runs only once. A single start budget can expire during OMP's short retry
+/// A single start budget can expire during OMP's short retry
 /// sequence (5 + 15 + 45 seconds, before probe time). Allow each advancing retry a
 /// bounded wait. Never delay recovery for a missing/old OMP or the steady 5-minute backoff.
 async fn wait_for_recovery_probe(mut probes: watch::Receiver<Option<Arc<Report>>>) {
@@ -516,7 +516,7 @@ impl<R: Runtime> Lanes<R> {
             _ = stop.wait_for(|stopped| *stopped) => return Ok(()),
             () = wait_for_recovery_probe(self.env.omp.report_changes()) => {}
         }
-        self.recover(restart_notice).await;
+        let mut waiting = self.recover(restart_notice).await;
         // A worker that connects or drops wakes the sweep: a lost lane reattaches, a queued one
         // starts (docs/design/workers.md 2.4, 2.6).
         let mut workers = crate::worker::link::registry().map(|w| w.changes());
@@ -524,6 +524,7 @@ impl<R: Runtime> Lanes<R> {
             if *stop.borrow() {
                 return Ok(());
             }
+            self.resume_waiting(&mut waiting).await;
             self.pass().await;
             self.reattach().await;
             self.queue_sweep().await;

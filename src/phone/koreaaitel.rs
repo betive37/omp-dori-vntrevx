@@ -381,16 +381,21 @@ impl Agent {
 
 impl KoreaAiTel {
     /// Takes the agent connection of `number` and keeps it until every handle is dropped.
-    pub(crate) async fn agent(&self, number: &str) -> Result<Agent, String> {
+    pub(crate) async fn agent(
+        &self,
+        number: &str,
+    ) -> Result<(Agent, broadcast::Receiver<Value>), String> {
         let ws = self.listen(number).await?;
-        let (events, _) = broadcast::channel(64);
+        // Subscribe before the pump can dispatch the first incoming call.
+        let (events, first) = broadcast::channel(64);
         let (commands, rx) = mpsc::unbounded_channel();
         crate::sys::spawn_detached(pump(ws, events.clone(), rx));
-        Ok(Agent {
+        let agent = Agent {
             api: self.base.clone(),
             events,
             commands,
-        })
+        };
+        Ok((agent, first))
     }
 }
 
