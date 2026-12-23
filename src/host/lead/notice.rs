@@ -180,7 +180,7 @@ impl Cause {
             Self::LeaseTimeout
         } else if has("unknown lease") {
             Self::LeaseUnknown
-        } else if has("is held by a running OMP") || has("is held by another OMP") {
+        } else if has("is held by a running OMP") {
             Self::InUse
         } else if has("changed during recovery") || has("conflicts with --fresh") || has("differs")
         {
@@ -711,9 +711,6 @@ Fresh|fresh start did not bind; choose `chat start --fresh` or `chat start` to r
 InUse|lead session {id} is held by a running OMP; conversation retained
 LeaseUnknown|lead session {id} has an unknown lease; conversation retained
 LeaseTimeout|lead session {id} lease check timed out; conversation retained
-InUse|is held by another OMP
-LeaseUnknown|has an unknown lease
-LeaseTimeout|lease check timed out
 Target|lead anchor changed during recovery; held
 Target|session_id={id} conflicts with --fresh; remove the pin before requesting a different conversation
 Target|required lead identity differs from {id}; held
