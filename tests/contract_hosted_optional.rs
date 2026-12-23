@@ -218,13 +218,30 @@ fn browser_replacement_and_delayed_mcp_inventory_reach_real_status() {
         "{surface:?}"
     );
     assert!(
-        !native.hub.root.join("browser-started").exists(),
+        !native.hub.root.join("work/browser-started").exists(),
         "native eval should replace browser MCP before it starts"
     );
 
     let mut hosted = Hosted::new("headless", "mcp:\n  shared: false\n  startupTimeoutMs: 1\n");
+    // OMP 19.1.1 also discovers user MCP servers in the hub's --no-tools probe. Only
+    // the session being tested should see this server, not a short-lived probe child.
+    let config = std::fs::read_to_string(hosted.hub.config_path()).unwrap();
+    hosted
+        .hub
+        .write_config(&config.replacen("[lead]\n", "[lead]\nautostart = false\n", 1));
+    hosted.hub.start();
+    hosted.hub.until(WAIT, || {
+        let status = hosted.hub.json(&["status", "--json"]);
+        let omp = &status["omp"];
+        (omp["meets_minimum"] == true && omp["error"].is_null()).then_some(())
+    });
     let gate = browser_fixture(&hosted, false);
-    hosted.start();
+    let started = hosted.hub.json(&["chat", "start", "--json"]);
+    assert_eq!(started["phase"], "live", "{started}");
+    // Protocol discovery can spawn another process just for initialize. Only tools/list
+    // proves the session is waiting for the inventory that this test will release.
+    let listing = hosted.hub.root.join("work/browser-listing");
+    hosted.hub.until(WAIT, || listing.exists().then_some(()));
     let from = hosted.lead("Before delayed MCP discovery");
     let before = main_surface(&hosted, from);
     before.witness(Role::Lead, "before delayed MCP discovery");
@@ -248,14 +265,6 @@ fn browser_replacement_and_delayed_mcp_inventory_reach_real_status() {
         json!([]),
         "stock tools misreported as integrations"
     );
-    hosted.hub.until(WAIT, || {
-        hosted
-            .hub
-            .root
-            .join("browser-started")
-            .exists()
-            .then_some(())
-    });
     std::fs::write(gate, "release tools/list").unwrap();
     let name = hosted.hub.until(WAIT, || {
         let status = hosted.hub.json(&["chat", "status", "--json"]);

@@ -396,7 +396,7 @@ async fn answer(
     req: Request<Incoming>,
     state: Arc<Mutex<State>>,
     ws_port: u16,
-) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
     let auth = req
@@ -404,11 +404,7 @@ async fn answer(
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let bytes = req
-        .into_body()
-        .collect()
-        .await
-        .map_or_default(http_body_util::Collected::to_bytes);
+    let bytes = req.into_body().collect().await?.to_bytes();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let method = path.trim_start_matches('/').to_string();
     let hang = {

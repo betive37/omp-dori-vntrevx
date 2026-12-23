@@ -1081,7 +1081,7 @@ fn scripted_failure(status: u16) -> Response<Full<Bytes>> {
 async fn answer(
     req: Request<Incoming>,
     state: Arc<Mutex<State>>,
-) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let method = req.method().to_string();
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or_default().to_string();
@@ -1091,7 +1091,7 @@ async fn answer(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let content_type = req.headers().get("content-type").cloned();
-    let bytes = req.into_body().collect().await.unwrap().to_bytes();
+    let bytes = req.into_body().collect().await?.to_bytes();
     let captured = decode(content_type.as_ref().and_then(|v| v.to_str().ok()), &bytes);
     let release = state
         .lock()

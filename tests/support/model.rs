@@ -244,7 +244,7 @@ async fn answer(
     (seen, bodies, arrivals): Records,
     hold: Option<Arc<ModelHold>>,
     script: Option<ToolScript>,
-) -> Result<Response<ChannelBody>, Infallible> {
+) -> Result<Response<ChannelBody>, hyper::Error> {
     let arrived = Instant::now();
     // OMP's model discovery (`GET`, sent during these sessions by OMP 19.4.2) is no model request:
     // it gets the 404 of a provider without that endpoint and is not recorded.
@@ -256,7 +256,7 @@ async fn answer(
             .unwrap());
     }
     let messages_api = req.uri().path().ends_with("/messages");
-    let bytes = req.into_body().collect().await.unwrap().to_bytes();
+    let bytes = req.into_body().collect().await?.to_bytes();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let model = body["model"].as_str().unwrap_or_default().to_string();
     seen.lock().unwrap().push(model.clone());

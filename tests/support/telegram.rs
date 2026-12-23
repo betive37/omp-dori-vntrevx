@@ -247,13 +247,9 @@ fn ok(result: Value) -> Response<Full<Bytes>> {
 async fn answer(
     req: Request<Incoming>,
     state: Arc<Mutex<State>>,
-) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let path = req.uri().path().to_string();
-    let bytes = req
-        .into_body()
-        .collect()
-        .await
-        .map_or_default(http_body_util::Collected::to_bytes);
+    let bytes = req.into_body().collect().await?.to_bytes();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let Some(rest) = path.strip_prefix(&format!("/bot{TOKEN}/")) else {
         return Ok(reply(
