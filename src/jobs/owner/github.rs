@@ -215,6 +215,7 @@ mod tests {
             ctx_with("[jobs.host]\nkind = \"pressure\"\n", "github-notify-guards");
         let job = ctx.config().jobs.get("host").cloned().unwrap();
         let mut t = Tick {
+            claim: &ctx.claim(&job).unwrap(),
             ctx: &ctx,
             job: &job,
             dry: false,

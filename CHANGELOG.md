@@ -4,6 +4,20 @@
 
 - Long chats can take new messages while waiting for background work. Cataly keeps that work
   running and waits until the conversation settles before switching to a new transcript.
+- On Unix, a job or headless session can no longer stop the hub or another session by
+  signalling its own process group. A cancelled command keeps its slot until it exits.
+  After an interrupted restart, Cataly checks for a surviving stream before starting a copy.
+- Closing a worker workspace just as the worker reconnects returns the recorded outcome.
+  The original stop reason and history stay intact.
+- Discord catches up missed messages in order when a new thread takes time to look up.
+  A delayed reply holds later posts in that conversation, not in other rooms. Status shows
+  whether input, a tool or an outgoing post is still waiting.
+- A work session answers its own thread and category requests in separate turns. A progress
+  report no longer hides the answer to a later question. Several sessions can start from one
+  Discord message, and Cataly follows up on each promised result separately.
+  Schema 26 adds only indexes. No database restore is needed to roll back. First let
+  pending thread lookups and multi-session follow-ups finish and stop any held stream
+  jobs: older versions cannot recover all of them safely.
 - On Windows, a hub restart can recover an ended OMP when Windows denies
   access to its PID but the process table confirms that the PID is gone.
   Unverified ancestry still cannot authorize owner commands.

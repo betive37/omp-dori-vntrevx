@@ -455,6 +455,15 @@ impl<R: Runtime> Lanes<R> {
         if rec.intent.is_some() {
             return self.finish_close(rec, rev).await;
         }
+        // Once exit proof arrives, worker recovery can finish the same close or stop
+        // before this retry gets the turn. Reopen clears the outcome and receipt.
+        if rec.state == State::Closed
+            && rec.empty_workspace.is_some()
+            && owner.is_none()
+            && let Some(outcome) = rec.outcome.as_deref()
+        {
+            return Ok(super::preservation::close_answer(outcome, &rec.receipt));
+        }
         if !matches!(
             rec.state,
             State::Running | State::Rejected | State::Claimed | State::Held
@@ -699,33 +708,36 @@ impl<R: Runtime> Lanes<R> {
         // The thread shows the end while the close is still recorded: a hub that stops in between
         // finishes the close again at its start, and sets the same tag again.
         self.status_word(&rec).await;
-        self.save(
+        // A reopen replaces closed_ms. Commit the end event with this run's receipt so
+        // neither a crash nor the next run can erase the trigger for a promised reply.
+        let note = format!("closed {}: {}", intent.outcome, intent.note);
+        let save = Self::record_save(&rec, Some(rev), Some(note), None)?;
+        let reason = if intent.outcome == "completed" {
+            "finished"
+        } else {
+            "stopped"
+        };
+        let emit = Emit::new(
+            EventKind::WorkEnded,
+            Severity::Info,
+            rec.desk_draft.is_none(),
+            &rec.key,
+        )
+        .with("lane", &rec.key)
+        .with("reason", reason);
+        self.commit_record(
             &rec,
-            Some(rev),
-            Some(format!("closed {}: {}", intent.outcome, intent.note)),
+            super::LaneWrite::SaveWithNotice {
+                save: Box::new(save),
+                notice: crate::jobs::event::build("hub", emit, &[], false, &[], now_ms()),
+            },
         )
         .await?;
+        self.env.event_stream.wake_after_commit();
         self.spend
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&rec.key);
-        self.emit(
-            Emit::new(
-                EventKind::WorkEnded,
-                Severity::Info,
-                rec.desk_draft.is_none(),
-                &rec.key,
-            )
-            .with("lane", &rec.key)
-            .with(
-                "reason",
-                if intent.outcome == "completed" {
-                    "finished"
-                } else {
-                    "stopped"
-                },
-            ),
-        );
         Ok(super::preservation::close_answer(
             &intent.outcome,
             &rec.receipt,
@@ -759,21 +771,22 @@ impl<R: Runtime> Lanes<R> {
     /// Follows one lane session: lost on an exit not asked for (LANE req. 67), the held-lane turn
     /// notice once per active stretch (LANE req. 47), inbox flushes at turn end, shortly after a user
     /// message and on a beat while a written batch is unconfirmed, oversight wakes, and the lane's
-    /// last words of a turn that made no report go to its thread ([`Lanes::turn_words`]).
+    /// last words not covered by a report go to its thread ([`Lanes::turn_words`]).
     #[allow(clippy::too_many_lines)]
     pub(super) async fn watch(self: Arc<Self>, key: String, session: Arc<R::Session>) {
         let mut events = session.subscribe();
-        // A batch behind a busy turn waits past its turn end (PATCH-01 rule 10) with no event to
-        // come; the beat finds its entry, or its doubt, in time. It runs only while a batch is
-        // unconfirmed: a beat that finds none stops, and the session's next event arms it again
-        // (the first beat also covers a batch written before this watch began).
+        // An accepted write need not produce a session event. Its inbox wakes this lane's
+        // confirmation beat even after an empty beat stopped it. The first beat covers writes
+        // made before this watch began; later wakes never postpone a check already due.
+        let inbox = self.inboxes.gate(&key);
         let mut beat = std::pin::pin!(tokio::time::sleep(CONFIRM_BEAT));
         let mut armed = true;
         let mut rechecks = crate::host::inbox::Rechecks::default();
         let mut spoken = Spoken::new(now_ms());
         loop {
             let got = tokio::select! {
-                got = events.recv() => got,
+                got = events.recv() => Some(got),
+                () = inbox.sent.notified() => None,
                 () = &mut beat, if armed => {
                     armed = self.mailbox(&key).unconfirmed().await;
                     if armed {
@@ -796,14 +809,17 @@ impl<R: Runtime> Lanes<R> {
                     .reset(tokio::time::Instant::now() + CONFIRM_BEAT);
             }
             let event = match got {
-                Ok((_, e)) => e,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                Some(Ok((_, e))) => e,
+                None | Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return,
             };
             rechecks.follow(&event);
             if let Some(turn) = spoken.follow(&event) {
                 let (lanes, key) = (Arc::clone(&self), key.clone());
-                crate::sys::spawn_detached(async move { lanes.turn_words(&key, turn).await });
+                let handle = session.snapshot().handle.clone();
+                crate::sys::spawn_detached(
+                    async move { lanes.turn_words(&key, &handle, turn).await },
+                );
             }
             match event {
                 SessionEvent::TurnStarted => {
@@ -934,6 +950,54 @@ mod tests {
             awaiting: false,
             at_ms,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_lane_confirms_a_silent_write_after_an_empty_beat() {
+        use crate::host::inbox::{Message, ReceiptState};
+        use crate::host::testing::{Fake, spec};
+        use serde_json::json;
+
+        let (store, _writer, dir) = crate::store::tests::open_temp("lane-silent-write");
+        let (lanes, rec) = super::super::tests::registration_lane(store, &dir).await;
+        let mailbox = lanes.mailbox(&rec.key);
+        let fake = Fake::start();
+        let (session, _) = fake.bind(spec("handle", None)).await.unwrap();
+        let watch = tokio::spawn(Arc::clone(&lanes).watch(rec.key, Arc::clone(&session)));
+        // Let the watch find an empty inbox and stop its confirmation timer.
+        tokio::time::sleep(CONFIRM_BEAT * 2).await;
+
+        // Acknowledge the prompt without agent_start, message_end or settlement.
+        fake.set(|s| s.before_reply.push(json!({"type": "turn_start"})));
+        let message = Message {
+            sender: "owner".into(),
+            text: "continue the work".into(),
+            urgent: true,
+            owner: true,
+            identity: None,
+            request_id: None,
+        };
+        let (_, id, _) = lanes
+            .inboxes
+            .deliver(&mailbox, &message, Some(&*session))
+            .await
+            .unwrap();
+        let id = id.unwrap();
+        assert_eq!(mailbox.receipt(None, id).await.state, ReceiptState::Sent);
+        let prompt = fake.seen("prompt").pop().unwrap();
+        let entry = json!({
+            "type": "message", "message": {"role": "user", "content": prompt["message"]}
+        });
+        std::fs::write(fake.file(), format!("{entry}\n")).unwrap();
+
+        tokio::time::sleep(CONFIRM_BEAT * 2).await;
+        session.close(false).await.unwrap();
+        watch.await.unwrap();
+        assert_eq!(
+            mailbox.receipt(None, id).await.state,
+            ReceiptState::Delivered
+        );
+        assert_eq!(fake.seen("prompt").len(), 1);
     }
 
     /// A turn's last assistant words come out once, at its end; a turn that goes on, a user's

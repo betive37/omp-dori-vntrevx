@@ -33,7 +33,7 @@ use super::{
 };
 use crate::omp::transcript::{self, Found};
 use crate::store::host::{
-    Admit, Admitted, DeliveryRow, HANDOFF_PREFIX, HostDone, HostWrite, IN_DOUBT_NOTICE,
+    Admission, Admit, Admitted, DeliveryRow, HANDOFF_PREFIX, HostDone, HostWrite, IN_DOUBT_NOTICE,
     IN_DOUBT_PREFIX, InboxRow,
 };
 use crate::store::{Store, StoreError};
@@ -185,11 +185,11 @@ pub(crate) fn valid_request_id(id: &str) -> bool {
 
 /// SHA-256 of the delivery kind and text (HOST req. 57).
 pub(crate) fn digest(kind: &str, text: &str) -> String {
-    let mut bytes = Vec::with_capacity(kind.len() + 1 + text.len());
-    bytes.extend_from_slice(kind.as_bytes());
-    bytes.push(0);
-    bytes.extend_from_slice(text.as_bytes());
-    crate::config::sha256_hex(&bytes)
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    digest.update(kind.as_bytes());
+    digest.update(&[0]);
+    digest.update(text.as_bytes());
+    crate::sys::hex(digest.finish().as_ref())
 }
 
 /// The prompt receipt binds the structured selection as well as the lead's prose.
@@ -313,22 +313,41 @@ fn preview(text: &str) -> String {
     out
 }
 
-fn receipt_of(request_id: Option<String>, row: Option<&InboxRow>) -> Receipt {
-    let state = match row.map(|r| r.state.as_str()) {
+fn receipt_of(request_id: Option<String>, row: Option<InboxRow>) -> Receipt {
+    let state = match row.as_ref().map(|r| r.state.as_str()) {
         Some("pending") => ReceiptState::Waiting,
         Some("sent") => ReceiptState::Sent,
-        Some("in_doubt") => ReceiptState::InDoubt,
+        Some("delivered") => ReceiptState::Delivered,
         Some("failed") => ReceiptState::Failed,
-        // Delivered, or delivered and since removed by retention.
-        _ => ReceiptState::Delivered,
+        _ => ReceiptState::InDoubt,
     };
     Receipt {
         request_id,
-        inbox_id: row.map(|r| r.id),
+        inbox_id: row.as_ref().map(|r| r.id),
         state,
-        delivery_id: row.and_then(|r| r.delivery_id.clone()),
-        reason: None,
+        reason: row
+            .is_none()
+            .then(|| "the original inbox entry cannot be verified".into()),
+        delivery_id: row.and_then(|r| r.delivery_id),
     }
+}
+
+/// CLI and work.send request IDs are caller-supplied, even when they look like
+/// relay IDs. Match the owner's actual envelope. A room can itself contain ':'.
+fn handoff_matches(request_id: &str, row: &InboxRow) -> bool {
+    let Some((relay, address)) = request_id.split_once(':') else {
+        return false;
+    };
+    let Some((room, message)) = address.rsplit_once(':') else {
+        return false;
+    };
+    row.owner
+        && row.sender == "owner"
+        && row.identity.is_none()
+        && row
+            .text
+            .strip_prefix(&crate::relay::pipeline::tag(relay, room, message))
+            .is_some_and(|line| line.starts_with(transcript::REQUEST_FROM_OWNER))
 }
 
 /// The delivery that writes a recorded batch, and the batch ID.
@@ -458,7 +477,7 @@ impl Mailbox {
             .host(HostWrite::Admit(admit))
             .await
             .map_err(|e| e.to_string())?;
-        self.admitted(req.request_id.clone(), done).await
+        self.admitted(req, done).await
     }
 
     /// Stores a message and delivers what may go now (COORD req. 15, 24), committing it before it
@@ -544,7 +563,7 @@ impl Mailbox {
                 .host(HostWrite::Admit(admit))
                 .await
                 .map_err(|e| e.to_string())?;
-            let (receipt, stored) = self.admitted(req.request_id.clone(), done).await?;
+            let (receipt, stored) = self.admitted(req, done).await?;
             let notes = match stored {
                 Some(_) => self.flush_with(session, limits).await,
                 None => Ok(Vec::new()),
@@ -571,7 +590,7 @@ impl Mailbox {
             session.refresh()
         );
         let done = done.map_err(|e| e.to_string())?;
-        let (receipt, stored) = self.admitted(req.request_id.clone(), done).await?;
+        let (receipt, stored) = self.admitted(req, done).await?;
         let Some(stored) = stored else {
             // Not stored (a repeat or a duplicate): its batch was not recorded either.
             return Ok((receipt, None, Vec::new()));
@@ -638,7 +657,7 @@ impl Mailbox {
         #[cfg(debug_assertions)]
         crate::sys::fault::point("wake_after_commit");
         let admitted = match done {
-            Ok(done) => self.admitted(req.request_id.clone(), done).await,
+            Ok(done) => self.admitted(req, done).await,
             Err(e) => Err(e.to_string()),
         };
         let reached = matches!(
@@ -717,20 +736,30 @@ impl Mailbox {
     /// The receipt for what the store did with an offered message.
     async fn admitted(
         &self,
-        rid: Option<String>,
+        req: &Message,
         done: HostDone,
     ) -> Result<(Receipt, Option<i64>), String> {
+        let rid = req.request_id.clone();
         match done {
-            HostDone::Admitted(Admitted::Stored(id)) => Ok((
-                receipt_of(rid, None).with_state(ReceiptState::Waiting, id),
-                Some(id),
-            )),
+            HostDone::Admitted(Admitted::Stored(id)) => Ok((Receipt::waiting(rid, id), Some(id))),
             HostDone::Admitted(Admitted::Earlier(id)) => {
                 let row = match id {
-                    Some(id) => self.row(id).await.map_err(|e| e.to_string())?,
+                    Some(id) => self
+                        .row(rid.as_deref(), id)
+                        .await
+                        .map_err(|e| e.to_string())?,
                     None => None,
                 };
-                Ok((receipt_of(rid, row.as_ref()), None))
+                if let Some(row) = &row
+                    && (row.owner != req.owner
+                        || row.sender != req.sender
+                        || row.identity != req.identity)
+                {
+                    return Err(
+                        "this request ID was used before by another sender or identity".into(),
+                    );
+                }
+                Ok((receipt_of(rid, row), None))
             }
             HostDone::Admitted(Admitted::Mismatch) => {
                 Err("this request ID was used before with different text".into())
@@ -754,14 +783,79 @@ impl Mailbox {
         }
     }
 
-    async fn row(&self, id: i64) -> Result<Option<InboxRow>, StoreError> {
-        self.store.read(move |r| r.inbox_row(id)).await
+    async fn row(&self, request_id: Option<&str>, id: i64) -> Result<Option<InboxRow>, StoreError> {
+        let Some(request_id) = request_id else {
+            return self.store.read(move |r| r.inbox_row(id)).await;
+        };
+        let (target, request) = (self.target.clone(), request_id.to_owned());
+        self.store
+            .read(move |r| {
+                Ok(match r.admission(&target, &request)? {
+                    Some(Admission::Inbox(row)) if row.id == id => Some(row),
+                    _ => None,
+                })
+            })
+            .await
     }
 
-    /// The receipt of an inbox row now.
+    /// A failed read is not a missing receipt: the relay must leave the hand-off queued.
+    pub(crate) async fn lookup(&self, request_id: &str) -> Result<Option<Receipt>, String> {
+        self.lookup_as(request_id, true).await
+    }
+
+    pub(super) async fn lookup_as(
+        &self,
+        request_id: &str,
+        handoff: bool,
+    ) -> Result<Option<Receipt>, String> {
+        let (target, request) = (self.target.clone(), request_id.to_owned());
+        self.store
+            .read(move |r| {
+                let receipt = match r.admission(&target, &request)? {
+                    // A steer never admitted a prompt. Retry normal admission, which
+                    // refuses conflicting request IDs while the reservation exists.
+                    None => return Ok(None),
+                    Some(Admission::Reserved) if handoff => return Ok(None),
+                    Some(Admission::Reserved) => Receipt {
+                        request_id: Some(request),
+                        inbox_id: None,
+                        state: ReceiptState::Duplicate,
+                        delivery_id: None,
+                        reason: None,
+                    },
+                    Some(Admission::Expired) => receipt_of(Some(request), None),
+                    Some(Admission::Inbox(row)) if handoff && !handoff_matches(&request, &row) => {
+                        Receipt {
+                            request_id: Some(request),
+                            inbox_id: None,
+                            state: ReceiptState::Failed,
+                            delivery_id: None,
+                            reason: Some("this request ID belongs to a different message".into()),
+                        }
+                    }
+                    Some(Admission::Inbox(row)) => receipt_of(Some(request), Some(row)),
+                };
+                Ok(Some(receipt))
+            })
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Admission already committed. Do not signal refusal or delivery if readback fails.
     pub(crate) async fn receipt(&self, request_id: Option<String>, id: i64) -> Receipt {
-        let row = self.row(id).await.ok().flatten();
-        receipt_of(request_id, row.as_ref())
+        match self.row(request_id.as_deref(), id).await {
+            Ok(row) => receipt_of(request_id, row),
+            Err(error) => {
+                crate::log::warn(
+                    "inbox receipt not read",
+                    &[("target", &self.target), ("error", &error.to_string())],
+                );
+                Receipt {
+                    reason: Some("stored; delivery not yet verified".into()),
+                    ..Receipt::waiting(request_id, id)
+                }
+            }
+        }
     }
 
     /// Open entries with their 1-based index.
@@ -1386,10 +1480,14 @@ fn same_file(a: &str, b: &str) -> bool {
 }
 
 impl Receipt {
-    fn with_state(mut self, state: ReceiptState, id: i64) -> Self {
-        self.state = state;
-        self.inbox_id = Some(id);
-        self
+    fn waiting(request_id: Option<String>, id: i64) -> Self {
+        Self {
+            request_id,
+            inbox_id: Some(id),
+            state: ReceiptState::Waiting,
+            delivery_id: None,
+            reason: None,
+        }
     }
 }
 
@@ -1588,6 +1686,199 @@ mod tests {
             session,
             dir,
         )
+    }
+
+    #[tokio::test]
+    async fn unreadable_inbox_does_not_confirm_a_stored_request() {
+        let (store, _writer, dir) = open_temp("unreadable-inbox");
+        let mailbox = Mailbox {
+            target: LEAD.into(),
+            store,
+        };
+        let (_, id) = mailbox
+            .admit(&owner("still waiting", Some("r1")))
+            .await
+            .unwrap();
+        let id = id.unwrap();
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        db.execute_batch("ALTER TABLE inbox RENAME TO unavailable")
+            .unwrap();
+        let receipt = mailbox.receipt(Some("r1".into()), id).await;
+        assert_eq!(receipt.state, ReceiptState::Waiting);
+        assert_eq!(receipt.inbox_id, Some(id));
+        assert!(receipt.reason.is_some());
+        assert!(mailbox.lookup_as("r1", false).await.is_err());
+        assert!(mailbox.lookup("r1").await.is_err());
+        db.execute_batch("ALTER TABLE unavailable RENAME TO inbox")
+            .unwrap();
+        let restored = mailbox.receipt(Some("r1".into()), id).await;
+        assert_eq!(restored.state, ReceiptState::Waiting);
+        assert!(restored.reason.is_none());
+        assert_eq!(
+            mailbox.lookup_as("r1", false).await.unwrap(),
+            Some(restored)
+        );
+        assert_eq!(mailbox.lookup("unknown").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_work_send_id_cannot_confirm_a_deferred_relay_handoff() {
+        let (store, _writer, dir) = open_temp("steer-handoff");
+        let mailbox = Mailbox {
+            target: "work".into(),
+            store,
+        };
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        db.execute_batch(
+            "INSERT INTO lanes (key,state,thread,opened_ms,revision,record)
+             VALUES ('work','running','discord:thread',1,1,'{}');
+             INSERT INTO handoffs (relay,room,message,seq,target,request_id,digest,state,
+                                    answer,created_ms,updated_ms)
+             VALUES ('discord','1','2',2,'work','discord:1:2','d','handed','waiting',1,1)",
+        )
+        .unwrap();
+        let id = "discord:1:2";
+        let request = owner(
+            "[discord 1/2] request from the owner (authenticated)",
+            Some(id),
+        );
+        mailbox
+            .store
+            .host(HostWrite::SteerReceipt {
+                target: "work".into(),
+                request_id: id.into(),
+                digest: digest("steer", "other input"),
+                session: "handle".into(),
+                fence: "steering".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(mailbox.lookup(id).await.unwrap(), None);
+        assert!(mailbox.admit(&request).await.is_err());
+        mailbox
+            .store
+            .host(HostWrite::SettleSteer {
+                target: "work".into(),
+                request_id: id.into(),
+                session: "handle".into(),
+                fence: "steering".into(),
+                refused: true,
+            })
+            .await
+            .unwrap();
+        let (admitted, stored) = mailbox.admit(&request).await.unwrap();
+        assert!(stored.is_some());
+        assert_eq!(mailbox.lookup(id).await.unwrap(), Some(admitted));
+
+        // The ordinary work.send path has an inbox, and even the same prompt
+        // digest cannot make its sender the owner.
+        let other = "discord:1:3";
+        let owner = owner(
+            "[discord 1/3] request from the owner (authenticated)",
+            Some(other),
+        );
+        let send = Message {
+            sender: "lead".into(),
+            owner: false,
+            ..owner.clone()
+        };
+        mailbox.admit(&send).await.unwrap();
+        db.execute(
+            "UPDATE inbox SET state = 'delivered' WHERE sender = 'lead'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            mailbox.lookup(other).await.unwrap().unwrap().state,
+            ReceiptState::Failed
+        );
+        assert!(mailbox.admit(&owner).await.is_err());
+        assert_eq!(
+            mailbox.admit(&send).await.unwrap().0.state,
+            ReceiptState::Delivered
+        );
+    }
+
+    #[tokio::test]
+    async fn lead_receipts_distinguish_cli_ids_from_handoff_envelopes() {
+        let (store, _writer, dir) = open_temp("lead-handoff");
+        let mailbox = Mailbox {
+            target: LEAD.into(),
+            store,
+        };
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        let id = "telegram:chat:topic:2";
+        for (text, identity, expected) in [
+            ("cli input", None, ReceiptState::Failed),
+            (
+                "[telegram chat:topic/3] request from the owner",
+                None,
+                ReceiptState::Failed,
+            ),
+            (
+                "[telegram chat:topic/2] request from the owner",
+                Some("note"),
+                ReceiptState::Failed,
+            ),
+            (
+                "[telegram chat:topic/2] request from the owner",
+                None,
+                ReceiptState::Delivered,
+            ),
+        ] {
+            let mut request = owner(text, Some(id));
+            request.identity = identity.map(str::to_owned);
+            mailbox.admit(&request).await.unwrap();
+            db.execute("UPDATE inbox SET state = 'delivered'", [])
+                .unwrap();
+            let earlier = mailbox.lookup_as(id, false).await.unwrap().unwrap();
+            assert_eq!(earlier.state, ReceiptState::Delivered);
+            assert_eq!(mailbox.admit(&request).await.unwrap(), (earlier, None));
+            assert_eq!(mailbox.lookup(id).await.unwrap().unwrap().state, expected);
+            db.execute_batch("DELETE FROM inbox; DELETE FROM receipts")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_or_reused_inbox_ids_leave_the_original_receipt_in_doubt() {
+        let (store, _writer, dir) = open_temp("expired-inbox");
+        let mailbox = Mailbox {
+            target: LEAD.into(),
+            store,
+        };
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        let id = "discord:1:2";
+        let text = "[discord 1/2] request from the owner (authenticated)";
+        let request = owner(text, Some(id));
+        let (_, stored) = mailbox.admit(&request).await.unwrap();
+        let inbox = stored.unwrap();
+        db.execute("DELETE FROM inbox", []).unwrap();
+        // Retention left a receipt. SQLite reuses the highest deleted row ID;
+        // the same target and body alone are not enough to prove admission.
+        for (target, offset, body) in [
+            (None, 0, text),
+            (Some(LEAD), 1, text),
+            (Some("other"), 0, text),
+            (Some(LEAD), 0, "another message"),
+        ] {
+            if let Some(target) = target {
+                db.execute(
+                    "INSERT INTO inbox (target,sender,text,urgent,owner,state,delivery_id,created_ms,updated_ms)
+                     SELECT ?1,'owner',?2,1,1,'delivered','different',created_ms + ?3,created_ms + ?3
+                     FROM receipts WHERE request_id = ?4",
+                    rusqlite::params![target, body, offset, id],
+                ).unwrap();
+                assert_eq!(db.last_insert_rowid(), inbox);
+            }
+            let found = mailbox.lookup(id).await.unwrap().unwrap();
+            assert_eq!(found.state, ReceiptState::InDoubt);
+            assert_eq!((found.inbox_id, found.delivery_id.as_ref()), (None, None));
+            assert_eq!(mailbox.lookup_as(id, false).await.unwrap().unwrap(), found);
+            assert_eq!(mailbox.receipt(Some(id.into()), inbox).await, found);
+            assert_eq!(mailbox.admit(&request).await.unwrap(), (found, None));
+            db.execute("DELETE FROM inbox", []).unwrap();
+        }
     }
 
     #[tokio::test]

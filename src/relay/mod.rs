@@ -195,6 +195,14 @@ pub(crate) trait AnyRelay: Send + Sync {
 
     fn nonce(&self, room: &str, source: &str, index: usize) -> String;
 
+    fn normalise(&self, row: &crate::store::relay::QueueRow) -> Result<Inbound, String>;
+
+    fn superkit_command(
+        &self,
+        row: &crate::store::relay::QueueRow,
+        inbound: &Inbound,
+    ) -> Option<superkit::Command>;
+
     fn sent_ms(&self, row: &crate::store::relay::QueueRow) -> Option<i64>;
 
     fn control_text<'a>(
@@ -243,6 +251,18 @@ impl<R: Relay> AnyRelay for R {
 
     fn nonce(&self, room: &str, source: &str, index: usize) -> String {
         Relay::nonce(self, room, source, index)
+    }
+
+    fn normalise(&self, row: &crate::store::relay::QueueRow) -> Result<Inbound, String> {
+        Relay::normalise(self, row)
+    }
+
+    fn superkit_command(
+        &self,
+        row: &crate::store::relay::QueueRow,
+        inbound: &Inbound,
+    ) -> Option<superkit::Command> {
+        Relay::superkit_command(self, row, inbound)
     }
 
     fn sent_ms(&self, row: &crate::store::relay::QueueRow) -> Option<i64> {

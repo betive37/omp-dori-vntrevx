@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tokio::sync::{Notify, RwLock, broadcast, oneshot, watch};
 
-use super::pipeline::{Arrival, HandoffSource, Pipeline, Step};
-use super::{Inbound, Relay};
+use super::Relay;
+use super::pipeline::{Arrival, Core, HandoffSource, Step};
 use crate::config::Config;
 use crate::host::lead::{Events, Lead};
 use crate::host::{Runtime, SessionEvent};
@@ -258,16 +258,38 @@ pub(crate) enum Stop {
 pub(crate) async fn supervise<F, Fut>(
     name: &'static str,
     shared: Arc<Shared>,
-    mut config_rx: watch::Receiver<Arc<Config>>,
-    mut shutdown: watch::Receiver<bool>,
+    config_rx: watch::Receiver<Arc<Config>>,
+    shutdown: watch::Receiver<bool>,
     events: Events,
-    off: impl Fn(&Config) -> Option<String>,
+    mut off: impl Fn(&Config) -> Option<String> + Send,
     mut attempt: F,
 ) -> Result<(), String>
 where
-    F: FnMut(Arc<Config>) -> Fut,
-    Fut: Future<Output = Stop>,
+    F: FnMut(Arc<Config>) -> Fut + Send,
+    Fut: Future<Output = Stop> + Send,
 {
+    // Share the loop across relays, boxing only a live connection attempt.
+    supervise_loop(
+        name,
+        shared,
+        config_rx,
+        shutdown,
+        events,
+        &mut off,
+        &mut |config| Box::pin(attempt(config)),
+    )
+    .await
+}
+
+async fn supervise_loop<'a>(
+    name: &'static str,
+    shared: Arc<Shared>,
+    mut config_rx: watch::Receiver<Arc<Config>>,
+    mut shutdown: watch::Receiver<bool>,
+    events: Events,
+    off: &mut (dyn FnMut(&Config) -> Option<String> + Send),
+    attempt: &mut (dyn FnMut(Arc<Config>) -> futures_util::future::BoxFuture<'a, Stop> + Send),
+) -> Result<(), String> {
     let mut reported: Option<String> = None;
     loop {
         if *shutdown.borrow() {
@@ -285,9 +307,7 @@ where
             None
         } else {
             shared.set(|h| h.state = "starting".into());
-            // An unconfigured relay waits for reload without keeping the whole
-            // connection attempt's state in its supervisor.
-            let (reason, retry) = match Box::pin(attempt(config)).await {
+            let (reason, retry) = match attempt(config).await {
                 Stop::Shutdown => return Ok(()),
                 Stop::Again => continue,
                 Stop::Fatal(reason) => (reason, None),
@@ -356,10 +376,8 @@ pub(crate) async fn bind(
 }
 
 /// The handling round of a relay without questions (Telegram, Slack): queue, answers, lead events.
-pub(crate) struct Round<R: Relay, T: Runtime> {
-    pub(crate) pipeline: Arc<Pipeline<R, T>>,
-    store: Store,
-    lead: Arc<Lead<T>>,
+pub(crate) struct Round<T: Runtime> {
+    pub(super) core: Arc<Core<T>>,
     pub(crate) wake: Notify,
     turn_running: AtomicBool,
     /// A turn ended (no continuation) since the last turn start.
@@ -368,12 +386,10 @@ pub(crate) struct Round<R: Relay, T: Runtime> {
     recovering: RwLock<Option<HashSet<String>>>,
 }
 
-impl<R: Relay, T: Runtime> Round<R, T> {
-    pub(crate) fn new(pipeline: Arc<Pipeline<R, T>>, store: Store, lead: Arc<Lead<T>>) -> Self {
+impl<T: Runtime> Round<T> {
+    pub(super) fn new(core: Arc<Core<T>>) -> Self {
         Self {
-            pipeline,
-            store,
-            lead,
+            core,
             wake: Notify::new(),
             turn_running: AtomicBool::new(false),
             turn_ended: AtomicBool::new(false),
@@ -414,31 +430,29 @@ impl<R: Relay, T: Runtime> Round<R, T> {
             parent: parent.map(str::to_string),
             raw,
         };
-        self.pipeline
-            .core
-            .arrive(arrival, Some(read_at), &self.wake)
-            .await
+        self.core.arrive(arrival, Some(read_at), &self.wake).await
     }
 
     /// Runs rounds until `source` ends, the config's `settings` change, or the owner or a shutdown
     /// stops them. `source` (the poller or socket) runs on a stop signal of its own that is raised,
     /// and the task joined, before this returns: a restart never leaves the old source running
     /// beside the next one with the settings it was started with.
-    pub(crate) async fn serve<S: Clone + PartialEq, F>(
-        self: &Arc<Self>,
-        source: impl FnOnce(watch::Receiver<bool>) -> F,
+    pub(crate) async fn serve<S, F>(
+        &self,
+        source: impl FnOnce(watch::Receiver<bool>) -> F + Send,
         mut config: watch::Receiver<Arc<Config>>,
         started: Arc<Config>,
-        settings: impl Fn(&Config) -> &S,
+        settings: impl Fn(&Config) -> &S + Send + Sync,
         shared: &Shared,
-        mut shutdown: watch::Receiver<bool>,
+        shutdown: watch::Receiver<bool>,
     ) -> Stop
     where
+        S: Clone + PartialEq + Send + Sync,
         F: Future<Output = Stop> + Send + 'static,
     {
         // A reload may have overtaken the identity checks. Mark exactly the version we
         // compare as seen, keeping it stable until its source has been admitted.
-        let (current, halt, mut task) = {
+        let (current, halt, task) = {
             let applied = config.borrow_and_update();
             let current = settings(&started);
             if settings(&applied) != current {
@@ -448,8 +462,22 @@ impl<R: Relay, T: Runtime> Round<R, T> {
             (current.clone(), halt, crate::sys::spawn(source(halted)))
         };
         drop(started);
-        let _notices = self.pipeline.promise_notices();
-        let mut events = self.lead.follow();
+        let changed = |next: &Config| settings(next) != &current;
+        self.serve_started(task, halt, config, &changed, shared, shutdown)
+            .await
+    }
+
+    async fn serve_started(
+        &self,
+        mut task: tokio::task::JoinHandle<Stop>,
+        halt: watch::Sender<bool>,
+        mut config: watch::Receiver<Arc<Config>>,
+        changed: &(dyn Fn(&Config) -> bool + Sync),
+        shared: &Shared,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Stop {
+        let _notices = self.core.start_notices();
+        let mut events = self.core.lead.follow();
         let end = loop {
             self.round(shared).await;
             let tick = if self.busy().await { TICK } else { IDLE_TICK };
@@ -462,12 +490,12 @@ impl<R: Relay, T: Runtime> Round<R, T> {
                 event = events.recv() => match event {
                     Ok(event) => self.on_event(&event),
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => events = self.lead.follow(),
+                    Err(broadcast::error::RecvError::Closed) => events = self.core.lead.follow(),
                 },
                 () = tokio::time::sleep(tick) => {}
                 end = &mut task => return end.unwrap_or(Stop::Shutdown),
                 _ = config.changed() => {
-                    if settings(&config.borrow_and_update()) != &current {
+                    if changed(&config.borrow_and_update()) {
                         break Stop::Again;
                     }
                 }
@@ -482,14 +510,16 @@ impl<R: Relay, T: Runtime> Round<R, T> {
     }
 
     async fn busy(&self) -> bool {
+        let name = self.core.name;
         self.turn_running.load(Ordering::Acquire)
             || self
+                .core
                 .store
-                .read(|r| {
-                    Ok(r.queue_waiting(R::NAME)?
-                        || !r.answers_open(R::NAME)?.is_empty()
-                        || !r.controls_posting(R::NAME)?.is_empty()
-                        || !r.restart_results_pending(R::NAME)?.is_empty())
+                .read(move |r| {
+                    Ok(r.queue_waiting(name)?
+                        || !r.answers_open(name)?.is_empty()
+                        || !r.controls_posting(name)?.is_empty()
+                        || !r.restart_results_pending(name)?.is_empty())
                 })
                 .await
                 .unwrap_or(true)
@@ -511,17 +541,14 @@ impl<R: Relay, T: Runtime> Round<R, T> {
         }
     }
 
-    async fn round(self: &Arc<Self>, shared: &Shared) {
-        self.pipeline.lead_answers(shared).await;
-        let me = Arc::clone(self);
+    async fn round(&self, shared: &Shared) {
+        self.core.lead_answers(shared).await;
         // Keep the fence through the queue snapshot and its drain: releasing a room must
         // trigger a fresh snapshot, which includes the older messages just found by catch-up.
         let recovering = self.recovering.read().await;
         let drained = self
-            .pipeline
             .core
             .drain(|row| {
-                let me = Arc::clone(&me);
                 let blocked = recovering
                     .as_ref()
                     .is_none_or(|rooms| rooms.contains(&row.room));
@@ -529,7 +556,7 @@ impl<R: Relay, T: Runtime> Round<R, T> {
                     if blocked {
                         Ok(Step::Deferred)
                     } else {
-                        me.handle(&row).await
+                        self.handle(&row).await
                     }
                 }
             })
@@ -538,66 +565,28 @@ impl<R: Relay, T: Runtime> Round<R, T> {
         if let Err(e) = drained {
             log::warn(
                 "relay queue not drained",
-                &[("relay", &R::NAME), ("error", &e)],
+                &[("relay", &self.core.name), ("error", &e)],
             );
         }
         let turn_over =
             !self.turn_running.load(Ordering::Acquire) && self.turn_ended.load(Ordering::Acquire);
-        if let Err(e) = self.pipeline.answers(turn_over).await {
+        if let Err(e) = self.core.answers(turn_over).await {
             log::warn(
                 "relay answers not posted",
-                &[("relay", &R::NAME), ("error", &e)],
+                &[("relay", &self.core.name), ("error", &e)],
             );
         }
     }
 
     async fn handle(&self, row: &QueueRow) -> Result<Step, String> {
-        match self.pipeline.prepare_inbound(row).await? {
+        match self.core.prepare_inbound(row).await? {
             std::ops::ControlFlow::Break(step) => Ok(step),
             std::ops::ControlFlow::Continue((inbound, read_at)) => {
-                self.pipeline
-                    .core
+                self.core
                     .hand_off(row, &inbound, read_at, HandoffSource::Room)
                     .await
             }
         }
-    }
-}
-
-impl<R: Relay, T: Runtime> Pipeline<R, T> {
-    /// Finish replays and local controls before any relay routes a new owner message.
-    pub(super) async fn prepare_inbound(
-        &self,
-        row: &QueueRow,
-    ) -> Result<std::ops::ControlFlow<Step, (Inbound, Option<Instant>)>, String> {
-        use std::ops::ControlFlow::{Break, Continue};
-
-        // A live arrival still committing: the next round hands it off with its read time.
-        let Ok(read_at) = self.core.read_at(&row.room, &row.message) else {
-            return Ok(Break(Step::Deferred));
-        };
-        let inbound = match self.relay.normalise(row) {
-            Ok(i) => i,
-            Err(fault) => {
-                log::warn(
-                    "owner message unreadable; skipped",
-                    &[
-                        ("relay", &R::NAME),
-                        ("message", &row.message),
-                        ("fault", &fault),
-                    ],
-                );
-                self.core.finish(&row.room, &row.message, None).await?;
-                return Ok(Break(Step::Done));
-            }
-        };
-        if let Some(step) = self.core.resume(row, &inbound, read_at).await? {
-            return Ok(Break(step));
-        }
-        if let Some(step) = self.superkit(row, &inbound).await? {
-            return Ok(Break(step));
-        }
-        Ok(Continue((inbound, read_at)))
     }
 }
 
@@ -620,13 +609,13 @@ pub(crate) struct Env<T: Runtime> {
 
 impl<T: Runtime> Env<T> {
     /// Supervise an owner-gated relay, giving each start its own shutdown receiver.
-    pub(super) async fn run<F: Future<Output = Stop>>(
+    pub(super) async fn run<F: Future<Output = Stop> + Send>(
         self: Arc<Self>,
         name: &'static str,
         shared: Arc<Shared>,
         shutdown: watch::Receiver<bool>,
-        enabled: impl Fn(&Config) -> bool,
-        start: impl Fn(Arc<Shared>, Arc<Self>, Arc<Config>, watch::Receiver<bool>) -> F,
+        enabled: impl Fn(&Config) -> bool + Send,
+        start: impl Fn(Arc<Shared>, Arc<Self>, Arc<Config>, watch::Receiver<bool>) -> F + Send,
     ) -> Result<(), String> {
         let stop = shutdown.clone();
         supervise(
@@ -635,7 +624,7 @@ impl<T: Runtime> Env<T> {
             self.config.clone(),
             shutdown,
             Arc::clone(&self.events),
-            |c| (!enabled(c)).then(|| format!("set [{name}] owner to start intake")),
+            move |c| (!enabled(c)).then(|| format!("set [{name}] owner to start intake")),
             move |config| start(Arc::clone(&shared), Arc::clone(&self), config, stop.clone()),
         )
         .await
@@ -646,7 +635,7 @@ impl<T: Runtime> Env<T> {
         relay: Arc<R>,
         shared: &Shared,
         stop: &watch::Receiver<bool>,
-    ) -> Arc<Round<R, T>> {
+    ) -> Arc<Round<T>> {
         let parts = super::pipeline::Parts {
             store: self.store.clone(),
             lead: Arc::clone(&self.lead),
@@ -656,9 +645,7 @@ impl<T: Runtime> Env<T> {
             config: self.config.clone(),
             stop: stop.clone(),
         };
-        let pipeline = Arc::new(Pipeline::new(relay, parts, shared));
-        let round = Round::new(pipeline, self.store.clone(), Arc::clone(&self.lead));
-        Arc::new(round)
+        Arc::new(Round::new(Core::new(relay, parts, shared)))
     }
 }
 
@@ -707,14 +694,14 @@ mod tests {
     async fn repeated_failures_keep_their_retry_policy_when_the_notice_is_suppressed() {
         use super::{Config, RETRY_START, Shared, Stop, supervise};
         use futures_util::FutureExt as _;
-        use std::cell::Cell;
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         use tokio::sync::watch;
 
         let shared = Arc::new(Shared::default());
         let (_reload, config) = watch::channel(Arc::new(Config::default()));
         let (stop, shutdown) = watch::channel(false);
-        let attempts = Cell::new(0);
+        let attempts = AtomicUsize::new(0);
         let (notices, mut received) = tokio::sync::mpsc::unbounded_channel();
         let task = supervise(
             "telegram",
@@ -724,8 +711,7 @@ mod tests {
             Arc::new(move |e| notices.send(e).unwrap()),
             |_| None,
             |_| {
-                attempts.set(attempts.get() + 1);
-                std::future::ready(if attempts.get() <= 2 {
+                std::future::ready(if attempts.fetch_add(1, Relaxed) < 2 {
                     Stop::Retry("same reason".into())
                 } else {
                     Stop::Fatal("same reason".into())
@@ -735,17 +721,21 @@ mod tests {
         tokio::pin!(task);
         for n in 1..=3 {
             assert!(task.as_mut().now_or_never().is_none());
-            assert_eq!(attempts.get(), n);
+            assert_eq!(attempts.load(Relaxed), n);
             tokio::time::advance(RETRY_START * 2).await;
         }
         assert!(task.as_mut().now_or_never().is_none());
-        assert_eq!(attempts.get(), 3, "fatal failure must wait for the owner");
+        assert_eq!(
+            attempts.load(Relaxed),
+            3,
+            "fatal failure must wait for the owner"
+        );
         shared.kick.notify_one();
         assert!(task.as_mut().now_or_never().is_none());
-        assert_eq!(attempts.get(), 4);
+        assert_eq!(attempts.load(Relaxed), 4);
         tokio::time::advance(RETRY_START * 2).await;
         assert!(task.as_mut().now_or_never().is_none());
-        assert_eq!(attempts.get(), 4);
+        assert_eq!(attempts.load(Relaxed), 4);
         assert_eq!(shared.health().reason.as_deref(), Some("same reason"));
         assert!(received.try_recv().is_ok());
         assert!(received.try_recv().is_err());

@@ -122,16 +122,21 @@ impl Hub {
     async fn status(&self, show_people: bool) -> Result<Status, crate::store::StoreError> {
         let (config, config_error) = self.jobs.ctx().config_status();
         let intake = config.discord.intake();
-        let (last_event_id, queue) = self
-            .store
-            .read(move |r| {
+        let (view, status) = tokio::join!(
+            self.lead.view(),
+            self.store.read(move |r| {
                 Ok((
                     r.last_event_id()?,
                     intake.then(|| r.queue_summary("discord")).transpose()?,
+                    r.relay_waits(None)?,
                 ))
             })
-            .await?;
+        );
+        let (last_event_id, queue, outstanding) = status?;
         let now = now_ms();
+        let at = dispatch::waits::At(now);
+        let mut waits = at.lead(&view, &self.links);
+        waits.extend(at.relays(outstanding, false));
         let discord_intake = queue
             .map(|q| crate::jobs::owner::health::discord_check(&self.discord.health(), q, now));
         let omp = self.jobs.ctx().omp.report().map(|r| (*r).clone());
@@ -140,12 +145,7 @@ impl Hub {
             None => Some("OMP has not been probed yet".into()),
         };
         let workers = self.workers.list();
-        let view = if config.lead.is_some() || show_people {
-            Some(self.lead.view().await)
-        } else {
-            None
-        };
-        let lead = config.lead.as_ref().zip(view.as_ref()).map(|(lead, view)| {
+        let lead = config.lead.as_ref().map(|lead| {
             let phase = match &view.asleep {
                 Some(a) => format!("asleep since {}", crate::jobs::instant_text(a.since_ms)),
                 None => serde_json::to_value(view.phase)
@@ -155,9 +155,9 @@ impl Hub {
             };
             format!("{}, {phase}", lead.model)
         });
-        let summary = if let Some(view) = view.as_ref().filter(|_| show_people) {
+        let summary = if show_people {
             let (people, unanswered) = tokio::join!(
-                panel_people(view, &self.lanes, workers.clone(), &self.jobs),
+                panel_people(&view, &self.lanes, workers.clone(), &self.jobs),
                 self.store.read(crate::store::Reads::owed_reply_count),
             );
             Some(crate::jobs::ops::render::people_value(
@@ -189,6 +189,7 @@ impl Hub {
             sessions_refused: sessions,
             lead,
             summary,
+            waits,
             resumed: self.resumed(),
             workers,
             tools: self.links.tool_reports(None),
@@ -456,8 +457,12 @@ pub(crate) fn run(paths: &Paths) -> ExitCode {
             return ExitCode::from(exit::FAILED);
         }
     };
+    #[cfg(unix)]
+    let groups = crate::sys::command::daemon_groups();
     let code = runtime.block_on(serve(&paths, config, store));
     runtime.shutdown_timeout(Duration::from_secs(1));
+    #[cfg(unix)]
+    drop(groups);
     if code == RESTART {
         return restart(hub_lock);
     }
@@ -783,6 +788,8 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         setup_completion: setup_completion::Completion::default(),
     });
     hub.setup_completion().await;
+    // Restore registrations before the bridge can start a command under the same name.
+    streams.resume().await;
     {
         // A worker's bridge channels reach the bridge, scoped to that worker's lanes (design 2.5).
         let weak = Arc::downgrade(&hub);
@@ -806,7 +813,6 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     }
     spawn_lead_tasks(&hub, &supervisor, &shutdown_rx);
     spawn_release_tasks(&hub, &supervisor, &shutdown_rx, release_layout);
-    streams.resume().await;
     let heartbeat = spawn_background(&supervisor, paths, omp, config_rx, jobs.ctx(), &shutdown_rx);
     #[cfg(unix)]
     let notifier = Arc::new(Notifier::from_env());
@@ -832,9 +838,13 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     notifier.stopping();
     log::info("hub stopping", &[("status", &code)]);
     let _ = shutdown_tx.send(true);
-    // The lead closes cleanly so the next start resumes the same session (check 12). Beside it,
-    // each relay's part try under way ends with its outcome stored.
-    tokio::join!(lead.shutdown(), tries_ended(&hub));
+    // Close the lead, finish any in-flight relay post and let a stream spawn commit its identity
+    // before tearing down the runtime that owns the child.
+    tokio::join!(
+        lead.shutdown(),
+        tries_ended(&hub),
+        streams.finish_launches()
+    );
     // Lanes end their input; the next hub brings them back on their files (decision 9).
     lanes.shutdown().await;
     // Then the worker connections: a worker closes what is left of its lanes when its stream ends.

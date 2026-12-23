@@ -90,7 +90,7 @@ qualifies. This grants no authority to the work session.
 
 1. Only the lead session or the owner may open a lane. A lane session may not open, close or reopen other lanes.
 2. Inputs: key, title, brief (a file path or inline text), completion condition, and optionally messenger thread,
-   working directory (default: configured default directory), model (default: configured default model), origin
+   working directory (default: configured default directory), model (required unless `[work]` sets a default), origin
    message ID, a new git worktree to create (path, branch, base), runtime (headless default, or tern), supervision
    ceilings (wall minutes, tokens, cost; empty means the configured default, an explicit "off" disables one), and
    extra paths whose changes count as activity. Changed in 0.2.11: no ceilings or activity paths; a worker to run
@@ -162,7 +162,8 @@ qualifies. This grants no authority to the work session.
     - number of live lane sessions at or above the maximum (default 20; 0 disables the check);
     - any of these values unknown or unreadable. Unknown always holds; it never counts as "plenty".
     Changed in 0.2.11: only the session cap (a worker's own cap on a worker) is checked; free memory, container
-    headroom and disk do not hold a start.
+    headroom and disk do not hold a start. A start reserves its slot before creating a thread or
+    launching a session. It counts once until the running session takes its place or the start ends.
 19. Container headroom (Linux): find the process's memory cgroup (v2, or v1 when the memory controller is still
     there), walk from it up to the highest visible ancestor, and at each level with a limit compute headroom as
     limit minus usage plus clean reclaimable page cache, as a share of the limit. Reclaimable cache is file cache
@@ -329,6 +330,9 @@ qualifies. This grants no authority to the work session.
     of kept ignored files or caches is a separate, explicit owner action, never part of a close or of a recovery.
 62. Crash during close: on restart, a lane with a recorded close intent resumes the close from the step it reached,
     using the recorded intent; it never starts over or re-runs checks with a different result.
+    For an empty worker workspace, recovery can finish a close or stop when exit proof arrives.
+    Until reopen, a close retry without an owner override returns the stored outcome and receipt
+    summary without repeating cleanup or announcing another end.
 
 ### Reopen (LANE-25)
 

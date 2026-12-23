@@ -729,8 +729,9 @@ async fn start<T: Runtime>(
         checks: config.outgoing.clone(),
         username,
     });
-    let round = env.round(relay, &shared, &shutdown);
+    let round = env.round(Arc::clone(&relay), &shared, &shutdown);
     let poller = Poller {
+        relay,
         shared: Arc::clone(&shared),
         round: Arc::clone(&round),
         store: env.store.clone(),
@@ -879,8 +880,9 @@ enum Updated {
 
 /// The long-poll loop.
 struct Poller<T: Runtime> {
+    relay: Arc<TelegramRelay>,
     shared: Arc<Shared>,
-    round: Arc<Round<TelegramRelay, T>>,
+    round: Arc<Round<T>>,
     store: crate::store::Store,
     state: PollState,
 }
@@ -901,7 +903,7 @@ impl<T: Runtime> Poller<T> {
             if let (Some(offset), Some(map)) = (self.state.offset(now_ms()), body.as_object_mut()) {
                 map.insert("offset".into(), json!(offset));
             }
-            let api = &self.round.pipeline.relay.api;
+            let api = &self.relay.api;
             let polled = tokio::select! {
                 r = api.call("getUpdates", &body, Kind::Read, Policy::poll(POLL_WAIT)) => r,
                 _ = shutdown.changed() => return Stop::Shutdown,
@@ -1069,7 +1071,7 @@ impl<T: Runtime> Poller<T> {
         if guard.contains(&identity) {
             return Updated::Admitted(identity);
         }
-        let Gate::Owner(room, parent) = gate(m, edit, &self.round.pipeline.relay.scope) else {
+        let Gate::Owner(room, parent) = gate(m, edit, &self.relay.scope) else {
             return Updated::Dropped;
         };
         if let Some(date) = m.get("date").and_then(Value::as_i64) {

@@ -1,7 +1,12 @@
 //! The one bounded subprocess runner (DESIGN 6.2, 9.4; WS req. 59-60): argument vector only, no shell,
 //! stdin closed, empty environment plus a short pass-through list, a time limit, an output cap, and
-//! platform-specific termination. Unix signals only its own unreaped child; Windows bounds the
-//! owned process tree with a Job Object.
+//! platform-specific termination. Unix daemons signal groups while they own the unreaped leader;
+//! Windows bounds the owned process tree with a Job Object.
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub(crate) use unix::daemon_groups;
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -15,11 +20,11 @@ use std::time::Duration;
 
 use ring::digest;
 use tokio::io::{AsyncRead, AsyncReadExt};
-#[cfg(unix)]
-use tokio::process::Child;
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout};
+#[cfg(unix)]
+use unix::{Child, cleanup_signal, spawn_child};
 
 #[cfg(windows)]
 type Child = Box<dyn process_wrap::tokio::ChildWrapper>;
@@ -152,9 +157,52 @@ impl fmt::Display for CommandError {
 
 impl std::error::Error for CommandError {}
 
+// One admission for the run, one for this process. Erase the caller's type, not its ownership.
+type Admission = (Arc<dyn Send + Sync>, tokio::sync::OwnedSemaphorePermit);
+
+#[cfg(unix)]
+type Managed = Child;
+
+#[cfg(windows)]
+struct Managed {
+    process: Option<Child>,
+    admission: Option<Admission>,
+}
+
+#[cfg(windows)]
+impl Managed {
+    async fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        let child = self.process.as_mut().ok_or(std::io::ErrorKind::NotFound)?;
+        child.wait().await
+    }
+
+    async fn stop(&mut self, grace: Duration) -> Option<ExitStatus> {
+        terminate(self.process.as_mut()?, grace).await.0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Managed {
+    fn drop(&mut self) {
+        if let Some(admission) = self.admission.take()
+            && let Some(mut child) = self.process.take()
+        {
+            // A job can still have children after its launcher exits. Kill the job immediately;
+            // keep its admission in the waiter until reap. Hub shutdown bounds the drain.
+            kill_job(&mut child);
+            crate::sys::spawn_detached(async move {
+                if let Err(e) = child.wait().await {
+                    crate::log::warn("child reap failed", &[("error", &e)]);
+                }
+                drop(admission);
+            });
+        }
+    }
+}
+
 /// A started child with its output readers.
 pub(crate) struct Running {
-    child: Child,
+    child: Managed,
     pid: Option<u32>,
     deadline: Instant,
     kill_grace: Duration,
@@ -180,7 +228,13 @@ pub(crate) fn spawn(spec: &Spec<'_>) -> Result<Running, CommandError> {
         kill_grace: spec.kill_grace,
         stdout: crate::sys::spawn(pump(stdout, out_sink)),
         stderr: crate::sys::spawn(pump(stderr, err_sink)),
+        #[cfg(unix)]
         child,
+        #[cfg(windows)]
+        child: Managed {
+            process: Some(child),
+            admission: None,
+        },
     })
 }
 
@@ -217,20 +271,6 @@ struct Spawned {
     stdin: Option<ChildStdin>,
     stdout: Option<ChildStdout>,
     stderr: Option<ChildStderr>,
-}
-
-#[cfg(unix)]
-fn spawn_child(mut cmd: Command, program: &str) -> Result<Spawned, CommandError> {
-    let mut child = cmd.spawn().map_err(|source| CommandError::Spawn {
-        program: program.to_string(),
-        source,
-    })?;
-    Ok(Spawned {
-        stdin: child.stdin.take(),
-        stdout: child.stdout.take(),
-        stderr: child.stderr.take(),
-        child,
-    })
 }
 
 #[cfg(windows)]
@@ -558,9 +598,12 @@ impl Attached {
     pub(crate) async fn close(mut self, wait: Duration, grace: Duration) -> (Exit, Step) {
         drop(self.stdin.take());
         drop(self.stdout.take());
-        let (status, step) = match timeout(wait, self.child.wait()).await {
-            Ok(Ok(status)) => (Some(status), Step::Input),
-            _ => terminate(&mut self.child, grace).await,
+        let (status, step) = if (!cfg!(unix) || !wait.is_zero())
+            && let Ok(Ok(status)) = timeout(wait, self.child.wait()).await
+        {
+            (Some(status), Step::Input)
+        } else {
+            terminate(&mut self.child, grace).await
         };
         let mut held = false;
         let _ = join_sink(&mut self.stderr, Instant::now() + PIPE_DRAIN, &mut held).await;
@@ -593,7 +636,6 @@ impl Attached {
         mut on_signal: impl FnMut(Option<u32>, rustix::process::Signal),
     ) -> (Exit, Step, Instant) {
         let mut step = Step::Input;
-        let mut killed = false;
         let mut reaped = None;
         {
             let mut closing = std::pin::pin!(closing);
@@ -606,12 +648,11 @@ impl Attached {
                     }
                     () = &mut closing => break,
                     (signal, reply) = signals.next() => {
-                        let result = signal_unreaped(&self.child, signal, &mut on_signal);
+                        let result = signal_unreaped(&mut self.child, signal, &mut on_signal);
                         let ok = result.is_ok();
                         let _ = reply.send(result);
                         if ok && signal == rustix::process::Signal::KILL {
                             step = Step::Kill;
-                            killed = true;
                             break;
                         }
                         if ok && signal == rustix::process::Signal::TERM {
@@ -626,22 +667,15 @@ impl Attached {
         let (status, step) = if let Some(status) = reaped {
             (status, step)
         } else {
-            reaped_with_signals(
-                &mut self.child,
-                wait,
-                grace,
-                step,
-                killed,
-                &mut signals,
-                &mut on_signal,
-            )
-            .await
+            let child = &mut self.child;
+            reaped_with_signals(child, wait, grace, step, &mut signals, &mut on_signal).await
         };
         drop(signals);
         let drain_until = Instant::now() + PIPE_DRAIN;
         let mut held = false;
         let _ = join_sink(&mut self.stderr, drain_until, &mut held).await;
-        (status.map_or(Exit::Unknown, exit_of), step, drain_until)
+        let exit = status.map_or(Exit::Unknown, exit_of);
+        (exit, final_step(step, exit), drain_until)
     }
 }
 
@@ -652,6 +686,16 @@ enum Ended {
 }
 
 impl Running {
+    /// If the waiter goes away, the child takes both permissions with it into cleanup.
+    pub(crate) fn holding(
+        mut self,
+        claim: Arc<impl Send + Sync + 'static>,
+        slot: tokio::sync::OwnedSemaphorePermit,
+    ) -> Self {
+        self.child.admission = Some((claim, slot));
+        self
+    }
+
     pub(crate) fn pid(&self) -> Option<u32> {
         self.pid
     }
@@ -665,17 +709,12 @@ impl Running {
         };
         let (status, timed_out, was_cancelled) = match ended {
             Ended::Exited(status) => (status, false, false),
-            Ended::TimedOut => (
-                terminate(&mut self.child, self.kill_grace).await.0,
-                true,
-                false,
-            ),
-            Ended::Cancelled => (
-                terminate(&mut self.child, self.kill_grace).await.0,
-                false,
-                true,
-            ),
+            Ended::TimedOut => (self.child.stop(self.kill_grace).await, true, false),
+            Ended::Cancelled => (self.child.stop(self.kill_grace).await, false, true),
         };
+        if status.is_some() {
+            self.child.admission = None;
+        }
         let exit = status.map_or(Exit::Unknown, exit_of);
         let drain_until = Instant::now() + PIPE_DRAIN;
         let mut pipes_held = false;
@@ -721,11 +760,10 @@ async fn reaped_with_signals(
     wait: Duration,
     grace: Duration,
     mut step: Step,
-    mut killed: bool,
     signals: &mut SignalReceiver,
     on_signal: &mut impl FnMut(Option<u32>, rustix::process::Signal),
 ) -> (Option<ExitStatus>, Step) {
-    if !killed {
+    if step != Step::Kill {
         let deadline = Instant::now() + wait;
         let status = loop {
             tokio::select! {
@@ -737,7 +775,7 @@ async fn reaped_with_signals(
                     let ok = result.is_ok();
                     let _ = reply.send(result);
                     if ok && signal == rustix::process::Signal::KILL {
-                        killed = true;
+                        step = Step::Kill;
                         break None;
                     }
                     if ok && signal == rustix::process::Signal::TERM {
@@ -750,7 +788,7 @@ async fn reaped_with_signals(
             return (status, step);
         }
     }
-    if !killed {
+    if step != Step::Kill {
         let _ = signal_unreaped(child, rustix::process::Signal::TERM, on_signal);
         let deadline = Instant::now() + grace;
         let status = loop {
@@ -763,7 +801,7 @@ async fn reaped_with_signals(
                     let ok = result.is_ok();
                     let _ = reply.send(result);
                     if ok && signal == rustix::process::Signal::KILL {
-                        killed = true;
+                        step = Step::Kill;
                         break None;
                     }
                 }
@@ -773,7 +811,7 @@ async fn reaped_with_signals(
             return (status, Step::Term);
         }
     }
-    if !killed {
+    if step != Step::Kill {
         let _ = signal_unreaped(child, rustix::process::Signal::KILL, on_signal);
     }
     let deadline = Instant::now() + grace;
@@ -792,43 +830,49 @@ async fn reaped_with_signals(
 
 #[cfg(unix)]
 fn signal_unreaped(
-    child: &Child,
+    child: &mut Child,
     signal: rustix::process::Signal,
     on_signal: &mut impl FnMut(Option<u32>, rustix::process::Signal),
 ) -> Result<(), String> {
     let raw = child.id().ok_or("no child of this hub on that channel")?;
-    let pid = i32::try_from(raw)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-        .ok_or("bad child PID")?;
-    on_signal(child.id(), signal);
-    rustix::process::kill_process(pid, signal).map_err(|e| e.to_string())
+    on_signal(Some(raw), signal);
+    child.signal(signal, KILL_GRACE).map_err(|e| e.to_string())
 }
 
 #[cfg(unix)]
 async fn terminate(child: &mut Child, grace: Duration) -> (Option<ExitStatus>, Step) {
-    // `id()` is `None` once the child was reaped, so a reused PID is never signalled.
-    if let Some(pid) = child
-        .id()
-        .and_then(|p| i32::try_from(p).ok())
-        .and_then(rustix::process::Pid::from_raw)
-    {
-        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+    use rustix::process::Signal;
+    cleanup_signal(child.signal(Signal::TERM, grace));
+    let status = if let Ok(Ok(status)) = timeout(grace, child.wait()).await {
+        Some(status)
+    } else {
+        cleanup_signal(child.signal(Signal::KILL, grace));
+        timeout(grace, child.wait()).await.ok().and_then(Result::ok)
+    };
+    let exit = status.map_or(Exit::Unknown, exit_of);
+    (status, final_step(Step::Term, exit))
+}
+
+// Group wait can escalate on its own. Count KILL only if needed for the leader.
+#[cfg(unix)]
+fn final_step(step: Step, exit: Exit) -> Step {
+    match (step, exit) {
+        (Step::Term, Exit::Signal(9) | Exit::Unknown) => Step::Kill,
+        _ => step,
     }
-    if let Ok(Ok(status)) = timeout(grace, child.wait()).await {
-        return (Some(status), Step::Term);
+}
+
+#[cfg(windows)]
+fn kill_job(child: &mut Child) {
+    // Windows has no per-process TERM. Kill the owned job, not a PID or a console group.
+    if let Err(e) = child.start_kill() {
+        crate::log::warn("child job termination failed", &[("error", &e)]);
     }
-    let _ = child.start_kill();
-    (
-        timeout(grace, child.wait()).await.ok().and_then(Result::ok),
-        Step::Kill,
-    )
 }
 
 #[cfg(windows)]
 async fn terminate(child: &mut Child, grace: Duration) -> (Option<ExitStatus>, Step) {
-    // Windows has no per-process TERM. Kill the owned job, not a PID or a console group.
-    let _ = child.start_kill();
+    kill_job(child);
     (
         timeout(grace, child.wait()).await.ok().and_then(Result::ok),
         Step::Kill,
@@ -1363,6 +1407,34 @@ mod tests {
             assert_eq!(got.is_ok(), answered, "{got:?}");
             assert!(handle.send(Signal::KILL).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn attached_group_reports_kill_when_its_leader_ignores_term() {
+        // The daemon's group policy is process-wide. Keep it out of parallel tests.
+        const FIXTURE: &str = "CATALY_TEST_GROUPED_ATTACH";
+        if std::env::var_os(FIXTURE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(FIXTURE, "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && log.contains("running 1 test"),
+                "{log}"
+            );
+            return;
+        }
+        let _groups = daemon_groups();
+        let (_, _stdin, handle, _, _close, closing) =
+            spawn_observed_close("trap '' TERM; printf ready; exec sleep 30").await;
+        handle.send(Signal::TERM).await.unwrap();
+        let result = timeout(KILL_GRACE + Duration::from_secs(5), closing)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, (Exit::Signal(9), Step::Kill));
     }
 
     #[tokio::test]

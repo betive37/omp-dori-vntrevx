@@ -310,11 +310,12 @@ async fn placed(hub: &Hub, handle: &str, role: Role, worker: Option<&str>) -> Re
 /// One bridge connection a worker opened as a channel of its stream: its first line must be the
 /// hello; nothing but the bridge is spoken here, and nothing of the control protocol.
 pub(crate) async fn from_worker(hub: Arc<Hub>, worker: String, stream: tokio::io::DuplexStream) {
-    let (read, mut writer) = tokio::io::split(stream);
+    let (read, writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(read);
     let Ok(Line::Text(line)) = tokio::time::timeout(SILENT, read_line(&mut reader)).await else {
         return;
     };
+    let mut writer = Writer::Worker(writer);
     match crate::proto::decode(&line) {
         Ok(request) if request.method == HELLO => {
             serve(
@@ -342,7 +343,20 @@ pub(crate) async fn from_worker(hub: Arc<Hub>, worker: String, stream: tokio::io
     }
 }
 
-async fn write<W: AsyncWrite + Unpin>(writer: &mut W, response: &Response) -> bool {
+/// The handshake owns the write half until it hands it to the heartbeat pump.
+pub(super) enum Writer {
+    #[cfg(unix)]
+    Local(tokio::net::unix::OwnedWriteHalf),
+    #[cfg(windows)]
+    Local(tokio::io::WriteHalf<crate::sys::pipe::Stream>),
+    Worker(tokio::io::WriteHalf<tokio::io::DuplexStream>),
+}
+
+async fn write(writer: &mut Writer, response: &Response) -> bool {
+    let writer: &mut (dyn AsyncWrite + Unpin + Send) = match writer {
+        Writer::Local(writer) => writer,
+        Writer::Worker(writer) => writer,
+    };
     let line = response.to_line();
     matches!(
         tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(line.as_bytes())).await,
@@ -355,18 +369,15 @@ async fn write<W: AsyncWrite + Unpin>(writer: &mut W, response: &Response) -> bo
 /// act in the session's role.
 /// `worker` names the worker whose stream carries the connection, if one does.
 #[allow(clippy::too_many_lines)]
-pub(crate) async fn serve<R, W>(
+pub(super) async fn serve(
     hub: &Arc<Hub>,
     id: u64,
     params: Value,
-    reader: &mut R,
-    mut writer: W,
+    reader: &mut (dyn AsyncBufRead + Unpin + Send),
+    mut writer: Writer,
     pid: Option<i32>,
     worker: Option<&str>,
-) where
-    R: AsyncBufRead + Unpin,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
+) {
     let raw = params.clone();
     let mut hello: Hello = serde_json::from_value(params).unwrap_or_default();
     let continuing = matches!(
@@ -417,7 +428,12 @@ pub(crate) async fn serve<R, W>(
         hub.links.connect(&handle, role, &key, &hello.session);
     }
     let mut active = true;
-    let mut answer = welcome(&key, &hello, lane_pin.as_ref());
+    let mut answer = welcome(
+        &key,
+        &hello,
+        lane_pin.as_ref(),
+        hub.config().lanes.model.is_some(),
+    );
     let memory_version = raw.get("memory_version").and_then(Value::as_u64) == Some(1);
     let mut memory_role = if memory_version && !sub {
         sync_role(hub, role, &handle, worker).await
@@ -505,7 +521,7 @@ pub(crate) async fn serve<R, W>(
                 if let Some(current) = request.params.get("session").and_then(Value::as_str) {
                     current.clone_into(&mut session);
                 }
-                event(hub, &handle, &request.params);
+                hub.links.observe(&handle, &key, &request.params);
             }
             "bridge.capabilities" => {
                 let report =
@@ -594,11 +610,16 @@ pub(crate) async fn serve<R, W>(
                         }
                     }
                     current.clone_into(&mut session);
-                    hub.links.observe(&handle, 0, Some(&session), 0);
+                    hub.links.observe(&handle, &key, &request.params);
                     if let Some(port) = &port {
                         port.event(&request.params);
                     }
-                    let mut answer = welcome(&key, &hello, pin.as_ref());
+                    let mut answer = welcome(
+                        &key,
+                        &hello,
+                        pin.as_ref(),
+                        hub.config().lanes.model.is_some(),
+                    );
                     memory_role = if memory_version && !sub {
                         sync_role(hub, role, &handle, worker).await
                     } else {
@@ -713,13 +734,7 @@ fn open_query(
 }
 
 /// Tells a refused hello `none`; a protocol mismatch is also recorded (EXT req. 4).
-async fn refuse<W: AsyncWrite + Unpin>(
-    hub: &Hub,
-    writer: &mut W,
-    id: u64,
-    mismatch: bool,
-    reason: String,
-) {
+async fn refuse(hub: &Hub, writer: &mut Writer, id: u64, mismatch: bool, reason: String) {
     if mismatch {
         let emit = Emit::new(EventKind::BridgeRefused, Severity::Warning, false, "bridge")
             .with("reason", &reason);
@@ -749,7 +764,7 @@ fn terminal(
 }
 
 /// Writes queued responses to the bridge, with a heartbeat while nothing else is queued.
-async fn pump<W: AsyncWrite + Unpin>(mut writer: W, mut rx: mpsc::Receiver<Response>) {
+async fn pump(mut writer: Writer, mut rx: mpsc::Receiver<Response>) {
     let mut beat = tokio::time::interval(HEARTBEAT);
     beat.tick().await;
     loop {
@@ -765,7 +780,12 @@ async fn pump<W: AsyncWrite + Unpin>(mut writer: W, mut rx: mpsc::Receiver<Respo
 
 /// The hello answer: the role with its guidance and tools and, for a lane, its pin and shell rules.
 /// A subagent, in this realm or a worker's, gets the rules and the subagent guidance, no tool.
-fn welcome(key: &str, hello: &Hello, lane: Option<&(String, String)>) -> Value {
+fn welcome(
+    key: &str,
+    hello: &Hello,
+    lane: Option<&(String, String)>,
+    has_work_model: bool,
+) -> Value {
     let sub = hello.agent == "sub";
     let (canonical, legacy) = tool_names(lane.is_some());
     let name = if hello.renamed_tools {
@@ -814,7 +834,7 @@ fn welcome(key: &str, hello: &Hello, lane: Option<&(String, String)>) -> Value {
             "role": "lead",
             "key": key,
             "guidance": guidance.as_ref(),
-            "tools": if sub { json!([]) } else { json!([super::tool::definition(name)]) },
+            "tools": if sub { json!([]) } else { json!([super::tool::definition(name, has_work_model)]) },
             // The hub judges the lead's shell calls by the built-in rule 0 (DESIGN 9.2).
             "shell": true,
             "sub": sub,
@@ -895,21 +915,6 @@ fn answer_later(
         };
         let _ = tx.send(Response::ok(request.id, reply)).await;
     });
-}
-
-fn event(hub: &Arc<Hub>, handle: &str, params: &Value) {
-    let seq = params.get("seq").and_then(Value::as_u64).unwrap_or(0);
-    let session = params.get("session").and_then(Value::as_str);
-    let kind = params
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let dropped = if kind == "dropped" {
-        params.get("count").and_then(Value::as_u64).unwrap_or(0)
-    } else {
-        0
-    };
-    hub.links.observe(handle, seq, session, dropped);
 }
 
 /// The names belonging to the authenticated role; names never select the role.
@@ -1392,6 +1397,7 @@ mod tests {
                     ..Hello::default()
                 },
                 lane,
+                false,
             )["guidance"]
                 .as_str()
                 .map(str::to_string)
@@ -1418,14 +1424,14 @@ mod tests {
                     renamed_tools,
                     ..Hello::default()
                 };
-                let answer = welcome("k", &hello, parent);
+                let answer = welcome("k", &hello, parent, false);
                 assert_eq!(
                     answer["guidance"], SUB_GUIDANCE,
                     "{parent:?} {renamed_tools}"
                 );
                 assert_eq!(answer["tools"], json!([]), "{parent:?} {renamed_tools}");
             }
-            let main = welcome("k", &Hello::default(), parent);
+            let main = welcome("k", &Hello::default(), parent, false);
             assert_ne!(main["guidance"], SUB_GUIDANCE, "{parent:?}");
         }
     }

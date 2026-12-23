@@ -47,6 +47,9 @@ jobs. Run `cataly config reload` to recheck immediately, even if the file did no
 Continuously watched channels keep their queued messages and read positions. When you add a
 channel, catch-up includes messages in its active threads from the change onward, not requests
 sent while you had deliberately stopped watching it.
+When a reply seems late, `cataly status` distinguishes a queued message, confirmation from
+OMP, a running turn or tool, and a post awaiting delivery. A long turn is not by itself a
+reason to resend the message.
 A work session's line also shows its todo progress and how full its context window is, as OMP last
 reported them (`progress` in `--json`); `cataly status chat` shows the same for Cataly's session.
 The Ops panel and its work-session list show the same TODO counts and context percentage when
@@ -1772,6 +1775,8 @@ Every job has `kind` and these common keys:
 | `templates` | table | built-in wording | keys: event names of this job; values: text with `{field}` slots (`{{` / `}}` for literal braces) | Your own wording per event. |
 
 Command jobs (`cron`, `once`, `probe`) also run with `CATALY_JOB=<name>` set.
+On Unix, keep the command in the foreground. A launcher such as `setsid` may fork
+and exit, leaving the new session outside the group Cataly tracks and stops.
 
 ### Questions in an independent OMP terminal
 
@@ -1827,6 +1832,15 @@ fits in the tail or the form is unsupported, the details are unavailable.
 The watch cannot answer it. List watches with `jobs` and remove them with `job.stop`. Before rolling
 back, stop these watches and remove the new `omp.journals` settings. Older
 hubs skip the unfamiliar filter shape and reject unknown settings.
+
+### Stream jobs after a restart
+
+On Unix, Cataly restarts a saved command when its previous process group is gone. If a
+process is still running, or Cataly cannot tell (including jobs saved by older versions),
+it holds just that job instead of starting a second copy. Check it with `jobs`. Once you
+have verified that the old command and its children are gone, ask Cataly to remove the
+registration with `job.stop` and start it again with `job.start`. Removing a held job
+does not signal any old process. Resolve held jobs before rolling back.
 
 ### Command jobs
 

@@ -23,7 +23,7 @@ use tokio::time::timeout;
 
 use super::event::{Emit, EventKind, Severity, build};
 use super::memory::Memory;
-use super::{Ctx, JobsError};
+use super::{Ctx, JobsError, RunClaim};
 use crate::config::{Job, Owner};
 use crate::store::{Apply, EventRecord};
 use crate::sys::command::{self, Finished, KILL_GRACE, Output, Spec};
@@ -34,6 +34,7 @@ pub(crate) const TICK: &str = "_tick";
 
 /// One tick in progress.
 pub(crate) struct Tick<'a> {
+    claim: &'a Arc<RunClaim>,
     pub(crate) ctx: &'a Ctx,
     pub(crate) job: &'a Job,
     pub(crate) dry: bool,
@@ -64,12 +65,7 @@ impl Tick<'_> {
         limit: Duration,
         cap: u64,
     ) -> Result<Finished, String> {
-        let _slot = self
-            .ctx
-            .command_slots
-            .acquire()
-            .await
-            .map_err(|_| "the hub is stopping".to_string())?;
+        let slot = self.claim.slot().await.map_err(|e| e.to_string())?;
         let program = argv.first().map_or("command", String::as_str);
         let spec = Spec {
             argv,
@@ -82,6 +78,7 @@ impl Tick<'_> {
         };
         let done = command::spawn(&spec)
             .map_err(|e| e.to_string())?
+            .holding(Arc::clone(self.claim), slot)
             .wait(Some(self.ctx.shutdown.clone()))
             .await;
         if done.cancelled {
@@ -233,18 +230,19 @@ pub(crate) fn reported(failures: i64, reason: &str) -> bool {
 }
 
 /// Runs one tick of an owner job and returns its events.
-pub(crate) async fn tick(
-    ctx: &Ctx,
-    job: &Arc<Job>,
+pub(super) async fn tick(
+    claim: &Arc<RunClaim>,
     owner: &Owner,
     dry: bool,
     scheduled_ms: Option<i64>,
 ) -> Result<Vec<EventRecord>, JobsError> {
+    let RunClaim { ctx, job } = claim.as_ref();
     let (name, d) = (job.name.clone(), dry);
     let rows = ctx.store.read(move |r| r.memory(&name, d)).await?;
     let base = Memory::new(&job.name, dry, rows);
     let now = now_ms();
     let mut t = Tick {
+        claim,
         ctx,
         job,
         dry,
@@ -356,12 +354,12 @@ pub(crate) mod tests {
     use crate::jobs::tests::ctx_with;
 
     /// Runs one live tick of the named job and returns the kinds of its events.
-    pub(crate) async fn live_tick(ctx: &Ctx, name: &str) -> Vec<String> {
+    pub(crate) async fn live_tick(ctx: &Arc<Ctx>, name: &str) -> Vec<String> {
         let job = ctx.config().jobs.get(name).cloned().unwrap();
-        let Work::Owner(owner) = &job.work else {
-            panic!("not an owner job");
-        };
-        tick(ctx, &job, owner, false, None)
+        assert!(matches!(job.work, Work::Owner(_)));
+        ctx.claim(&job)
+            .unwrap()
+            .perform(None, false, false)
             .await
             .unwrap()
             .into_iter()

@@ -55,8 +55,8 @@ impl<R: Runtime> Lanes<R> {
         }
         let config = self.cfg();
         let authorized = owner.is_some() || rec.pending_reopen.as_ref().is_some_and(|p| p.owner);
-        let exe = self
-            .admission(&config, rec.worker.as_deref(), authorized)
+        let admission = self
+            .admission(&config, Some(key), rec.worker.as_deref(), authorized)
             .await?;
         self.tern_spend(&rec).await?;
         if let Some(word) = &owner {
@@ -118,7 +118,7 @@ impl<R: Runtime> Lanes<R> {
             .start(
                 rec,
                 rev,
-                exe,
+                admission,
                 &config,
                 Ownership::ResumeExisting((id, PathBuf::from(file))),
                 reply,

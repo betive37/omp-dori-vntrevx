@@ -64,6 +64,54 @@ pub(crate) fn spawn_detached(task: impl Future<Output = ()> + Send + 'static) {
     drop(spawn(task));
 }
 
+/// Use the same blocking-pool task and join machinery for unrelated file operations.
+/// The box that owns the closure on the way in holds its result on the way out.
+enum Blocking<F, T> {
+    Pending(F),
+    Finished(T),
+}
+
+trait Job: Send {
+    fn run(self: Box<Self>) -> Box<dyn std::any::Any + Send>;
+}
+
+impl<F, T> Job for Blocking<F, T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    fn run(mut self: Box<Self>) -> Box<dyn std::any::Any + Send> {
+        let Self::Pending(work) = *self else {
+            unreachable!("a blocking job runs only once")
+        };
+        *self = Self::Finished(work());
+        self
+    }
+}
+
+fn dispatch(job: Box<dyn Job>) -> tokio::task::JoinHandle<Box<dyn std::any::Any + Send>> {
+    tokio::task::spawn_blocking(move || job.run())
+}
+
+/// Submit immediately. A panic is still a join error, and dropping the waiter still
+/// leaves an already-running operation in charge of its resources.
+pub(crate) fn blocking<F, T>(work: F) -> impl Future<Output = Result<T, tokio::task::JoinError>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let task = dispatch(Box::new(Blocking::Pending(work)));
+    async move {
+        let result = task.await?;
+        if let Ok(job) = result.downcast::<Blocking<F, T>>()
+            && let Blocking::Finished(value) = *job
+        {
+            return Ok(value);
+        }
+        unreachable!("the pool returns the same job with its result")
+    }
+}
+
 /// The one decision class every error carries (DESIGN 9.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ErrorClass {
@@ -146,4 +194,37 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
             let _ = write!(s, "{b:02x}");
             s
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::blocking;
+
+    #[tokio::test]
+    async fn dropping_a_waiter_does_not_cancel_a_submitted_file_operation() {
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let (finished, result) = tokio::sync::oneshot::channel();
+        let waiter = blocking(move || {
+            let _ = started.send(());
+            let _ = finished.send(resume.recv());
+        });
+        // Submission must not depend on polling the future. A dropped waiter
+        // must leave the running operation in charge of its resources.
+        let limit = std::time::Duration::from_secs(5);
+        assert!(matches!(
+            tokio::time::timeout(limit, ready).await,
+            Ok(Ok(()))
+        ));
+        drop(waiter);
+        assert!(release.send("committed").is_ok());
+        assert!(matches!(result.await, Ok(Ok("committed"))));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::panic)]
+    async fn a_panicking_file_operation_is_reported_to_the_caller() {
+        let result = blocking::<_, ()>(|| panic!("interrupted write")).await;
+        assert!(result.is_err_and(|error| error.is_panic()));
+    }
 }

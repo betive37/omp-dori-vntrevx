@@ -12,6 +12,8 @@
 #[path = "lead/progress_report.rs"]
 mod progress_report;
 mod support;
+#[path = "lead/waits.rs"]
+mod waits;
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
@@ -713,6 +715,65 @@ fn sleepy_hub(fixtures: &[&str], sleep: &str, lead: &str, config: &str) -> TestH
         work.display()
     ));
     hub
+}
+
+// Keep the idle session observable: the debug timer alone would put it to sleep immediately.
+fn awake_hub(fixtures: &[&str], config: &str) -> TestHub {
+    sleepy_hub(fixtures, "0s", "idle_sleep = \"0s\"\n", config)
+}
+
+#[test]
+fn status_tracks_overlapping_tools_without_exposing_their_arguments() {
+    use serde_json::json;
+    let mut hub = awake_hub(&["hold-busy"], "");
+    hub.fixture("omp", "hold", Some("ACTIVE"));
+    hub.start();
+    taking_input(&hub, &Value::Null);
+    hub.json(&["chat", "send", "ACTIVE", "--json"]);
+    let session = hub.until(Duration::from_secs(10), || {
+        let v = lead_view(&hub);
+        (v["session"]["status"] == "working").then(|| v["session"]["session_id"].clone())
+    });
+    let (mut bridge, _) = support::LeadBridge::connect(&hub);
+    let mut seq = 0;
+    let mut event = |kind: &str, call: &str| {
+        seq += 1;
+        bridge.send(
+            "bridge.event",
+            &json!({"kind": kind, "seq": seq, "session": session,
+            "call": call, "tool": "private-name", "cwd": "private-path"}),
+        );
+        bridge.call("bridge.ping", &json!({}));
+    };
+    let active = |reason: &str, count: usize| {
+        for view in [lead_view(&hub), hub.json(&["status", "--json"])] {
+            let waits = &view["waits"];
+            assert!(!waits.to_string().contains("private-"));
+            let found = waits
+                .as_array()
+                .and_then(|rows| rows.iter().find(|w| w["phase"] == "execution"));
+            if count == 0 {
+                assert!(found.is_none(), "{waits}");
+            } else {
+                let clock = found.unwrap_or_else(|| panic!("missing {reason}: {waits}"));
+                assert_eq!(clock["reason"], reason);
+                assert_eq!(clock["count"], count);
+                assert!(clock["elapsed_ms"].is_u64());
+            }
+        }
+    };
+    event("turn_start", "");
+    active("model_turn", 1);
+    event("tool_execution_start", "private-1");
+    event("tool_execution_start", "private-2");
+    event("tool_execution_start", "private-2");
+    active("tool_running", 2);
+    event("tool_execution_end", "private-1");
+    active("tool_running", 1);
+    event("dropped", "");
+    active("", 0);
+    hub.fixture("omp", "release", Some(""));
+    assert!(hub.stop().success());
 }
 
 fn lead_view(hub: &TestHub) -> Value {
@@ -1822,6 +1883,10 @@ fn awaiting_rollover(mib: u64) {
     assert_eq!(lead_view(&hub)["waiting"], 1);
     hub.fixture("omp", "release", Some(""));
     delivered(&queued, 2);
+    let status = lead_view(&hub);
+    let waits = status["waits"].as_array().unwrap();
+    assert!(waits.iter().any(|w| w["phase"] == "background"), "{status}");
+    assert!(!waits.iter().any(|w| w["phase"] == "turn"), "{status}");
 
     for (text, id, turns) in [
         ("DURING-JOB", "immediate", 3),
@@ -2303,32 +2368,10 @@ fn as_0_2_7_held(hub: &TestHub, file: &str) {
         [file],
     )
     .unwrap();
-    db.execute_batch(
-        "UPDATE lead_anchor SET hold = 'ambiguous lead binding history'; \
-         ALTER TABLE outbox_parts DROP COLUMN files; DROP INDEX lanes_handle; \
-         DROP INDEX lanes_session; DROP INDEX event_deliveries_retry; DROP INDEX arrival_queue_relay_bytes; \
-         DROP INDEX event_deliveries_open; \
-         CREATE INDEX event_deliveries_open ON event_deliveries (state) WHERE state IN ('waiting', 'attempting'); \
-         ALTER TABLE outbox_parts DROP COLUMN retry_done; \
-         ALTER TABLE outbox_parts DROP COLUMN attempted_ms; \
-         ALTER TABLE event_deliveries DROP COLUMN retry_done; \
-         ALTER TABLE event_deliveries DROP COLUMN attempted_ms; DROP TABLE restart_follow_ups; \
-         ALTER TABLE owed_replies DROP COLUMN original_owner_sent_ms; \
-         ALTER TABLE owed_replies DROP COLUMN superkit_text; \
-         DROP TRIGGER outbox_posted_part; DROP TRIGGER binding_forgets_posted_parts; \
-         DROP TRIGGER binding_forgets_promise_notices; \
-         DROP TABLE posted_parts; DROP TABLE promise_notices; \
-         ALTER TABLE outbox_parts DROP COLUMN newline_after; \
-         DROP TABLE model_changes; \
-         DROP TRIGGER events_output_insert; DROP TRIGGER events_output_update; \
-         DROP TRIGGER runs_output_insert; DROP TRIGGER runs_output_update; \
-         DROP INDEX events_body_path; DROP INDEX kept_runs_stdout; DROP INDEX kept_runs_stderr; \
-         DROP TABLE output_cleanup; \
-         DROP TRIGGER lane_forgets_owner_handoffs; \
-         ALTER TABLE handoffs DROP COLUMN thread_owner_text; \
-         PRAGMA user_version = 12;",
-    )
-    .unwrap();
+    db.execute_batch("UPDATE lead_anchor SET hold = 'ambiguous lead binding history';")
+        .unwrap();
+    db.execute_batch(include_str!("support/schema_v12.sql"))
+        .unwrap();
 }
 
 /// A 0.2.7 store held as ambiguous only because the lead's folder changed is repaired when the

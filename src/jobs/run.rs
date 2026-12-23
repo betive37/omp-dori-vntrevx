@@ -15,14 +15,14 @@ use crate::sys::{now_ms, unique_stem};
 use super::event::{BODY_INLINE_MAX, Emit, EventKind, Severity, build};
 use super::memory::Memory;
 use super::schedule::{LATE, LATE_MS, record_skips};
-use super::{Ctx, JobsError, instant_text};
+use super::{Ctx, JobsError, RunClaim, instant_text};
 
 /// Output kept per run file (DESIGN 7.1: child output capped at 1 MiB).
 const OUTPUT_CAP: u64 = 1024 * 1024;
 
 /// One run to perform.
 pub(super) struct Request {
-    pub(super) job: Arc<Job>,
+    pub(super) claim: Arc<RunClaim>,
     /// A scheduler occurrence; `None` for a manual run, which has no lateness limit.
     pub(super) scheduled_ms: Option<i64>,
     pub(super) dry: bool,
@@ -109,16 +109,13 @@ fn outcome_text(class: &Class) -> String {
 
 /// Performs one run end to end and returns the events it produced. A timed occurrence that is 60 s
 /// or more late once it holds a command slot is skipped, as the scheduler skips it (WS req. 56).
-pub(super) async fn execute(ctx: &Ctx, req: Request) -> Result<Vec<EventRecord>, JobsError> {
+pub(super) async fn execute(req: Request) -> Result<Vec<EventRecord>, JobsError> {
+    let RunClaim { ctx, job } = req.claim.as_ref();
     let scheduled_ms = req.scheduled_ms.unwrap_or_else(now_ms);
-    let _slot = ctx
-        .command_slots
-        .acquire()
-        .await
-        .map_err(|_| JobsError::Stopped)?;
+    let slot = req.claim.slot().await?;
     let started_ms = now_ms();
     if req.scheduled_ms.is_some()
-        && matches!(req.job.trigger, Trigger::Cron { .. } | Trigger::Once { .. })
+        && matches!(job.trigger, Trigger::Cron { .. } | Trigger::Once { .. })
         && started_ms.saturating_sub(scheduled_ms) >= LATE_MS
     {
         let patch = JobPatch {
@@ -127,20 +124,20 @@ pub(super) async fn execute(ctx: &Ctx, req: Request) -> Result<Vec<EventRecord>,
             held: req.consume.then_some(true),
             ..JobPatch::default()
         };
-        let (events, _) = record_skips(ctx, &req.job, &[(1, LATE)], started_ms, patch).await?;
+        let (events, _) = record_skips(ctx, job, &[(1, LATE)], started_ms, patch).await?;
         return Ok(events);
     }
-    execute_in_slot(ctx, &req, scheduled_ms, started_ms).await
+    execute_in_slot(&req, slot, scheduled_ms, started_ms).await
 }
 
 /// Records, runs and applies a command while the caller holds its slot and has checked lateness.
 async fn execute_in_slot(
-    ctx: &Ctx,
     req: &Request,
+    slot: tokio::sync::OwnedSemaphorePermit,
     scheduled_ms: i64,
     started_ms: i64,
 ) -> Result<Vec<EventRecord>, JobsError> {
-    let job = &req.job;
+    let RunClaim { ctx, job } = req.claim.as_ref();
     let Work::Command { argv, cwd } = &job.work else {
         return Err(JobsError::Refused(format!(
             "job '{}' runs no command",
@@ -194,7 +191,7 @@ async fn execute_in_slot(
         error: None,
         stdout_path: Some(stdout_path.display().to_string()),
     };
-    let broken = run_child(ctx, &job.name, &spec, &mut facts).await?;
+    let broken = run_child(&req.claim, slot, &spec, &mut facts).await?;
     let class = facts.class(probe);
     ctx.store
         .run_ended(RunEnd {
@@ -231,13 +228,14 @@ async fn execute_in_slot(
 /// Spawns, records the PID, waits; fills `facts` and returns whether the run was broken off by the
 /// hub stopping.
 async fn run_child(
-    ctx: &Ctx,
-    job: &str,
+    claim: &Arc<RunClaim>,
+    slot: tokio::sync::OwnedSemaphorePermit,
     spec: &Spec<'_>,
     facts: &mut Facts,
 ) -> Result<bool, JobsError> {
+    let RunClaim { ctx, job } = claim.as_ref();
     let running = match command::spawn(spec) {
-        Ok(running) => running,
+        Ok(running) => running.holding(Arc::clone(claim), slot),
         Err(e) => {
             facts.error = Some(e.to_string());
             return Ok(false);
@@ -260,7 +258,7 @@ async fn run_child(
         crate::log::warn(
             "job output incomplete",
             &[
-                ("job", &job),
+                ("job", &job.name),
                 ("run", &facts.run),
                 ("over_cap", &done.truncated),
                 ("held_open", &done.pipes_held),
@@ -688,15 +686,12 @@ mod tests {
                     .await
                     .unwrap();
                 let slots = ctx.command_slots.acquire_many(4).await.unwrap();
-                let run = execute(
-                    &ctx,
-                    Request {
-                        job,
-                        scheduled_ms: Some(due),
-                        dry,
-                        consume,
-                    },
-                );
+                let run = execute(Request {
+                    claim: ctx.claim(&job).unwrap(),
+                    scheduled_ms: Some(due),
+                    dry,
+                    consume,
+                });
                 tokio::pin!(run);
                 assert!(
                     poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx)))
@@ -760,16 +755,13 @@ mod tests {
                 .unwrap();
             let slots = ctx.command_slots.acquire_many(4).await.unwrap();
             let began = now_ms();
-            let run = execute(
-                &ctx,
-                Request {
-                    job,
-                    // Jobs::run_once passes no scheduled occurrence for a manual dry tick.
-                    scheduled_ms: None,
-                    dry: true,
-                    consume: false,
-                },
-            );
+            let run = execute(Request {
+                claim: ctx.claim(&job).unwrap(),
+                // Jobs::run_once passes no scheduled occurrence for a manual dry tick.
+                scheduled_ms: None,
+                dry: true,
+                consume: false,
+            });
             tokio::pin!(run);
             assert!(
                 poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx)))
@@ -805,15 +797,12 @@ mod tests {
         let cfg = format!("[jobs.t]\nkind = \"once\"\nat = \"2030-01-01T00:00:00Z\"\n{command}");
         let (ctx, _stop, _dir) = ctx_with(&cfg, "run-timed");
         let job = ctx.config().jobs.get("t").cloned().unwrap();
-        let events = execute(
-            &ctx,
-            Request {
-                job,
-                scheduled_ms: Some(now_ms()),
-                dry: false,
-                consume: false,
-            },
-        )
+        let events = execute(Request {
+            claim: ctx.claim(&job).unwrap(),
+            scheduled_ms: Some(now_ms()),
+            dry: false,
+            consume: false,
+        })
         .await
         .unwrap();
         assert_eq!(events.len(), 1);
@@ -837,12 +826,12 @@ mod tests {
         );
         let job = ctx.config().jobs.get("p").cloned().unwrap();
         let req = |job: &Arc<Job>| Request {
-            job: Arc::clone(job),
+            claim: ctx.claim(job).unwrap(),
             scheduled_ms: Some(1),
             dry: false,
             consume: false,
         };
-        let events = execute(&ctx, req(&job)).await.unwrap();
+        let events = execute(req(&job)).await.unwrap();
         assert_eq!(events[0].kind, "probe.error");
         assert!(events[0].text.ends_with("probe error: time limit"));
         // Same job with a quick command: first success fires (recovery note first), second is identical.
@@ -858,7 +847,7 @@ mod tests {
             timeout: Duration::from_secs(30),
             ..(*job).clone()
         });
-        let kinds: Vec<String> = execute(&ctx, req(&quick))
+        let kinds: Vec<String> = execute(req(&quick))
             .await
             .unwrap()
             .into_iter()
@@ -870,7 +859,7 @@ mod tests {
             "runs: {:?}",
             ctx.store.read(Reads::last_runs).await.unwrap()
         );
-        assert_eq!(execute(&ctx, req(&quick)).await.unwrap(), []);
+        assert_eq!(execute(req(&quick)).await.unwrap(), []);
         let last = ctx.store.read(Reads::last_runs).await.unwrap().remove(0);
         assert!(!last.kept);
         assert!(!Path::new(last.stdout_path.as_deref().unwrap()).exists());
@@ -885,15 +874,12 @@ mod tests {
         );
         let job = ctx.config().jobs.get("p").cloned().unwrap();
         let request = || Request {
-            job: Arc::clone(&job),
+            claim: ctx.claim(&job).unwrap(),
             scheduled_ms: None,
             dry: false,
             consume: false,
         };
-        assert_eq!(
-            execute(&ctx, request()).await.unwrap()[0].kind,
-            "probe.fired"
-        );
+        assert_eq!(execute(request()).await.unwrap()[0].kind, "probe.fired");
 
         let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
         db.execute_batch(
@@ -902,7 +888,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            execute(&ctx, request())
+            execute(request())
                 .await
                 .unwrap_err()
                 .to_string()
@@ -934,15 +920,12 @@ mod tests {
             let argv = fixture_shell("echo up", "[Console]::Write('up' + [char]10)");
             let (ctx, _stop) = ctx_in(store, &dir, &probe_config(&argv, ""));
             let job = ctx.config().jobs.get("p").cloned().unwrap();
-            let _ = execute(
-                &ctx,
-                Request {
-                    job,
-                    scheduled_ms: Some(1),
-                    dry: false,
-                    consume: false,
-                },
-            )
+            let _ = execute(Request {
+                claim: ctx.claim(&job).unwrap(),
+                scheduled_ms: Some(1),
+                dry: false,
+                consume: false,
+            })
             .await;
         });
         unreachable!("the fault point aborts the process");

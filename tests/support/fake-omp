@@ -39,7 +39,10 @@
 #                               with omp-data/hold (a text) a message containing that text waits for
 #                               omp-data/release before its answer, and its session reports streaming
 #                               meanwhile (with omp-data/hold-busy that turn also queues later input,
-#                               as slow does); omp-data/hold-idle is consumed by a held turn to clear
+#                               as slow does); early-answer.json gives a held turn a first final
+#                               message before steers, without ending the run; hold-steer keeps
+#                               an acknowledged steer out of the run until the file is removed;
+#                               hold-idle is consumed by a held turn to clear
 #                               streaming and emit session_settled without releasing its delayed final
 #                               answer;
 #                               held-finished-<session id> marks when the released held turn has
@@ -333,6 +336,10 @@ turn() {
         printf '%s-%s' "$$" "$2" > "$dir/held-$id"
         (
             held_user=$msg
+            if [ -f "$dir/early-answer.json" ]; then
+                say_answer "$(cat "$dir/early-answer.json")" "early-$2"
+                early_answer="$answer_message,"
+            fi
             # Like the background-result poller below, a held turn ends with its session.
             while [ -d "$dir" ] && [ ! -f "$dir/release" ] && [ ! -f "$dir/aborted-$$-$2" ] &&
                 s=$(ps -o stat= -p $$ 2>/dev/null) &&
@@ -423,13 +430,18 @@ finish() {
     echo '{"type":"session_settled"}'
 }
 
-# The answer $1 (a JSON string), with identity suffix $2, then the turn's end events.
-finish_quiet() {
+# The answer $1 (a JSON string), with identity suffix $2.
+say_answer() {
     answer_message=$(printf '{"role":"assistant","content":[{"type":"text","text":%s}],"provider":"%s","model":"%s","stopReason":"stop","timestamp":%s,"responseId":"%s-answer-%s"}' \
         "$1" "${model%%/*}" "${model#*/}" "$$" "$$" "$2")
     printf '{"type":"message","id":"%s-answer-%s","message":%s}\n' "$$" "$2" "$answer_message" >> "$file"
     printf '{"type":"message_end","message":%s}\n' "$answer_message"
-    printf '{"type":"agent_end","messages":[%s]}\n' "$answer_message"
+}
+
+finish_quiet() {
+    say_answer "$1" "$2"
+    printf '{"type":"agent_end","messages":[%s%s]}\n' "$early_answer" "$answer_message"
+    early_answer=
 }
 
 rpc() {
@@ -547,6 +559,7 @@ rpc() {
     fi
     state=$(printf '%s,"isStreaming":false,"isCompacting":false,"queuedMessageCount":0,"isSettled":true,"goal":null' "$state")
     steers=0
+    early_answer=
     echo '{"type":"ready","protocolVersion":1,"supportedProtocolVersions":[1]}'
     while IFS= read -r line; do
         cid=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
@@ -656,6 +669,7 @@ rpc() {
             # A running turn holds the steer for its next tool boundary; with none running, OMP
             # starts a run for it at once.
             if [ "$ok" = true ] && [ -f "$dir/turns" ]; then
+                while [ -f "$dir/hold-steer" ]; do sleep 0.05; done
                 if [ -f "$dir/busy" ] || [ -f "$dir/held-$id" ]; then
                     steers=$((steers + 1))
                     printf '%s\n' "$line" > "$dir/steer.tmp.$$"

@@ -65,7 +65,7 @@ pub(crate) async fn note_process_start(store: &crate::store::Store, target: &Tar
     }
     let _recording = store.recording_turn(&file.display().to_string());
     let path = file.clone();
-    let tail = tokio::task::spawn_blocking(move || crate::omp::transcript::last_message_id(&path))
+    let tail = crate::sys::blocking(move || crate::omp::transcript::last_message_id(&path))
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r.map_err(|e| e.to_string()));
@@ -208,7 +208,7 @@ impl Timing {
 /// The distinction within a working readback that matters to inbox delivery. An interrupted
 /// background wait is idle for input, but still awaiting for rollover.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Activity {
+pub(crate) enum Activity {
     Streaming,
     Awaiting,
     Other,
@@ -556,7 +556,7 @@ pub(crate) struct Snapshot {
     #[serde(skip)]
     pub(crate) turn_ended_ms: Option<i64>,
     #[serde(skip)]
-    activity: Activity,
+    pub(crate) activity: Activity,
     /// The hub's own interrupt ended a turn that still awaits background work: OMP starts no turn
     /// for that work, so the session takes input and its inbox goes out, while stop, update,
     /// idle-sleep, rollover and a work session's close wait for OMP to settle (HOST req. 62).

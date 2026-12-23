@@ -249,8 +249,10 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
 59. Run: before spawning, durably record a run ID, scheduled instant and start time; spawn with stdin closed and
     stdout and stderr to a new private file per run (condition jobs: stderr in a separate file); record the child
     PID. A spawn failure is the run's error.
-60. Time limit: on expiry send TERM to the child, then KILL 5 s later. The limit applies to the direct child process
-    only; anything it detached keeps running, and the job view says so.
+60. On Unix each run starts a new process group. On timeout or cancellation send TERM to that group, then
+    KILL after 5 s, before reaping the leader. If the leader exits earlier, cap the remaining grace at 1 s.
+    The job view explains that processes which left the group can keep running. A normal exit does not
+    signal background processes.
 61. Condition outcome: success (exit 0), failure (non-zero), error (time limit, signal, spawn error, or the output
     could not be hashed). Error: the error streak grows, its first error emits one warning, priming is unchanged.
     Failure: the job becomes primed. Success: fire if the rule is "every success" or the job was primed, then
@@ -276,7 +278,7 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
     unfinished, and never deletes run logs.
 67. Daemon start: a run recorded as in progress becomes broken off (delivery uncertain) and its job goes on hold; a
     waiting delivery becomes uncertain. Neither is retried, and the recorded PID is never signalled.
-68. Daemon stop: TERM to running job children, KILL after 5 s, record their real end; a condition outcome not yet
+68. Daemon stop: TERM to running job groups, KILL as in 60, record their real end; a condition outcome not yet
     applied is recorded as broken off and its job put on hold.
 69. Job view: trigger, state (waiting for trigger, on hold, running, delivering, delivery uncertain, timed out,
     succeeded, failed, skipped, broken off), next time, last run with output paths, skipped count, error streak.
@@ -300,6 +302,10 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
     but remains listed until stopped. At most 64 registrations are kept at once.
 75. Stream jobs belong to the daemon and survive restarts of the lead's OMP process. They end when stopped, when
     their linked lane closes (10), or when the owner removes them.
+    On Unix each command runs in its own process group. If the daemon is interrupted, restart
+    the command only after establishing that its previous group is empty. An unknown launch
+    or a surviving group holds that job, not the daemon or other jobs. Never signal a process
+    from a saved job record. Processes that left the group are outside this check.
 
 ### G2. The lead's timers (added in 0.2.11)
 
@@ -355,10 +361,11 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
      파일`). A sentence that ends the updates (`이번이 마지막 보고`, `보고는 이제 그만할게요`, `this is the
      final update`, `no more hourly updates`) promises nothing and ends the repeat watched in its room.
      Reading leans to finding a promise: a missed one costs more than a wrong one.
-75h. The hub stores the times an answer names (at most four), one work condition per request and destination,
-     and one repeat per destination; a newer repeat replaces the old one. Only a confirmed answer from a
-     different turn in the promising answer's actual room counts. A reply in another room to the same
-     request does not count.
+75h. The hub stores the times an answer names (at most four), a work condition per owner request,
+     destination and work session, and one repeat per destination. A newer repeat replaces the old one.
+     Only a fully confirmed answer from a different turn in the promising answer's actual room counts.
+     For a time or work condition it must answer the same owner message. A progress post or an answer
+     bound to a different promise occurrence does not discharge a one-off promise.
      A follow-up posted for a `promise.due` occurrence stays in that exact room, even if the room
      refuses the post. Keep the undelivered text for a retry with the same occurrence; never move
      it to the request's room, whose audience may be different.
@@ -366,13 +373,19 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
      - A repeat: each period from the last follow-up; checked 10 minutes after each. It ends after 24 hours,
        when its work session closes, when the room's updates are ended (75g), on `promise.end`, or after two
        periods in a row with nothing posted (the second event says so).
-     - The end of work: the open work session the answer names by key (as a whole word), else the one whose
-       thread is the room or that was opened from the owner message. Check 10 minutes after the session
-       reports, is submitted or ends. A follow-up must reach the promised room after that trigger. With no
-       such session after an hour and nothing posted, the lead is told once; the watch goes on for 24 hours.
+     - The end of work: watch each session the answer names by key (as a whole word). If it names none,
+       watch the sessions opened from that owner message, otherwise the session linked to the room.
+       Include sessions opened at different checks for the same request and sessions that closed
+       between posting and inspection. At the first check after each session reports, is submitted
+       or ends, look for a follow-up naming its key at or after that trigger. Judge all parts of
+       the answer together; never discard earlier parts to decide which key the answer names.
+       A plain answer naming several sessions is ambiguous; use each due event's ID to reply separately.
+       With no linked session after an hour and no follow-up to this request, the lead is told once;
+       the watch goes on for 24 hours. Reports alone never create a promise.
 75i. A promise that comes due with no follow-up becomes an urgent `promise.due` event for the lead naming the
      owner message, when the promise was made, its sentence and what passed; it wakes a sleeping lead. A time or
-     an end of work is then removed; a repeat goes on (75h), in the same transaction as the event. The promises
+     an end of work is then removed; a repeat goes on (75h), in the same transaction as the event. Each
+     session has a distinct occurrence ID, so retrying one answer cannot consume another. The promises
      are checked every five seconds; a write made from a check, with its event, is refused if the record changed
      since it was read, and a damaged record is dropped.
      The lead's tool `promise.end` (an owner message) ends the watch of what its answers to that message

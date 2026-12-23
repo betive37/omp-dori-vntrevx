@@ -153,6 +153,7 @@ pub(crate) struct OpenRequest {
 /// Every lead-record mutation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LeadWrite {
+    /// Reserve a name once. Even after a failed restore a new start cannot replace a live job.
     StreamSave {
         name: String,
         spec: String,
@@ -328,7 +329,7 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::
     Ok(match w {
         LeadWrite::StreamSave { name, spec } => LeadDone::Count(tx.execute(
             "INSERT INTO stream_jobs (name, spec, created_ms) VALUES (?1, ?2, ?3) \
-             ON CONFLICT (name) DO UPDATE SET spec = excluded.spec",
+             ON CONFLICT (name) DO NOTHING",
             params![name, spec, now],
         )?),
         LeadWrite::StreamProgress {

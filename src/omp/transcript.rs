@@ -732,7 +732,7 @@ pub(crate) async fn verify_move(
             .and_then(Value::as_str)
             .map(PathBuf::from));
     }
-    tokio::task::spawn_blocking(move || {
+    crate::sys::blocking(move || {
         #[cfg(windows)]
         let path = real_windows_object(&path, false)?;
         #[cfg(unix)]
@@ -2074,6 +2074,15 @@ fn handed_for_tool(rest: &str, line: &str) -> bool {
     rest.lines().any(|l| l.trim_end() == line)
 }
 
+fn reply_boundary(entry: &Said, bounds: &AnswerBounds) -> bool {
+    final_message(entry)
+        || run_end_at(entry, bounds).is_some()
+        || entry
+            .id
+            .as_ref()
+            .is_some_and(|id| bounds.starts.contains(id))
+}
+
 /// The latest request a final message answers, or none when its turn had no eligible request.
 ///
 /// | Entry read backwards before the assistant message | Decision |
@@ -2093,11 +2102,7 @@ fn latest_reply_request<'a>(
     entries
         .iter()
         .rev()
-        .take_while(|e| {
-            run_end_at(e, bounds).is_none()
-                && e.id.as_ref().is_none_or(|id| !bounds.starts.contains(id))
-                && !final_message(e)
-        })
+        .take_while(|e| !reply_boundary(e, bounds))
         .filter(|e| e.user)
         .find_map(|e| last_answered_tag(&e.text, prefix))
 }
@@ -2125,25 +2130,41 @@ fn last_answered_tag<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
 /// The request tag that [`replies`] would associate with this assistant message. The caller
 /// checks who took that exact hand-off. Search before the tail under the relay's
 /// usual bounds too: a long tool result must not make a reply appear in both rooms.
+/// `None` is a matched assistant message answering no request, never a failed lookup.
 pub(crate) fn reply_request(
     path: &Path,
     message: &AssistantMessage,
     prefix: &str,
     bounds: &AnswerBounds,
 ) -> Result<Option<String>> {
-    let entries = match message_entries(path, &[prefix.into()], &mut ReplyOffsets::default()) {
-        Ok(Some(entries)) => entries,
-        Ok(None) => return Ok(None),
-        Err(TranscriptError::TooLarge) => recent_messages(path)?,
+    let mut offsets = ReplyOffsets::default();
+    let (entries, partial) = match message_entries(path, &[prefix.into()], &mut offsets) {
+        Ok(Some(entries)) => {
+            let complete = offsets.length <= SEARCH_TAIL
+                || matches!(
+                    offsets.tags.get(prefix),
+                    Some(ReplyPosition::Searched { complete: true, .. })
+                );
+            (entries, !complete)
+        }
+        Ok(None) => return Err(TranscriptError::Io("answer journal unavailable".into())),
+        Err(TranscriptError::TooLarge) => (recent_messages(path)?, true),
         Err(e) => return Err(e),
     };
     let Some((end, _)) = find_assistant(&entries, message) else {
-        return Ok(None);
+        return Err(TranscriptError::Io(
+            "cannot identify the final answer in the session file".into(),
+        ));
     };
-    Ok(
-        latest_reply_request(entries.get(..end).unwrap_or_default(), prefix, bounds)
-            .map(str::to_owned),
-    )
+    let before = entries.get(..end).unwrap_or_default();
+    let tag = latest_reply_request(before, prefix, bounds);
+    // In a bounded tail, absence alone cannot exclude a request in the unread prefix.
+    if partial && tag.is_none() && !before.iter().rev().any(|e| reply_boundary(e, bounds)) {
+        return Err(TranscriptError::Io(
+            "could not read the start of the answer's turn".into(),
+        ));
+    }
+    Ok(tag.map(str::to_owned))
 }
 
 fn recent_messages(path: &Path) -> Result<Vec<Said>> {
@@ -2287,7 +2308,7 @@ pub(crate) async fn read_replies(
     offsets: Arc<Mutex<ReplyOffsets>>,
     bounds: AnswerBounds,
 ) -> Result<Vec<Reply>> {
-    tokio::task::spawn_blocking(move || {
+    crate::sys::blocking(move || {
         let mut offsets = offsets.lock().unwrap_or_else(PoisonError::into_inner);
         match replies(&path, &tags, &prefix, settled, &mut offsets, &bounds) {
             Err(TranscriptError::TooLarge) => {
@@ -2347,7 +2368,7 @@ pub(crate) async fn search(path: PathBuf, marker: String) -> Result<Found> {
             )),
         };
     }
-    tokio::task::spawn_blocking(move || find_marker(&path, &marker))
+    crate::sys::blocking(move || find_marker(&path, &marker))
         .await
         .map_err(|e| TranscriptError::Io(format!("search task: {e}")))?
 }
@@ -2358,7 +2379,7 @@ pub(crate) async fn present(path: PathBuf, marker: String) -> Result<bool> {
     if crate::worker::split_remote(&path).is_some() {
         return Ok(search(path, marker).await? == Found::Yes);
     }
-    tokio::task::spawn_blocking(move || has_marker(&path, &marker))
+    crate::sys::blocking(move || has_marker(&path, &marker))
         .await
         .map_err(|e| TranscriptError::Io(format!("search task: {e}")))?
 }
@@ -2405,7 +2426,7 @@ pub(crate) async fn verify(
             cwd: PathBuf::from(cwd),
         }));
     }
-    tokio::task::spawn_blocking(move || exact(&path, &root, &session, &folder))
+    crate::sys::blocking(move || exact(&path, &root, &session, &folder))
         .await
         .map_err(|e| TranscriptError::Io(format!("verify task: {e}")))?
 }
@@ -2424,7 +2445,7 @@ pub(crate) async fn verify_exact(
                 VerificationCheck::RemoteUnverified,
             ));
     }
-    tokio::task::spawn_blocking(move || exact_checked(&path, &root, &session, &folder))
+    crate::sys::blocking(move || exact_checked(&path, &root, &session, &folder))
         .await
         .map_err(|e| TranscriptError::Io(format!("verify task: {e}")))?
 }
@@ -2443,7 +2464,7 @@ pub(crate) async fn inspect_lead(
     session: String,
     folder: Folder,
 ) -> Result<LeadTranscript> {
-    tokio::task::spawn_blocking(move || {
+    crate::sys::blocking(move || {
         let (handle, cwd, len) = exact_header(&path, &root, &session, &folder, None)?;
         if len >= LEAD_ROLLOVER_BYTES {
             Ok(LeadTranscript::Retire { cwd })
@@ -2956,6 +2977,7 @@ mod tests {
             };
             let takes =
                 |ts, response| reply_request(&path, &message(ts, response), "[discord ", &bounds);
+            assert!(takes(at + 50, "unmatched").is_err());
             assert_eq!(
                 takes(at + 50, "fx-1").unwrap().as_deref(),
                 Some(tag),
@@ -2983,6 +3005,44 @@ mod tests {
                 "{version}"
             );
         }
+    }
+
+    #[test]
+    fn a_partial_journal_cannot_prove_an_answer_belongs_in_the_work_thread() {
+        use std::io::Write as _;
+
+        let dir = crate::sys::fs::tests::scratch("reply-prefix");
+        let path = dir.join("s.jsonl");
+        let mut file = File::create(&path).unwrap();
+        // An oversized journal leaves only its tail searchable. A preceding answer
+        // closes the old request; without it the destination remains unknown.
+        file.set_len(FILE_LIMIT + 1).unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        writeln!(file).unwrap();
+        let reply = |timestamp| {
+            reply_request(
+                &path,
+                &AssistantMessage {
+                    timestamp,
+                    response: None,
+                    stop: "stop".into(),
+                },
+                "[discord ",
+                &AnswerBounds::default(),
+            )
+        };
+        for timestamp in 1..=2 {
+            writeln!(
+                file,
+                "{}",
+                serde_json::json!({"type":"message","message":{"role":"assistant",
+                    "content":[{"type":"text","text":"answer"}],"stopReason":"stop",
+                    "timestamp":timestamp}})
+            )
+            .unwrap();
+        }
+        assert!(reply(1).is_err());
+        assert_eq!(reply(2).unwrap(), None);
     }
 
     #[test]

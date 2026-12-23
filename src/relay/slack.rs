@@ -38,8 +38,6 @@ use tokio_tungstenite::tungstenite::Message as Frame;
 
 use super::http::{self, Base, Kind, Outcome, Policy, Request};
 use super::intake::{self, Env, Round, Shared, Stop};
-#[cfg(test)]
-use super::pipeline::Pipeline;
 use super::pipeline::superkit_notice;
 use super::superkit::Command;
 use super::text::{self, Checks};
@@ -894,7 +892,7 @@ async fn start<T: Runtime>(
         h.state = "connecting".into();
     });
     let relay = Arc::new(SlackRelay {
-        api: Arc::clone(&api),
+        api,
         store: env.store.clone(),
         owner,
         mention: format!("<@{account}>"),
@@ -902,11 +900,11 @@ async fn start<T: Runtime>(
         shared: Arc::clone(&shared),
         receipts: AtomicBool::new(true),
     });
-    let round = env.round(relay, &shared, &shutdown);
+    let round = env.round(Arc::clone(&relay), &shared, &shutdown);
     // A queue retained across restart must not overtake history either.
     round.recovering(None).await;
     let socket = Socket {
-        api,
+        relay,
         team,
         account,
         senders: settings.senders(),
@@ -983,12 +981,12 @@ enum Down {
 
 /// The Socket Mode connection and its catch-up reads.
 struct Socket<T: Runtime> {
-    api: Arc<Api>,
+    relay: Arc<SlackRelay>,
     team: String,
     account: String,
     senders: Vec<String>,
     shared: Arc<Shared>,
-    round: Arc<Round<SlackRelay, T>>,
+    round: Arc<Round<T>>,
     store: Store,
     loopback: bool,
 }
@@ -1029,7 +1027,7 @@ impl<T: Runtime> Socket<T> {
         let opened = tokio::select! {
             biased;
             _ = shutdown.changed() => return Err(Down::Shutdown),
-            opened = self.api.call("apps.connections.open", &args, Kind::Once, true) => match opened {
+            opened = self.relay.api.call("apps.connections.open", &args, Kind::Once, true) => match opened {
                 Ok(v) => v,
                 Err(e) if e.why == "invalid_auth" || e.why == "not_authed" => {
                     return Err(Down::Fatal("the app-level token was refused".into()));
@@ -1188,13 +1186,13 @@ impl<T: Runtime> Socket<T> {
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         })?;
         let user = field("user_id")?;
-        let command = if user == self.round.pipeline.relay.owner.as_str() {
+        let command = if user == self.relay.owner.as_str() {
             Command::arguments(field("text").unwrap_or(""))
         } else {
             Command::OwnerOnly
         };
         intake::touched(&self.shared);
-        let language = self.round.pipeline.core.superkit_language();
+        let language = self.round.core.superkit_language();
         let Command::Set(enabled) = command else {
             return Some(Ok(superkit_notice(command, language).into()));
         };
@@ -1275,7 +1273,7 @@ impl<T: Runtime> Socket<T> {
         let mention = m
             .get("text")
             .and_then(Value::as_str)
-            .is_some_and(|t| t.contains(self.round.pipeline.relay.mention.as_str()));
+            .is_some_and(|t| t.contains(self.relay.mention.as_str()));
         let remembered = match thread_ts {
             Some(_) if !(direct || mention) => {
                 if recorded(&self.store, &room).await {
@@ -1365,7 +1363,7 @@ impl<T: Runtime> Socket<T> {
                 json!({"channel": channel, "oldest": oldest, "limit": CATCH_UP_MAX}),
             ),
         };
-        let v = match self.api.call(method, &args, Kind::Read, false).await {
+        let v = match self.relay.api.call(method, &args, Kind::Read, false).await {
             Ok(v) => v,
             Err(e) if e.retry_catch_up() => return Err(format!("{}: {e}", p.room)),
             Err(e) => {
@@ -1436,7 +1434,7 @@ mod tests {
 
     use crate::host::headless::Headless;
     use crate::host::lead::{Events, Factory, Lead};
-    use crate::relay::pipeline::Parts;
+    use crate::relay::pipeline::{Core, Parts};
     use crate::store::WriterHandle;
     use crate::sys::fs::tests::Scratch;
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -1491,7 +1489,7 @@ mod tests {
         });
         let shared = Arc::new(Shared::default());
         let relay = Arc::new(SlackRelay {
-            api: Arc::clone(&api),
+            api,
             store: store.clone(),
             owner: "U0OWNER".into(),
             mention: "<@U0SELF>".into(),
@@ -1499,11 +1497,11 @@ mod tests {
             shared: Arc::clone(&shared),
             receipts: AtomicBool::new(true),
         });
-        let pipeline = Arc::new(Pipeline::new(
-            relay,
+        let core = Core::new(
+            Arc::clone(&relay),
             Parts {
                 store: store.clone(),
-                lead: Arc::clone(&lead),
+                lead,
                 lanes,
                 spill_dir: dir.join("spill"),
                 events,
@@ -1511,14 +1509,14 @@ mod tests {
                 stop: watch::channel(false).1,
             },
             &shared,
-        ));
+        );
         let socket = Socket {
-            api,
+            relay,
             team: "T0TEAM".into(),
             account: "U0SELF".into(),
             senders: vec!["U0OWNER".into()],
             shared,
-            round: Arc::new(Round::new(pipeline, store.clone(), lead)),
+            round: Arc::new(Round::new(core)),
             store,
             loopback: true,
         };
@@ -1917,7 +1915,7 @@ mod tests {
                 crate::store::relay::RelayDone::Arrived(Arrived::Queued)
             );
         }
-        let pipeline = Arc::clone(&socket.round.pipeline.core);
+        let pipeline = Arc::clone(&socket.round.core);
         let handed = Mutex::new(Vec::new());
         pipeline
             .drain(|row| {

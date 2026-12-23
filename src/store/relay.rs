@@ -1617,17 +1617,18 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
 /// Retention (DISC-IN req. 52, DISC-OUT req. 29, 34).
 pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
     let old = now - KEEP_MS;
-    // Ordinary thread hand-offs stay 'waiting'. Every 'posting' hand-off, including
-    // a category reply, still owns an outbox that must be resumed.
+    // Ordinary thread hand-offs stay 'waiting'. A waiting category request still needs
+    // its route and receipt, and every 'posting' hand-off owns an outbox to resume.
     // An interrupted turn or uncertain final may have left an 'abandoned' request.
     // Its progress receipt still needs the original lead route until final settlement.
+    let category = host::CATEGORY;
     tx.execute(
-        "WITH watched(ref) AS (SELECT CASE WHEN json_valid(doc) THEN \
+        &format!("WITH watched(ref) AS (SELECT CASE WHEN json_valid(doc) THEN \
          CASE WHEN kind = ?2 THEN json_extract(doc, '$.message') ELSE \
          json_extract(doc, '$.relay') || ':' || json_extract(doc, '$.room') || '/' || \
          json_extract(doc, '$.message') END END FROM coord WHERE kind IN (?2, ?3)) \
          DELETE FROM handoffs AS h WHERE h.updated_ms < ?1 AND h.state = 'delivered' \
-         AND h.answer <> 'posting' AND (h.target <> ?4 OR h.answer <> 'waiting') \
+         AND h.answer <> 'posting' AND (h.answer <> 'waiting' OR (h.target <> ?4 AND NOT ({category}))) \
          AND (h.thread_owner_text IS NULL OR NOT EXISTS (\
              SELECT 1 FROM receipts r JOIN inbox i ON i.id = r.inbox_id \
              AND i.target = r.target AND i.created_ms = r.created_ms \
@@ -1646,7 +1647,7 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
          AND EXISTS (SELECT 1 FROM positions p WHERE p.relay = h.relay AND p.room = h.room \
          AND p.position >= h.seq) \
          AND h.relay || ':' || h.room || '/' || h.message \
-         NOT IN (SELECT ref FROM watched WHERE ref IS NOT NULL)",
+         NOT IN (SELECT ref FROM watched WHERE ref IS NOT NULL)"),
         params![
             old,
             super::coord::TIMER,
@@ -1750,6 +1751,38 @@ impl Reads {
         stmt.query_map([relay], position_from_row)?.collect()
     }
 
+    pub(crate) fn position(
+        &self,
+        relay: &str,
+        room: &str,
+    ) -> rusqlite::Result<Option<PositionRow>> {
+        self.0
+            .query_row(
+                &format!("SELECT {POSITION_COLUMNS} FROM positions WHERE relay = ?1 AND room = ?2"),
+                params![relay, room],
+                position_from_row,
+            )
+            .optional()
+    }
+
+    /// A lookup can outlive the arrival commit, even the hand-off. Never fetch another
+    /// copy of a message already admitted or passed by this room's cursor.
+    pub(crate) fn admitted(
+        &self,
+        relay: &str,
+        room: &str,
+        message: &str,
+        seq: i64,
+    ) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM arrival_queue WHERE relay = ?1 AND room = ?2 AND message = ?3) \
+             OR EXISTS (SELECT 1 FROM handoffs WHERE relay = ?1 AND room = ?2 AND message = ?3) \
+             OR EXISTS (SELECT 1 FROM positions WHERE relay = ?1 AND room = ?2 AND position >= ?4)",
+            params![relay, room, message, seq],
+            |r| r.get(0),
+        )
+    }
+
     /// The queue's order, lowest message first (DISC-IN req. 26), without the messages.
     pub(crate) fn queue_keys(&self, relay: &str) -> rusqlite::Result<Vec<QueueKey>> {
         let mut stmt = self.0.prepare(
@@ -1789,6 +1822,17 @@ impl Reads {
         self.0
             .prepare_cached("SELECT COUNT(*), MIN(created_ms) FROM arrival_queue WHERE relay = ?1")?
             .query_row([relay], |r| Ok((r.get(0)?, r.get(1)?)))
+    }
+
+    /// Include threads absent from the active listing in the restart history read.
+    pub(crate) fn queued_rooms(
+        &self,
+        relay: &str,
+    ) -> rusqlite::Result<Vec<(String, Option<String>)>> {
+        self.0
+            .prepare("SELECT DISTINCT room, parent FROM arrival_queue WHERE relay = ?1")?
+            .query_map([relay], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
     }
 
     /// Whether any message waits in the queue.
@@ -2144,15 +2188,28 @@ impl Reads {
 
     /// Read all category requests together. A stored reply can outlive the work session;
     /// an ordinary thread hand-off stays `waiting` but is not a category request.
-    pub(crate) fn work_answers_open(&self, relay: &str) -> rusqlite::Result<Vec<HandoffRow>> {
+    /// A desk cannot retire during admission. Answer matching, on the other hand, starts
+    /// at the inbox receipt, not at the earlier intent to hand the message off.
+    pub(crate) fn work_answers_open(
+        &self,
+        relay: &str,
+        admitted_only: bool,
+    ) -> rusqlite::Result<Vec<HandoffRow>> {
+        let category = host::CATEGORY;
         let mut stmt = self.0.prepare(&format!(
-            "SELECT {HANDOFF_COLUMNS} FROM handoffs h WHERE relay = ?1 AND {OPEN_ANSWER} \
-             AND target NOT IN (?2, ?3) AND (answer = 'posting' OR EXISTS (\
-                 SELECT 1 FROM lanes l WHERE l.key = h.target AND l.thread IS NOT (?1 || ':' || h.room))) \
-             ORDER BY created_ms, seq"
+            "SELECT h.room, h.message, h.seq, h.target, h.request_id, h.digest, h.state, h.answer, \
+                    COALESCE(i.created_ms, h.created_ms) AS created_ms \
+             FROM handoffs h \
+             LEFT JOIN receipts r ON ?4 AND r.target = h.target AND r.request_id = h.request_id \
+             LEFT JOIN inbox i ON i.id = r.inbox_id AND i.target = h.target AND i.created_ms = r.created_ms \
+                 AND i.owner = 1 AND i.sender = 'owner' \
+             WHERE h.relay = ?1 AND {OPEN_ANSWER} AND h.target NOT IN (?2, ?3) \
+             AND (h.answer = 'posting' OR ((NOT ?4 OR h.state = 'delivered' OR i.id IS NOT NULL) \
+                 AND {category})) \
+             ORDER BY created_ms, h.seq"
         ))?;
         stmt.query_map(
-            params![relay, inbox::LEAD, SUPERKIT_TARGET],
+            params![relay, inbox::LEAD, SUPERKIT_TARGET, admitted_only],
             handoff_from_row,
         )?
         .collect()
@@ -2977,6 +3034,38 @@ mod tests {
         assert_eq!(
             r(arrive("c", 12)).await.unwrap(),
             RelayDone::Arrived(Arrived::Handled)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lookup_recognizes_queued_and_handled_messages_with_a_lagging_cursor() {
+        let (store, _w, _dir) = open_temp("relay-admitted");
+        store.relay(arrive("c", 11)).await.unwrap();
+        store.relay(arrive("c", 12)).await.unwrap();
+        let admitted = || store.read(|q| q.admitted("discord", "c", "12", 12));
+        assert!(admitted().await.unwrap());
+        handoff(&store, "c", 12, "handed", None).await;
+        store
+            .relay(RelayWrite::Finish {
+                relay: "discord".into(),
+                room: "c".into(),
+                message: "12".into(),
+                state: Some("delivered".into()),
+            })
+            .await
+            .unwrap();
+        assert!(admitted().await.unwrap());
+        assert!(
+            !store
+                .read(|q| q.admitted("discord", "c", "13", 13))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .read(|q| q.admitted("discord", "d", "12", 12))
+                .await
+                .unwrap()
         );
     }
 

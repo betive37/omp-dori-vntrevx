@@ -5,7 +5,6 @@
 //! the managed Superkit package passed explicitly to hosted launches. Health fails, and session
 //! starts are refused, when the link is missing or does not hold this binary's bridge.
 
-#[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -14,18 +13,22 @@ use std::sync::LazyLock;
 const SOURCE: &str = include_str!("../../extension/cataly.ts");
 const WORKER_MEMORY: &str = include_str!("../../extension/worker-memory.ts");
 const WORKER_MEMORY_FILE: &str = "cataly-worker-memory-v1.ts";
-/// The version line of the source, filled in by [`file`] (IR req. 6).
-const VERSION_LINE: &str = "const VERSION = \"0.0.0-source\";";
 /// The link's file name in OMP's extension folder.
 pub(crate) const LINK_NAME: &str = "cataly.ts";
+
+fn unpack(data: &[u8], capacity: usize) -> String {
+    let mut source = String::with_capacity(capacity);
+    let mut decoder = flate2::bufread::DeflateDecoder::new(data);
+    assert!(decoder.read_to_string(&mut source).is_ok());
+    source
+}
 
 /// The extension file this binary installs: the source with the product version filled in.
 pub(crate) fn file() -> &'static str {
     static FILE: LazyLock<String> = LazyLock::new(|| {
-        SOURCE.replacen(
-            VERSION_LINE,
-            &format!("const VERSION = \"{}\";", crate::sys::release::VERSION),
-            1,
+        unpack(
+            include_bytes!(concat!(env!("OUT_DIR"), "/cataly.ts.deflate")),
+            SOURCE.len() + env!("CARGO_PKG_VERSION").len(),
         )
     });
     &FILE
@@ -40,10 +43,15 @@ pub(crate) fn worker_memory_module(root: &Path) -> PathBuf {
 pub(crate) fn prepare_worker_memory_module(
     root: &Path,
 ) -> Result<PathBuf, crate::sys::fs::FsError> {
+    static MODULE: LazyLock<String> = LazyLock::new(|| {
+        unpack(
+            include_bytes!(concat!(env!("OUT_DIR"), "/worker-memory.ts.deflate")),
+            WORKER_MEMORY.len(),
+        )
+    });
     let path = worker_memory_module(root);
-    if crate::sys::fs::read_private(&path, 64 * 1024)?.as_deref() != Some(WORKER_MEMORY.as_bytes())
-    {
-        crate::sys::fs::write_atomic(&path, WORKER_MEMORY.as_bytes())?;
+    if crate::sys::fs::read_private(&path, 64 * 1024)?.as_deref() != Some(MODULE.as_bytes()) {
+        crate::sys::fs::write_atomic(&path, MODULE.as_bytes())?;
     }
     Ok(path)
 }
@@ -268,12 +276,22 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_worker_module_is_replaced_by_the_exact_shipped_file() {
+        let root = scratch("worker-extension");
+        crate::sys::fs::write_atomic(&worker_memory_module(&root), b"old").unwrap();
+        let installed = prepare_worker_memory_module(&root).unwrap();
+        assert_eq!(std::fs::read(installed).unwrap(), WORKER_MEMORY.as_bytes());
+    }
+
+    #[test]
     fn shipped_bridge_keeps_its_source_budget_and_release_version() {
         assert!(code_lines(SOURCE) <= 600);
-        assert!(file().contains(&format!(
-            "const VERSION = \"{}\";",
-            env!("CARGO_PKG_VERSION")
-        )));
+        let version = format!("const VERSION = \"{}\";", env!("CARGO_PKG_VERSION"));
+        assert!(file().contains(&version));
+        assert_eq!(
+            file(),
+            SOURCE.replacen("const VERSION = \"0.0.0-source\";", &version, 1)
+        );
     }
 
     #[test]

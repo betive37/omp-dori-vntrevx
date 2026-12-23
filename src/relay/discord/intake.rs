@@ -35,6 +35,8 @@ use crate::store::relay::{Arrived, QueueRow, RelayDone, RelayWrite};
 use crate::sys::backoff::Backoff;
 use crate::sys::now_ms;
 
+mod adoption;
+
 /// The relay's store key.
 pub(crate) const NAME: &str = "discord";
 /// Catch-up pages of 100 messages read at most per room (DISC-IN req. 32).
@@ -269,8 +271,10 @@ struct Scope {
     missing: HashMap<Snowflake, Missing>,
     /// Followed thread -> its listed parent.
     threads: HashMap<Snowflake, Snowflake>,
-    /// Recent lookups of unknown channels: the parent when it is a thread under a listed channel.
+    /// Confirmed channel metadata only; the current watch is checked separately.
     lookups: VecDeque<(Snowflake, Option<Snowflake>)>,
+    /// Owner messages waiting for proof of their thread's parent, not yet admitted.
+    pending: adoption::Pending,
     /// The first active-thread listing of this run is done.
     listed_once: bool,
     /// Live passes must not overtake owner messages still undiscovered by REST.
@@ -283,8 +287,9 @@ struct Scope {
 struct PendingRoom {
     parent: Option<Snowflake>,
     revision: u64,
-    /// Until history recovers a rejected owner, newer live owners must not finish past it.
-    overflowed: bool,
+    /// Only a full queue defers live owners to REST. During overflow the queue can
+    /// drain strictly below this ID; zero means no prefix has been merged yet.
+    overflow_before: Option<i64>,
 }
 
 impl Scope {
@@ -295,21 +300,53 @@ impl Scope {
             .min_by_key(|(_, at)| *at)
     }
 
-    fn fence(&mut self, room: Snowflake, parent: Option<Snowflake>) {
+    fn next_revision(&mut self) -> u64 {
         self.revision = self.revision.wrapping_add(1);
+        self.revision
+    }
+
+    fn fence(&mut self, room: Snowflake, parent: Option<Snowflake>, overflow_before: Option<i64>) {
+        let revision = self.next_revision();
         self.catching_up.insert(
             room,
             PendingRoom {
                 parent,
-                revision: self.revision,
-                overflowed: true,
+                revision,
+                overflow_before,
             },
         );
     }
 
+    fn overflow(
+        &mut self,
+        room: Snowflake,
+        parent: Option<Snowflake>,
+        message: Snowflake,
+        live: bool,
+    ) {
+        // Ascending history merged everything before this rejection. A live event
+        // proves no such thing while a read is owed, even if it arrived later.
+        let before = if live && self.catching_up.contains_key(&room) {
+            0
+        } else {
+            message.seq()
+        };
+        self.fence(room, parent, Some(before));
+    }
+
+    /// A drain must not use a prefix merged after it took its queue snapshot:
+    /// that snapshot may still lack an older owner from the same room.
+    fn drain_before(&self, room: Snowflake, snapshot: u64) -> Option<i64> {
+        let history = self.catching_up.get(&room).map(|read| {
+            read.overflow_before
+                .filter(|_| read.revision <= snapshot)
+                .unwrap_or(0)
+        });
+        self.pending.drain_before(room, history, snapshot)
+    }
+
     fn fence_scope(&mut self) {
-        self.revision = self.revision.wrapping_add(1);
-        let revision = self.revision;
+        let revision = self.next_revision();
         for (room, parent) in self
             .listed
             .iter()
@@ -327,7 +364,7 @@ impl Scope {
                 .or_insert(PendingRoom {
                     parent,
                     revision,
-                    overflowed: false,
+                    overflow_before: None,
                 });
         }
     }
@@ -343,7 +380,7 @@ impl Scope {
             self.catching_up.entry(room).or_insert(PendingRoom {
                 parent,
                 revision: self.revision,
-                overflowed: false,
+                overflow_before: None,
             });
         }
         // A missing active-thread listing does not discard a pending read under a watched parent.
@@ -455,7 +492,10 @@ pub(crate) async fn run<T: Runtime>(
                 // This connection can outlive many unrelated config reloads.
                 drop(config);
                 match started {
-                    Ok(intake) => intake.serve(stop, rx).await,
+                    Ok(intake) => tokio::select! {
+                        stop = Arc::clone(&intake).serve(stop, rx) => stop,
+                        end = intake.resolve_threads() => match end {},
+                    },
                     Err(stop) => stop,
                 }
             }
@@ -491,8 +531,9 @@ pub(crate) struct Intake<T: Runtime> {
     scope: Mutex<Scope>,
     /// What the Gateway showed of live requests and threads, shared with the relay's lookup.
     threadless: Arc<Threadless>,
-    /// Serializes owner admission and clearing the durable catch-up flag.
+    /// Serializes owner admission, pending lookup commits and clearing the catch-up flag.
     admission: tokio::sync::Mutex<()>,
+    lookup_changed: Notify,
     pub(super) wake: Notify,
     started_ms: i64,
     /// When the current connection was established, for the catch-up latency.
@@ -631,6 +672,7 @@ impl<T: Runtime> Intake<T> {
             scope: Mutex::default(),
             threadless,
             admission: tokio::sync::Mutex::new(()),
+            lookup_changed: Notify::new(),
             wake: Notify::new(),
             started_ms: now_ms(),
             established: Mutex::new(None),
@@ -649,6 +691,7 @@ impl<T: Runtime> Intake<T> {
 
     async fn recover(self: &Arc<Self>, channels: &[Snowflake]) -> Result<(), Stop> {
         self.close_left_open().await;
+        self.restore_lookups().await?;
         let known: HashSet<String> = self
             .store
             .read(|r| r.positions(NAME))
@@ -663,15 +706,47 @@ impl<T: Runtime> Intake<T> {
         }
         self.publish_scope();
         // A queue left from before is drained after a full catch-up read (DISC-IN req. 28).
-        let waiting = self
-            .store
-            .read(|r| r.queue_waiting(NAME))
-            .await
-            .map_err(|e| Stop::Retry(e.to_string()))?;
-        if waiting {
+        if self.fence_queued(None).await? {
             self.flag(true).await;
         }
         Ok(())
+    }
+
+    /// Queued threads can be absent from the active listing. Check all available
+    /// parents at startup, then only a returning parent before publishing its watch.
+    async fn fence_queued(&self, returning: Option<Snowflake>) -> Result<bool, Stop> {
+        let follow = self.settings().follow_threads;
+        if returning.is_some() && !follow {
+            return Ok(false);
+        }
+        let waiting = self
+            .store
+            .read(|r| r.queued_rooms(NAME))
+            .await
+            .map_err(|e| Stop::Retry(e.to_string()))?;
+        if waiting.is_empty() || !follow {
+            return Ok(!waiting.is_empty());
+        }
+        let mut scope = self.scope();
+        let revision = scope.revision;
+        for (room, parent) in waiting {
+            let Some(parent) = parent.as_deref().and_then(Snowflake::parse) else {
+                continue;
+            };
+            let watched = match returning {
+                Some(channel) => channel == parent,
+                None => scope.listed.contains_key(&parent),
+            };
+            if watched {
+                let room = id(&room).map_err(Stop::Fatal)?;
+                scope.catching_up.entry(room).or_insert(PendingRoom {
+                    parent: Some(parent),
+                    revision,
+                    overflow_before: None,
+                });
+            }
+        }
+        Ok(true)
     }
 
     fn scope(&self) -> MutexGuard<'_, Scope> {
@@ -693,6 +768,7 @@ impl<T: Runtime> Intake<T> {
         };
         if let Err(e) = self.store.relay(write).await {
             log::warn("catch-up flag not recorded", &[("error", &e)]);
+            self.shared.set(|h| h.last_error = Some(e.to_string()));
             return false;
         }
         true
@@ -809,12 +885,15 @@ impl<T: Runtime> Intake<T> {
                 .map_err(Stop::Retry)?;
             }
         }
+        if retry.is_some() {
+            self.fence_queued(Some(channel)).await?;
+        }
         let mut scope = self.scope();
         scope.missing.remove(&channel);
         scope.listed.insert(channel, listed);
         // A live pass arriving between publication and flag(true) must not skip an older request.
         if !listed.forum() && (retry.is_some() || added_after.is_some()) {
-            scope.fence(channel, None);
+            scope.fence(channel, None, None);
         }
         scope.lookups.clear();
         Ok(true)
@@ -933,7 +1012,7 @@ impl<T: Runtime> Intake<T> {
         mut config: watch::Receiver<Arc<Config>>,
     ) -> Stop {
         let _cards = self.cards.running();
-        let _notices = self.pipeline.promise_notices();
+        let _notices = self.pipeline.core.start_notices();
         let mut presence = (self.settings().presence == crate::config::Presence::Auto)
             .then(|| Presence::new(self.lead.state(), config.borrow().hub.language));
         let gateway = Gateway {
@@ -1024,7 +1103,9 @@ impl<T: Runtime> Intake<T> {
     /// Whether the round should come back soon: queue, answers, typing or catch-up work is open.
     /// A turn past [`TYPING_MAX`] shows no typing, so it alone keeps no fast round.
     async fn busy(&self) -> bool {
+        let owed = !self.scope().catching_up.is_empty();
         self.typing_wait().is_some()
+            || owed
             || self
                 .store
                 .read(|r| {
@@ -1032,7 +1113,7 @@ impl<T: Runtime> Intake<T> {
                         || !r.answers_open(NAME)?.is_empty()
                         // A replay can leave the arrival queue before its final text
                         // or idle readback is visible. Keep polling those replies too.
-                        || !r.work_answers_open(NAME)?.is_empty()
+                        || !r.work_answers_open(NAME, true)?.is_empty()
                         || !r.controls_posting(NAME)?.is_empty()
                         || r.flag(NAME, "catch_up")?)
                 })
@@ -1069,21 +1150,27 @@ impl<T: Runtime> Intake<T> {
     /// The handling round: catch-up when owed, the queue, answers, questions, typing.
     async fn round(self: &Arc<Self>) -> Result<(), Stop> {
         self.retry_watch().await?;
-        if self
-            .store
-            .read(|r| r.flag(NAME, "catch_up"))
-            .await
-            .unwrap_or(false)
+        // A failed flag write must not strand a room's in-memory fence.
+        let owed = !self.scope().catching_up.is_empty();
+        if owed
+            || self
+                .store
+                .read(|r| r.flag(NAME, "catch_up"))
+                .await
+                .unwrap_or_else(|e| {
+                    log::warn("Discord catch-up flag not read", &[("error", &e)]);
+                    true
+                })
         {
             self.catch_up().await?;
         }
         if let Err(e) = self.drain().await {
             log::warn("Discord queue not drained", &[("error", &e)]);
         }
-        self.pipeline.lead_answers(&self.shared).await;
+        self.pipeline.core.lead_answers(&self.shared).await;
         let turn_over =
             !self.turn_running.load(Ordering::Acquire) && self.turn_ended.load(Ordering::Acquire);
-        if let Err(e) = self.pipeline.answers(turn_over).await {
+        if let Err(e) = self.pipeline.core.answers(turn_over).await {
             log::warn("Discord answers not posted", &[("error", &e)]);
         }
         self.sync_cards().await;
@@ -1155,7 +1242,7 @@ impl<T: Runtime> Intake<T> {
     }
 
     /// Lists active threads and follows those under listed channels (DISC-IN req. 8).
-    async fn refresh_threads(&self) -> Result<(), RestError> {
+    async fn refresh_threads(&self) -> Result<(), HistoryError> {
         if !self.settings().follow_threads {
             return Ok(());
         }
@@ -1204,10 +1291,14 @@ impl<T: Runtime> Intake<T> {
             return Ok(());
         }
         let first = !self.scope().listed_once;
-        let known: HashSet<String> = self.store.read(|r| r.positions(NAME)).await.map_or_else(
-            |_| HashSet::new(),
-            |p| p.into_iter().map(|p| p.room).collect(),
-        );
+        let known: HashSet<String> = self
+            .store
+            .read(|r| r.positions(NAME))
+            .await
+            .map_err(|e| HistoryError::Store(e.to_string()))?
+            .into_iter()
+            .map(|p| p.room)
+            .collect();
         let mut threads = HashMap::with_capacity(found.len());
         for (thread, parent) in found {
             let since = {
@@ -1218,7 +1309,7 @@ impl<T: Runtime> Intake<T> {
                 scope.listed.get(&parent).and_then(|p| p.added_after)
             };
             let room = thread.to_string();
-            if !known.contains(&room) {
+            if !known.contains(&room) && !self.scope().pending.contains(thread) {
                 let position = if let Some(after) = since {
                     thread.seq().max(after)
                 } else if first {
@@ -1226,19 +1317,22 @@ impl<T: Runtime> Intake<T> {
                         Ok(newest) => newest,
                         // An archived or deleted sibling must not wedge every room's catch-up.
                         Err(e) if matches!(e.status, Some(403 | 404)) => continue,
-                        Err(e) => return Err(e),
+                        Err(e) => return Err(e.into()),
                     }
                 } else {
                     thread.seq().max(Snowflake::at_ms(self.started_ms))
                 };
-                let _ = self
-                    .write(RelayWrite::Baseline {
+                // The first owner event can arrive while the newest-message read runs.
+                if !self.scope().pending.contains(thread) {
+                    self.write(RelayWrite::Baseline {
                         relay: NAME.into(),
                         room,
                         position,
                         parent: Some(parent.to_string()),
                     })
-                    .await;
+                    .await
+                    .map_err(HistoryError::Store)?;
+                }
             }
             threads.insert(thread, parent);
         }
@@ -1265,10 +1359,11 @@ impl<T: Runtime> Intake<T> {
         let result = async {
             self.refresh_threads().await?;
             let rooms = self.scope().pending_rooms();
+            let mut failed = None;
             for (room, pending) in rooms {
-                match self.read_room(room, pending.parent).await {
+                match self.read_room(room, pending.parent, None).await {
                     Ok(true) => self.scope().finish_read(room, pending.revision),
-                    Ok(false) => {} // Full: keep its fence and continue with the other rooms.
+                    Ok(false) => {} // Keep its fence and continue with the other rooms.
                     Err(HistoryError::Rest(e)) if matches!(e.status, Some(403 | 404)) => {
                         // An unreadable room leaves scope; it no longer owes a history read.
                         if pending.parent.is_some() {
@@ -1278,8 +1373,15 @@ impl<T: Runtime> Intake<T> {
                         }
                         self.scope().catching_up.remove(&room);
                     }
+                    Err(HistoryError::Rest(e)) if e.status != Some(401) => {
+                        // A room in backoff cannot prevent the other rooms from draining.
+                        failed = Some(e);
+                    }
                     Err(e) => return Err(e),
                 }
+            }
+            if let Some(e) = failed {
+                return Err(HistoryError::Rest(e));
             }
             Ok::<bool, HistoryError>(self.flag(false).await)
         }
@@ -1335,30 +1437,46 @@ impl<T: Runtime> Intake<T> {
             .set(|h| h.last_error = Some(format!("catch-up read: {error}")));
     }
 
-    /// Reads one room forward; false means admission stopped before its history was consumed.
+    /// A pending lookup owns the prefix strictly before its message. The ordinary
+    /// catch-up read resumes after adoption, with the original already in the queue.
     async fn read_room(
         &self,
         room: Snowflake,
         parent: Option<Snowflake>,
+        until: Option<Snowflake>,
     ) -> Result<bool, HistoryError> {
-        let positions = self
+        if self.scope().pending.first(room) != until {
+            return Ok(false);
+        }
+        let pos = self
             .store
-            .read(|r| r.positions(NAME))
+            .read(move |r| r.position(NAME, &room.to_string()))
             .await
-            .unwrap_or_default();
-        let Some(pos) = positions.iter().find(|p| p.room == room.to_string()) else {
+            .map_err(|e| HistoryError::Store(e.to_string()))?;
+        let Some(pos) = pos else {
+            // An unknown thread has no saved interval. The lookup establishes its
+            // own baseline below the live message, never at the newest REST copy.
+            if until.is_some() {
+                return Ok(true);
+            }
             let position = self.newest(room).await?;
-            let _ = self
-                .write(RelayWrite::Baseline {
-                    relay: NAME.into(),
-                    room: room.to_string(),
-                    position,
-                    parent: parent.map(|p| p.to_string()),
-                })
-                .await;
+            if self.scope().pending.contains(room) {
+                return Ok(false);
+            }
+            self.write(RelayWrite::Baseline {
+                relay: NAME.into(),
+                room: room.to_string(),
+                position,
+                parent: parent.map(|p| p.to_string()),
+            })
+            .await
+            .map_err(HistoryError::Store)?;
             return Ok(true);
         };
         if pos.held.is_some() {
+            return Ok(until.is_none());
+        }
+        if until.is_some_and(|id| pos.position >= id.seq() - 1) {
             return Ok(true);
         }
         // A thread can have a saved cursor from before its parent was deliberately unwatched.
@@ -1376,7 +1494,7 @@ impl<T: Runtime> Intake<T> {
             .map_err(HistoryError::Store)?;
         }
         let mut gathered: Vec<Value> = Vec::new();
-        let mut before: Option<Snowflake> = None;
+        let mut before = until;
         let mut pages = 0;
         loop {
             let page = self.rest.messages(room, before, 100).await?;
@@ -1403,20 +1521,23 @@ impl<T: Runtime> Intake<T> {
             }
             if pages >= PAGES_MAX {
                 let reason = "over 10 000 unread messages; the owner may rebaseline it".to_string();
-                let _ = self
-                    .write(RelayWrite::Hold {
-                        relay: NAME.into(),
-                        room: room.to_string(),
-                        reason: reason.clone(),
-                    })
-                    .await;
+                self.write(RelayWrite::Hold {
+                    relay: NAME.into(),
+                    room: room.to_string(),
+                    reason: reason.clone(),
+                })
+                .await
+                .map_err(HistoryError::Store)?;
                 self.alert_held(room, &reason);
-                return Ok(true);
+                return Ok(until.is_none());
             }
             before = oldest;
         }
         gathered.reverse();
         for m in gathered {
+            if self.scope().pending.first(room) != until {
+                return Ok(false);
+            }
             if !self.take(&m, room, parent, None).await {
                 return Ok(false);
             }
@@ -1463,27 +1584,19 @@ impl<T: Runtime> Intake<T> {
         self.alert_held(channel, &reason);
     }
 
-    /// Queues an owner message or passes anything else (DISC-IN req. 12-14, 22, 24). `read_at` is a
-    /// live message's frame read time, `None` for one found by a catch-up read. A queued message
-    /// wakes the round from the pipeline ([`Core::arrive`](crate::relay::pipeline::Core::arrive)).
-    /// False stops history on an owner message that could not be queued; later passes must not
-    /// overtake it.
-    async fn take(
+    fn message_gate(
         &self,
         raw: &Value,
         room: Snowflake,
         parent: Option<Snowflake>,
-        read_at: Option<Instant>,
-    ) -> bool {
-        let Some((message, _)) = types::ids(raw) else {
-            return true;
-        };
-        let mut gate = types::gate(raw, &self.owners);
+        live: bool,
+    ) -> Gate {
+        let gate = types::gate(raw, &self.owners);
         // Voice follows `owner` alone: its route binds one user.
         if gate == Gate::Owner
             && let Some(tap) = &self.tap.0
             && types::gate(raw, &[self.owner]) == Gate::Owner
-            && let Some(mut command) = types::voice_command(raw, self.owner, read_at.is_some())
+            && let Some(mut command) = types::voice_command(raw, self.owner, live)
         {
             let retired = self
                 .tap_retired
@@ -1503,10 +1616,28 @@ impl<T: Runtime> Intake<T> {
                 command.action = None;
             }
             if (tap.command)(command) {
-                gate = Gate::Pass;
+                return Gate::Pass;
             }
         }
-        match gate {
+        gate
+    }
+
+    /// Queues an owner message or passes anything else (DISC-IN req. 12-14, 22, 24). `read_at` is a
+    /// live message's frame read time, `None` for one found by a catch-up read. A queued message
+    /// wakes the round from the pipeline ([`Core::arrive`](crate::relay::pipeline::Core::arrive)).
+    /// False stops history on an owner message that could not be queued; later passes must not
+    /// overtake it.
+    async fn take(
+        &self,
+        raw: &Value,
+        room: Snowflake,
+        parent: Option<Snowflake>,
+        read_at: Option<Instant>,
+    ) -> bool {
+        let Some((message, _)) = types::ids(raw) else {
+            return true;
+        };
+        match self.message_gate(raw, room, parent, read_at.is_some()) {
             Gate::Pass => {
                 if read_at.is_some() && self.scope().catching_up.contains_key(&room) {
                     return true;
@@ -1519,31 +1650,39 @@ impl<T: Runtime> Intake<T> {
                 if read_at.is_some() {
                     // Live, and nothing waits on it: the position is queued in order behind the
                     // writes before it, and the Gateway's read loop does not wait for its commit.
-                    let _ = self.store.relay_queued(pass).await;
-                } else {
-                    let _ = self.write(pass).await;
+                    if let Err(e) = self.store.relay_queued(pass).await {
+                        log::warn("Discord pass not queued", &[("error", &e)]);
+                    }
+                } else if let Err(e) = self.write(pass).await {
+                    log::warn("Discord position not saved", &[("error", &e)]);
+                    return false;
                 }
             }
             Gate::NoContent => {
                 let reason = "an owner message arrived without text: enable Message Content Intent"
                     .to_string();
-                let _ = self
+                if let Err(e) = self
                     .write(RelayWrite::Hold {
                         relay: NAME.into(),
                         room: room.to_string(),
                         reason: reason.clone(),
                     })
-                    .await;
+                    .await
+                {
+                    log::warn("Discord hold not saved", &[("error", &e)]);
+                    return false;
+                }
                 self.alert_held(room, &reason);
             }
             Gate::Owner => {
                 let admission = self.admission.lock().await;
                 if read_at.is_some() {
                     let mut scope = self.scope();
-                    if scope.catching_up.get(&room).is_some_and(|p| p.overflowed) {
+                    let overflow = scope.catching_up.get(&room).and_then(|p| p.overflow_before);
+                    if let Some(before) = overflow {
                         // Leave this owner to history, even after capacity returns. Renew the
                         // fence because an in-flight history snapshot may not include it yet.
-                        scope.fence(room, parent);
+                        scope.fence(room, parent, Some(before.min(message.seq())));
                         return false;
                     }
                 }
@@ -1562,7 +1701,8 @@ impl<T: Runtime> Intake<T> {
                 {
                     Ok(Arrived::Full) => {
                         // Renew even an existing fence: an in-progress read cannot finish it.
-                        self.scope().fence(room, parent);
+                        self.scope()
+                            .overflow(room, parent, message, read_at.is_some());
                         return false;
                     }
                     Err(e) => {
@@ -1584,14 +1724,24 @@ impl<T: Runtime> Intake<T> {
         let Some((message, channel)) = types::ids(&raw) else {
             return;
         };
-        let room = self.scope().room(channel);
+        let room = {
+            let scope = self.scope();
+            if scope.pending.contains(channel) {
+                InScope::No
+            } else {
+                scope.room(channel)
+            }
+        };
         let parent = match room {
             InScope::Listed => None,
             InScope::Thread(parent) => Some(parent),
-            InScope::No => match self.adopt(channel, &raw).await {
-                Some(parent) => Some(parent),
-                None => return,
-            },
+            InScope::No => {
+                if self.settings().follow_threads && types::gate(&raw, &self.owners) == Gate::Owner
+                {
+                    self.defer_lookup(channel, message, &raw).await;
+                }
+                return;
+            }
         };
         // Its own MESSAGE_CREATE: any thread started from it is shown from here on.
         if parent.is_none() && types::gate(&raw, &self.owners) == Gate::Owner {
@@ -1599,55 +1749,6 @@ impl<T: Runtime> Intake<T> {
         }
         self.take(&raw, channel, parent, Some(read_at)).await;
         self.shared.set(|h| h.last_event_ms = Some(now_ms()));
-    }
-
-    /// An owner message from an unknown channel: one bounded lookup; a thread under a listed parent
-    /// is adopted (DISC-IN req. 10). Results are cached for 256 channels.
-    async fn adopt(&self, channel: Snowflake, raw: &Value) -> Option<Snowflake> {
-        if !self.settings().follow_threads || types::gate(raw, &self.owners) != Gate::Owner {
-            return None;
-        }
-        let cached = {
-            let mut scope = self.scope();
-            let hit = scope.lookups.iter().position(|(c, _)| *c == channel);
-            hit.and_then(|i| scope.lookups.remove(i))
-                .inspect(|e| scope.lookups.push_back(*e))
-        };
-        let parent = if let Some((_, parent)) = cached {
-            parent
-        } else {
-            let parent = match tokio::time::timeout(LOOKUP_TIMEOUT, self.rest.channel(channel))
-                .await
-            {
-                Ok(Ok(info)) => {
-                    let thread = matches!(info.get("type").and_then(Value::as_u64), Some(10..=12));
-                    str_field(&info, "parent_id")
-                        .and_then(Snowflake::parse)
-                        .filter(|p| thread && self.scope().listed.contains_key(p))
-                }
-                Ok(Err(e)) if e.closed() => None,
-                // A timeout or transient failure says nothing about the channel's parent.
-                _ => return None,
-            };
-            let mut scope = self.scope();
-            if scope.lookups.len() >= LOOKUPS_MAX {
-                scope.lookups.pop_front();
-            }
-            scope.lookups.push_back((channel, parent));
-            parent
-        }?;
-        let mark = channel.seq().max(Snowflake::at_ms(self.started_ms));
-        let message = types::ids(raw).map_or(i64::MAX, |(m, _)| m.seq());
-        let _ = self
-            .write(RelayWrite::Baseline {
-                relay: NAME.into(),
-                room: channel.to_string(),
-                position: mark.min(message - 1),
-                parent: Some(parent.to_string()),
-            })
-            .await;
-        self.scope().threads.insert(channel, parent);
-        Some(parent)
     }
 
     /// Thread changes (DISC-IN req. 9): a new thread under a listed parent is followed from its
@@ -1669,30 +1770,48 @@ impl<T: Runtime> Intake<T> {
             self.scope().threads.remove(&thread);
             return;
         }
-        let Some(parent) = parent.filter(|p| self.scope().listed.contains_key(p)) else {
+        let Some(parent) = parent else {
             return;
         };
-        if self.scope().threads.insert(thread, parent).is_none() {
-            let _ = self
+        let fresh = {
+            let mut scope = self.scope();
+            if !scope.listed.contains_key(&parent) {
+                return;
+            }
+            let fresh = scope.threads.insert(thread, parent).is_none();
+            if scope.pending.discovered(thread) {
+                self.lookup_changed.notify_one();
+                return;
+            }
+            fresh
+        };
+        if fresh
+            && let Err(e) = self
                 .write(RelayWrite::Baseline {
                     relay: NAME.into(),
                     room: thread.to_string(),
                     position: thread.seq().max(Snowflake::at_ms(self.started_ms)),
                     parent: Some(parent.to_string()),
                 })
-                .await;
+                .await
+        {
+            log::warn("Discord thread baseline not saved", &[("error", &e)]);
+            self.shared.set(|h| h.last_error = Some(e));
+            self.flag(true).await;
+            self.wake.notify_one();
         }
     }
 
     /// Hands queued messages on, lowest first per room (DISC-IN req. 26-27, 40, 43, 49).
     async fn drain(self: &Arc<Self>) -> Result<(), String> {
+        let snapshot = self.scope().revision;
         let me = Arc::clone(self);
         self.pipeline
             .core
             .drain(move |row| {
                 let me = Arc::clone(&me);
                 async move {
-                    match me.queue_scope(&row) {
+                    match me.queue_scope(&row, snapshot) {
                         QueueScope::Listed => me.handle(&row).await,
                         QueueScope::Waiting => Ok(Step::Deferred),
                         QueueScope::Removed => {
@@ -1712,7 +1831,7 @@ impl<T: Runtime> Intake<T> {
     /// Whether the row's channel, or a thread's parent, is listed on this connection and watched by
     /// the config in force. A channel the owner dropped is out once that config is applied, when
     /// the picker reports the change, not only once [`Self::rewatch`] has followed it.
-    fn queue_scope(&self, row: &QueueRow) -> QueueScope {
+    fn queue_scope(&self, row: &QueueRow, snapshot: u64) -> QueueScope {
         let config = self.jobs.ctx().config.borrow();
         let scope = self.scope();
         let mut state = QueueScope::Removed;
@@ -1723,6 +1842,12 @@ impl<T: Runtime> Intake<T> {
         {
             if config.discord.channels.contains(&id) {
                 if scope.listed.contains_key(&id) {
+                    if let Some(room) = Snowflake::parse(&row.room)
+                        && let Some(before) = scope.drain_before(room, snapshot)
+                        && row.seq >= before
+                    {
+                        return QueueScope::Waiting;
+                    }
                     return QueueScope::Listed;
                 }
                 state = QueueScope::Waiting;
@@ -1858,7 +1983,7 @@ impl<T: Runtime> Intake<T> {
     }
 
     async fn handle(self: &Arc<Self>, row: &QueueRow) -> Result<Step, String> {
-        let (inbound, read_at) = match self.pipeline.prepare_inbound(row).await? {
+        let (inbound, read_at) = match self.pipeline.core.prepare_inbound(row).await? {
             std::ops::ControlFlow::Break(step) => return Ok(step),
             std::ops::ControlFlow::Continue(ready) => ready,
         };

@@ -1,6 +1,204 @@
 use super::recovery::db;
 use super::*;
 
+#[test]
+fn work_open_advertises_model_as_optional_only_with_a_work_default() {
+    for configured in [false, true] {
+        let (mut hub, work) = lane_hub("");
+        let config = std::fs::read_to_string(hub.config_path()).unwrap();
+        let config = config
+            .lines()
+            .filter(|line| configured || !line.starts_with("model ="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        hub.write_config(&format!(
+            "{config}\n[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
+            work.display()
+        ));
+        start(&mut hub);
+        let (mut bridge, meta) = lead_bridge(&hub);
+        let tool = &meta["hello"]["tools"][0];
+        let description = tool["description"].as_str().unwrap();
+        let open = description
+            .split_once("work.open (")
+            .unwrap()
+            .1
+            .split_once("work.status (")
+            .unwrap()
+            .0;
+        assert!(open.contains("model"));
+        assert_eq!(open.contains("model?"), configured, "{open}");
+        assert!(
+            !tool["parameters"]["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("model"))
+        );
+        let input = json!({
+            "op": "work.open", "key": "work-model", "title": "Check the model",
+            "request": "Read the work", "checks": [{"kind":"command","argv":["true"]}]
+        });
+        let (text, error) = lead_tool(&mut bridge, &meta["session"], "open", input);
+        if configured {
+            assert!(!error && text.contains("started"), "{text}");
+        } else {
+            assert!(error && text.contains("no model"), "{text}");
+            assert_eq!(record(&hub, "work-model"), Value::Null);
+        }
+        hub.stop();
+    }
+}
+
+/// Pause the first open after admission but before a session or even a lane row exists.
+#[test]
+fn a_pending_thread_open_owns_the_last_slot_against_open_and_reopen() {
+    let (fake, mut hub, work) =
+        discord_lane_hub_with(|_| "answers = 'tool'\n[sessions]\ncap = 2\n".into());
+    let (mut bridge, meta) = lead_bridge(&hub);
+    open(&hub, "parked", &json!({}));
+    lane(&hub, "stop", &json!({"key":"parked"})).unwrap();
+
+    let first = 800_000_000_000_000_401u64;
+    let second = first + 1;
+    for id in [first, second] {
+        fake.say(FakeDiscord::message(CH, id, OWNER, "Start this work"));
+    }
+    let route = format!("/channels/{CH}/messages/{first}/threads");
+    let held = fake.hold("POST", &route);
+    let opening = bridge.send(
+        "bridge.tool",
+        json!({
+            "call":"first", "session":meta["session"], "tool":"cataly_lead",
+            "input":open_from(CH, first, &work)
+        }),
+    );
+    fake.wait(WAIT, |f| {
+        (!f.calls("POST", &route).is_empty()).then_some(())
+    });
+    let mut contender = open_from(CH, second, &work);
+    contender["key"] = json!("work-2");
+    let refused = lane(&hub, "open", &contender).unwrap_err();
+    assert!(refused.contains("session cap of 2"), "{refused}");
+    assert!(
+        fake.calls("POST", &format!("/channels/{CH}/messages/{second}/threads"))
+            .is_empty()
+    );
+    let reopen = lane(&hub, "reopen", &json!({"key":"parked"})).unwrap();
+    assert!(
+        reopen.as_str().unwrap().contains("session cap of 2"),
+        "{reopen}"
+    );
+    assert_eq!(reopen_count(&hub, "parked"), 0);
+    drop(held);
+    let answer = bridge.reply(opening);
+    assert_eq!(answer["error"], false, "{answer}");
+    assert_eq!(record(&hub, "work-1")["live"], true);
+    // A thread used only for routing a caller-written brief is not a verified request.
+    assert!(stored_record(&hub, "work-1")["origin"].is_null());
+    assert_eq!(lane(&hub, "admission", &json!({})).unwrap()["admit"], false);
+    lane(&hub, "stop", &json!({"key":"work-1"})).unwrap();
+
+    // A refusal during preparation must give the slot back without waiting for a session.
+    let mut bad = contender.clone();
+    bad["thread_from"] = json!("missing-message");
+    let refused = lane(&hub, "open", &bad).unwrap_err();
+    assert!(refused.contains("thread_from"), "{refused}");
+    assert_eq!(
+        lane(&hub, "open", &contender).unwrap()["outcome"],
+        "started"
+    );
+    hub.stop();
+}
+
+#[test]
+fn concurrent_work_opens_share_only_the_first_creation_per_source() {
+    let (fake, mut hub, work) =
+        discord_lane_hub_with(|_| "answers = 'tool'\n[sessions]\ncap = 9\n".into());
+    let (mut bridge, meta) = lead_bridge(&hub);
+    let file = hub.json(&["chat", "status", "--json"])["session"]["session_file"].clone();
+    let sources = [800_000_000_000_000_301u64, 800_000_000_000_000_302];
+    for source in sources {
+        let words = format!("Start four tasks for {source}");
+        fake.say(FakeDiscord::message(CH, source, OWNER, &words));
+        hub.until(WAIT, || holds(&file, &words).then_some(()));
+    }
+
+    let routes = sources.map(|id| format!("/channels/{CH}/messages/{id}/threads"));
+    let held = routes.each_ref().map(|route| fake.hold("POST", route));
+    let mut calls = std::collections::HashMap::new();
+    for source in sources {
+        for n in 0..4 {
+            let key = format!("task-{source}-{n}");
+            let id = bridge.send(
+                "bridge.tool",
+                json!({
+                    "call": key, "session": meta["session"], "tool": "cataly_lead",
+                    "input": {
+                        "op": "work.open", "key": key, "title": key, "cwd": work,
+                        "thread_from": format!("discord:{CH}/{source}"),
+                        "checks": [{"kind":"command","argv":["true"]}]
+                    }
+                }),
+            );
+            calls.insert(id, (key, source));
+        }
+    }
+    // Both messages can reach Discord before either creation is acknowledged.
+    fake.wait(WAIT, |f| {
+        routes
+            .iter()
+            .all(|route| !f.calls("POST", route).is_empty())
+            .then_some(())
+    });
+    drop(held);
+
+    // The bridge answers in completion order; Bridge::reply would discard other calls.
+    let mut threads = std::collections::HashSet::new();
+    let deadline = Instant::now() + support::patience(WAIT);
+    while !calls.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "missing work.open replies: {calls:?}"
+        );
+        let mut line = String::new();
+        bridge.reader.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        let id = reply["id"].as_u64().unwrap();
+        if id == 0 {
+            continue;
+        }
+        let (key, source) = calls.remove(&id).unwrap();
+        let answer = &reply["ok"];
+        assert!(
+            answer["error"] == false && answer["text"].as_str().unwrap().contains("started"),
+            "{reply}"
+        );
+        let row = stored_record(&hub, &key);
+        assert_eq!(row["origin"], format!("discord:{CH}/{source}"), "{key}");
+        let thread = row["thread"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("discord:")
+            .unwrap();
+        assert!(threads.insert(thread.to_owned()), "{key} reused {thread}");
+        if thread != source.to_string() {
+            assert_eq!(
+                fake.bot_messages(thread)[0]["content"],
+                format!("https://discord.com/channels/{GUILD}/{CH}/{source}")
+            );
+        }
+    }
+    for (source, route) in sources.into_iter().zip(routes) {
+        assert!(threads.contains(&source.to_string()));
+        assert_eq!(fake.calls("POST", &route).len(), 1);
+    }
+    assert_eq!(
+        fake.calls("POST", &format!("/channels/{CH}/threads")).len(),
+        6
+    );
+    hub.stop();
+}
+
 fn reopen_in_background(hub: &TestHub, key: &str, note: &str) -> UnixStream {
     let mut stream = UnixStream::connect(hub.socket()).unwrap();
     stream.set_write_timeout(Some(WAIT)).unwrap();
@@ -33,7 +231,7 @@ fn prompt_count(hub: &TestHub, note: &str) -> usize {
 
 #[test]
 fn interrupted_reopen_finishes_one_run_goal_and_note_on_the_same_episode() {
-    let (mut hub, _) = lane_hub("");
+    let (mut hub, _) = lane_hub("[sessions]\ncap = 1\n");
     start(&mut hub);
     open(&hub, "reopen-stop", &json!({}));
     lane(&hub, "stop", &json!({"key":"reopen-stop","reason":"later"})).unwrap();
@@ -43,6 +241,7 @@ fn interrupted_reopen_finishes_one_run_goal_and_note_on_the_same_episode() {
     hub.until(WAIT, || {
         data(&hub).join("resume-started").exists().then_some(())
     });
+    assert_eq!(lane(&hub, "admission", &json!({})).unwrap()["admit"], false);
     let episode: i64 = db(&hub)
         .query_row(
             "SELECT started_ms FROM startup_episodes WHERE target='lane:reopen-stop'",

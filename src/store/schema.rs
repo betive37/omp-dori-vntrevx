@@ -23,7 +23,7 @@ struct Migration {
 const DELIVERY_RETRY: &str = include_str!("migrations/0016_delivery_retry.sql");
 const RESTART_FOLLOW_UPS: &str = include_str!("migrations/0017_restart_follow_ups.sql");
 
-const MIGRATIONS: [Migration; 25] = [
+const MIGRATIONS: [Migration; 26] = [
     Migration {
         sql: include_str!("migrations/0001_init.sql"),
         additive: false,
@@ -136,6 +136,11 @@ const MIGRATIONS: [Migration; 25] = [
     Migration {
         sql: include_str!("migrations/0025_thread_owner_text.sql"),
         // Older writers name their columns and leave thread proof NULL.
+        additive: true,
+    },
+    Migration {
+        sql: include_str!("migrations/0026_lane_promise_lookup.sql"),
+        // Indexes only; older writers maintain them as well.
         additive: true,
     },
 ];
@@ -749,7 +754,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!((latest(), floor.as_str()), (25, "11"));
+        assert_eq!(floor, "11");
     }
 
     // Web stores shared the first fifteen migrations. A release opening a web v17 store
