@@ -47,6 +47,8 @@ jobs. Run `cataly config reload` to recheck immediately, even if the file did no
 Continuously watched channels keep their queued messages and read positions. When you add a
 channel, catch-up includes messages in its active threads from the change onward, not requests
 sent while you had deliberately stopped watching it.
+If Discord temporarily cannot list active threads, Cataly retries automatically. Known
+rooms can catch up in the meantime, in message order within each room.
 When a reply seems late, `cataly status` distinguishes a queued message, confirmation from
 OMP, a running turn or tool, and a post awaiting delivery. A long turn is not by itself a
 reason to resend the message.
@@ -1161,7 +1163,9 @@ does not publish details withheld at submission. Successful proof
 closes the work session without an objection period. Failed proof returns to the same session; on an owner
 check, only you can finish or send the work back. **Continue** returns the submission without
 confirming it or specifying a change. The work session is told to wait for your instructions
-before doing more work or submitting again. Closing still protects unsent work and messages.
+before doing more work or submitting again. A look-only session can finish even if the
+folder has uncommitted changes or unpushed commits. Its declared checks still apply.
+Closing still protects unsent work and undelivered messages.
 
 No longer used: `[work] objection`, `post_kinds` and `post_raw`. `cataly config check` warns
 once for each; the hub ignores their values. A 0.2.10 file with `post_kinds = []` or

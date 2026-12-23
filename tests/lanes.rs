@@ -1662,6 +1662,75 @@ fn quiet_proof_reports_a_return_before_close_to_cataly() {
     hub.stop();
 }
 
+#[test]
+fn look_only_submission_keeps_dirty_files_that_block_a_writer() {
+    let (mut hub, work) = lane_hub("");
+    let repo = pushed_repo(&work);
+    let file = repo.join("a.txt");
+    std::fs::write(&file, "unfinished draft").unwrap();
+    start(&mut hub);
+
+    open(&hub, "writer", &json!({"cwd": repo}));
+    let why = lane(&hub, "close", &json!({"key": "writer"})).unwrap_err();
+    assert!(why.contains("unsent work"), "{why}");
+
+    open(&hub, "review", &json!({"cwd": repo, "look_only": true}));
+    lane(&hub, "submit", &json!({"key": "review"})).unwrap();
+    let closed = hub.until(WAIT, || {
+        let r = record(&hub, "review");
+        (r["state"] == "closed").then_some(r)
+    });
+    assert_eq!(closed["outcome"], "completed");
+    assert!(closed["receipt"].to_string().contains("pass command true"));
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "unfinished draft");
+    hub.stop();
+}
+
+#[test]
+fn look_only_close_requires_declared_checks_not_a_push() {
+    let (_fake, mut hub, work) = discord_lane_hub();
+    let repo = pushed_repo(&work);
+    let file = repo.join("a.txt");
+    std::fs::write(&file, "local change").unwrap();
+    open(
+        &hub,
+        "guarded",
+        &json!({
+            "cwd": repo, "look_only": true,
+            "checks": [
+                {"kind": "command", "argv": ["git", "diff", "--quiet"]},
+                {"kind": "owner", "text": "Approve the review"}
+            ]
+        }),
+    );
+    let close = || lane(&hub, "close", &json!({"key": "guarded"})).unwrap_err();
+    let why = close();
+    assert!(
+        why.contains("fail command git") && !why.contains("unsent work"),
+        "{why}"
+    );
+
+    git(&repo, &["commit", "-qam", "local"]);
+    let why = close();
+    assert!(why.contains("the owner confirms this work"), "{why}");
+
+    open(&hub, "review", &json!({"cwd": repo, "look_only": true}));
+    let (mut bridge, meta) = lead_bridge(&hub);
+    let (why, error) = lead_tool(
+        &mut bridge,
+        &meta["session"],
+        "close-review",
+        json!({"op": "lane.close", "key": "review"}),
+    );
+    assert!(!error, "{why}");
+    assert_eq!(record(&hub, "review")["outcome"], "completed");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "local change");
+    open(&hub, "writer", &json!({"cwd": repo}));
+    let why = lane(&hub, "close", &json!({"key": "writer"})).unwrap_err();
+    assert!(why.contains("commits on no remote"), "{why}");
+    hub.stop();
+}
+
 /// Failed proof and unsent work go back to the session; passing proof closes automatically.
 /// A crash after the close intent resumes the close from its step.
 #[test]
@@ -6223,6 +6292,35 @@ fn resume_timeout_keeps_ignored_worktree() {
 #[test]
 fn reopen_timeout_keeps_identity_and_worktree() {
     resume_preserves_work("ignored", true);
+}
+
+/// Passing a review is not permission to delete changes in the review's own checkout.
+#[test]
+fn look_only_close_keeps_a_dirty_owned_worktree() {
+    let (mut hub, work) = lane_hub("");
+    let repo = pushed_repo(&work);
+    let tree = work.join("review-tree");
+    start(&mut hub);
+    open(
+        &hub,
+        "review",
+        &json!({
+            "cwd": repo, "look_only": true,
+            "worktree": {"path": tree, "branch": "review", "base": "HEAD"}
+        }),
+    );
+    std::fs::write(tree.join("a.txt"), "uncommitted work").unwrap();
+    lane(&hub, "close", &json!({"key":"review", "note":"reviewed"})).unwrap();
+
+    let rec = record(&hub, "review");
+    assert_eq!(rec["state"], "closed", "{rec}");
+    assert_eq!(rec["worktrees"], json!([tree]));
+    assert!(rec["receipt"].to_string().contains("kept"), "{rec}");
+    assert_eq!(
+        std::fs::read_to_string(tree.join("a.txt")).unwrap(),
+        "uncommitted work"
+    );
+    hub.stop();
 }
 
 #[test]

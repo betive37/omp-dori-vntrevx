@@ -745,6 +745,93 @@ fn a_new_watch_catches_up_its_active_threads_from_the_reload() {
     assert!(hub.stop().success());
 }
 
+/// A guild listing outage must not block a known room, release a thread ahead of
+/// its own history, or lose a new thread visible only to the eventual listing.
+#[test]
+fn a_failed_active_thread_listing_recovers_known_rooms_independently() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    hub.tool_answers();
+    fake.thread(THIRD, CH);
+    hub.start();
+    let panel = ready(&hub, &fake);
+
+    let listing = format!("/guilds/{GUILD}/threads/active");
+    let history = format!("/channels/{CH}/messages");
+    let blocked = format!("/channels/{THIRD}/messages");
+    let listings = fake.calls("GET", &listing).len();
+    let reads = fake.calls("GET", &history).len();
+    fake.fail_reads(&listing, 503);
+    fake.fail_reads(&blocked, 503);
+    let release = fake.hold("GET", &listing);
+    let missed = fresh(1);
+    let live = missed + 1;
+    let older = missed + 2;
+    let held = missed + 3;
+    let unseen = missed + 4;
+    fake.put(FakeDiscord::message(CH, missed, OWNER, "missed in channel"));
+    fake.put(FakeDiscord::message(
+        THIRD,
+        older,
+        OWNER,
+        "missed in thread",
+    ));
+    fake.thread(NEW, CH);
+    fake.put(FakeDiscord::message(NEW, unseen, OWNER, "discovery only"));
+
+    fake.gw(Gw::Op7);
+    fake.wait(WAIT, |f| {
+        (f.calls("GET", &listing).len() > listings).then_some(())
+    });
+    // Queue the originals before either history read; REST has no copy of them.
+    for (room, id) in [(CH, live), (THIRD, held)] {
+        fake.gw(Gw::Dispatch(
+            "MESSAGE_CREATE",
+            FakeDiscord::message(room, id, OWNER, "live on resume"),
+        ));
+    }
+    assert_eq!(press(&fake, OWNER, &panel)["type"], 4);
+    release.send(()).unwrap();
+
+    let prompts = hub.root.join("bin/omp-data/prompts");
+    let through = |id| {
+        let marker = format!("/{id}]");
+        hub.until(WAIT, || {
+            let text = std::fs::read_to_string(&prompts).ok()?;
+            text.contains(&marker).then_some(text)
+        })
+    };
+    let first = through(live);
+    assert!(!first.contains(&format!("/{held}]")), "{first}");
+    fake.allow_reads(&blocked);
+    // The thread needs another pass. The completed channel does not.
+    let second = through(held);
+    assert!(!second.contains(&format!("/{unseen}]")), "{second}");
+    assert_eq!(fake.calls("GET", &history).len(), reads + 1);
+    let status = hub.json(&["status", "discord", "--json"]);
+    assert_eq!(status["health"]["caught_up"], false, "{status}");
+    assert_eq!(status["healthy"], false, "{status}");
+
+    fake.allow_reads(&listing);
+    ready(&hub, &fake);
+    let all = through(unseen);
+    let mut requests = all.split("[discord ").skip(1);
+    for (room, id) in [
+        (CH, missed),
+        (CH, live),
+        (THIRD, older),
+        (THIRD, held),
+        (NEW, unseen),
+    ] {
+        let prefix = format!("{room}/{id}]");
+        let request = requests.next();
+        assert!(request.is_some_and(|s| s.starts_with(&prefix)), "{all}");
+    }
+    assert!(requests.next().is_none(), "{all}");
+    assert_eq!(fake.connections().len(), 2);
+    assert!(hub.stop().success());
+}
+
 /// Config is already live, but the new parent's initial probe is still running.
 /// Neither active discovery nor history can rescue the Gateway-only message.
 #[test]

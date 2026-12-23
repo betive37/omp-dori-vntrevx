@@ -6,6 +6,7 @@
 #   omp usage reset [target|--json] -> logged in omp-data/resets; "spent <target>" or a list
 #   with omp-data/reset-hold   a spend waits for its removal, then fails after recording the attempt
 #   omp session lease --json -> omp-data/lease.json, else {"held":[],"unknown":[]}
+#                               lease-once.json overrides lease.json for one read
 #                               lease-stall delays the next check past its deadline; each
 #                               check consumes one line, then lease.json answers as usual
 #   omp config get modelRoles --json -> omp-data/model-roles.json; exit 1 when absent
@@ -731,7 +732,10 @@ session)
         mv "$dir/lease-rest" "$dir/lease-stall"
         exec sleep 45
     fi
-    if [ -f "$dir/lease.json" ]; then
+    if [ -f "$dir/lease-once.json" ]; then
+        cat "$dir/lease-once.json"
+        rm "$dir/lease-once.json"
+    elif [ -f "$dir/lease.json" ]; then
         cat "$dir/lease.json"
     else
         echo '{"held":[],"unknown":[]}'

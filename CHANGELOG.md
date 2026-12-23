@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Discord recovers missed messages in known rooms even when the active thread list is
+  temporarily unavailable. Each room still receives its messages in order.
+- After an unexpected stop, Cataly checks once whether OMP is still using the conversation.
+  A timed-out check can still be retried once; an uncertain result never starts a copy.
+- Look-only work sessions can finish without committing or pushing the folder's changes.
+  Required checks still run, and closing never discards unsent work.
 - Long chats can take new messages while waiting for background work. Cataly keeps that work
   running and waits until the conversation settles before switching to a new transcript.
 - On Unix, a job or headless session can no longer stop the hub or another session by

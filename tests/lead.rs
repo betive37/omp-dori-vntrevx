@@ -827,6 +827,60 @@ fn user_entries_in(text: &str, marker: &str) -> usize {
 }
 
 #[test]
+fn a_crash_restart_checks_the_lease_once_and_never_reuses_it() {
+    let mut hub = awake_hub(&[], "");
+    hub.start();
+    let first = taking_input(&hub, &Value::Null);
+    let session = &first["session"];
+    let id = &session["session_id"];
+    let file = &session["session_file"];
+    // Free for this restart only. A second read sees another OMP holding the session.
+    let busy = format!(r#"{{"held":[{id}],"unknown":[]}}"#);
+    hub.fixture("omp", "lease.json", Some(&busy));
+    hub.fixture(
+        "omp",
+        "lease-once.json",
+        Some(r#"{"held":[],"unknown":[]}"#),
+    );
+    kill(&session["pid"]);
+    let resumed = taking_input(&hub, &session["pid"]);
+    assert_eq!(&resumed["session"]["session_id"], id);
+    assert_eq!(&resumed["session"]["session_file"], file);
+    hub.json(&["chat", "send", "AFTER-CRASH", "--json"]);
+    settled(&hub, |_| true);
+    assert_eq!(user_entries(file, "AFTER-CRASH"), 1);
+
+    let starts = omp_starts(&hub);
+    kill(&resumed["session"]["pid"]);
+    let view = held(&hub, 15);
+    assert_eq!(view["attempt"]["lease"]["lease"], "held");
+    assert_eq!(&view["anchor"]["session_id"], id);
+    assert_eq!(omp_starts(&hub), starts);
+    hub.until(Duration::from_secs(5), || {
+        (!told(&hub, "chat.refused").is_empty()).then_some(())
+    });
+    assert_eq!(told(&hub, "chat.refused").len(), 1);
+}
+
+#[test]
+fn a_crash_restart_never_retries_an_unknown_lease() {
+    let mut hub = awake_hub(&[], "");
+    hub.start();
+    let first = taking_input(&hub, &Value::Null);
+    let session = &first["session"];
+    let id = &session["session_id"];
+    let unknown = format!(r#"{{"held":[],"unknown":[{id}]}}"#);
+    hub.fixture("omp", "lease-once.json", Some(&unknown));
+    let starts = omp_starts(&hub);
+    kill(&session["pid"]);
+    let view = held(&hub, 15);
+    assert_eq!(view["attempt"]["lease"]["lease"], "unknown");
+    assert!(view["reason"].as_str().unwrap().contains("unknown lease"));
+    assert_eq!(&view["anchor"]["session_id"], id);
+    assert_eq!(omp_starts(&hub), starts);
+}
+
+#[test]
 fn a_wake_rechecks_a_timed_out_lease_before_delivering_once() {
     let mut hub = sleepy_hub(&[], "2s", "", "");
     hub.start();
