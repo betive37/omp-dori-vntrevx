@@ -144,7 +144,9 @@ operator who configures the daemon (in practice the same person).
     instead leaves newer live owner messages to history until that read completes (req. 24).
 23. On every READY or RESUMED the daemon durably records that a catch-up read is owed, refreshes
     the thread list (req. 8), then performs the catch-up read (req. 31) for every conversation in
-    scope. The flag is cleared only when that read finishes. A crash before then repeats it.
+    scope. If the listing fails temporarily (req. 34), pending reads in known rooms proceed
+    without replacing the last thread list. The flag stays set until discovery and the reads
+    both finish. A crash before then repeats catch-up.
 
 ### Arrival queue (DISC-IN-06)
 
@@ -153,7 +155,7 @@ operator who configures the daemon (in practice the same person).
     followed thread. The whole queue is capped at 256 MiB; when full, a new live event is not
     queued, a catch-up read is marked owed (req. 23), and that read recovers the message. The
     rejected message's conversation immediately stops advancing past live non-owner messages
-    (req. 29), including while thread discovery fails before the catch-up history read begins.
+    (req. 29), including while thread discovery or that conversation's history read is failing.
     If history itself meets a full queue, that conversation stops before passing later messages.
     The read remains owed and retries with backoff until capacity returns. Until it completes,
     newer live owners in that conversation are left to history, even after space returns. Already
@@ -172,9 +174,9 @@ operator who configures the daemon (in practice the same person).
 27. A queued message is delivered if it is not already recorded as delivered (req. 49) and it is
     newer than the read position stored with it. This covers a message seen live that a catch-up
     read missed because REST had not caught up yet.
-28. On start, if the queue is not empty, the daemon performs a full catch-up read first and then
-    drains the queue. A later thread lookup does not release an earlier queued message until
-    the history preceding that message has been merged.
+28. On start, each queued conversation waits for its own catch-up read, not for other rooms
+    or the full thread list. A later thread lookup does not release an earlier queued message
+    until the history preceding that message has been merged.
 
 ### Read positions and catch-up reads (DISC-IN-07, DISC-IN-08)
 

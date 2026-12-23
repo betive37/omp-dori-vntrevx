@@ -2908,6 +2908,27 @@ fn gateway_faults_resume_and_catch_up() {
     assert!(hub.stop().success());
 }
 
+/// A refused token is not a temporary discovery outage. Do not start history on it.
+#[test]
+fn a_refused_thread_listing_token_stops_catch_up() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    hub.start();
+    ready(&hub);
+    let history = format!("/channels/{CH}/messages");
+    let reads = fake.calls("GET", &history).len();
+    fake.fail_reads(&format!("/guilds/{GUILD}/threads/active"), 401);
+    fake.fail_reads("/users/@me", 401);
+    fake.gw(Gw::Op7);
+    hub.until(WAIT, || {
+        let s = status(&hub);
+        (s["health"]["state"] == "stopped" && s["health"]["reason"].to_string().contains("401"))
+            .then_some(())
+    });
+    assert_eq!(fake.calls("GET", &history).len(), reads);
+    assert!(hub.stop().success());
+}
+
 /// DISC-IN req. 31 and 34: an invalid history page stops intake rather than being retried.
 #[test]
 fn discord_stops_on_an_invalid_history_order() {
@@ -3104,8 +3125,8 @@ fn release_full_queue(hub: &TestHub, fake: &FakeDiscord, db: &rusqlite::Connecti
     gateway_barrier(hub, fake, db, FREE_THREAD);
 }
 
-/// DISC-IN req. 24, 29: overflow fences its room immediately, even when a failing thread listing
-/// prevents catch-up from reaching history. Once capacity returns, REST recovers the owner message.
+/// DISC-IN req. 24, 29: overflow fences its room immediately. Once capacity returns,
+/// history recovers the owner even while the active-thread listing is rate limited.
 #[test]
 fn queue_overflow_fences_live_passes_until_catch_up_recovers() {
     let fake = FakeDiscord::start();
@@ -3118,7 +3139,7 @@ fn queue_overflow_fences_live_passes_until_catch_up_recovers() {
     // Another room's queued item cannot protect this room through the store's lower-ID check.
     full_arrival_queue(&hub, &fake, &db);
     let threads = format!("/guilds/{GUILD}/threads/active");
-    fake.fail_reads(&threads, 503);
+    fake.fail_reads(&threads, 429);
     fake.say(FakeDiscord::message(
         CH,
         baseline + 1,
@@ -3159,6 +3180,10 @@ fn queue_overflow_fences_live_passes_until_catch_up_recovers() {
         )
         .unwrap();
     release_full_queue(&hub, &fake, &db);
+    let creates = fake.wait_creates(1, WAIT);
+    assert_eq!(reference(&creates[0]), Some((baseline + 1).to_string()));
+    assert!(catch_up_owed(&db));
+    assert_eq!(status(&hub)["health"]["caught_up"], false);
     fake.allow_reads(&threads);
     hub.until(WAIT, || {
         db.query_row(
@@ -3178,8 +3203,6 @@ fn queue_overflow_fences_live_passes_until_catch_up_recovers() {
     );
     assert!(asked[0].contains("rejected by the full queue"));
     assert_eq!(held_position, i64::try_from(baseline).unwrap());
-    let creates = fake.wait_creates(1, WAIT);
-    assert_eq!(reference(&creates[0]), Some((baseline + 1).to_string()));
     settled(&hub);
     assert!(hub.stop().success());
 }
@@ -3374,14 +3397,13 @@ fn overflow_backoff(fake: &FakeDiscord, hub: &TestHub) -> String {
     fake.wait(WAIT, |f| {
         (f.calls("GET", &path).len() > reads).then_some(())
     });
-    let threads = format!("/guilds/{GUILD}/threads/active");
-    fake.fail_reads(&threads, 503);
+    fake.fail_reads(&path, 503);
     release.send(()).unwrap();
     hub.until(WAIT, || {
         (status(hub)["health"]["last_error"] == "catch-up read: catch-up remains owed")
             .then_some(())
     });
-    threads
+    path
 }
 
 /// Free capacity cannot let a newer live owner finish past an owner rejected earlier. Deferral
@@ -3390,13 +3412,12 @@ fn overflow_backoff(fake: &FakeDiscord, hub: &TestHub) -> String {
 fn queue_overflow_backoff_keeps_newer_live_owners_behind_history() {
     for during_read in [false, true] {
         let (fake, mut hub, db) = overflow_catch_up_hub();
-        let threads = overflow_backoff(&fake, &hub);
+        let path = overflow_backoff(&fake, &hub);
         release_full_queue(&hub, &fake, &db);
         let release = if during_read {
-            let path = format!("/channels/{CH}/messages");
             let reads = fake.calls("GET", &path).len();
             let release = fake.hold_history(CH);
-            fake.allow_reads(&threads);
+            fake.allow_reads(&path);
             fake.wait(WAIT, |f| {
                 (f.calls("GET", &path).len() > reads).then_some(())
             });
@@ -3439,7 +3460,7 @@ fn queue_overflow_backoff_keeps_newer_live_owners_behind_history() {
         if let Some(release) = release {
             release.send(()).unwrap();
         } else {
-            fake.allow_reads(&threads);
+            fake.allow_reads(&path);
         }
         catch_up_drained(&hub, &db);
         let asked = requests(&hub);

@@ -26,7 +26,9 @@ const UNSETTLED = -1;
 const INTERRUPTED = -2;
 
 /** `rec.state`; `held` and `starting` are not modelled. */
-let state: "running" | "claimed" | "rejected" | "closing" | "closed" = "running";
+let state: "opening" | "running" | "claimed" | "rejected" | "closing" | "closed" = "opening";
+/** `rec.look_only` is chosen at open and survives reopen. */
+let lookOnly = false;
 /** `rec.intent`: a close intent is recorded, and nothing may change the decision after it. */
 let intent = false;
 /** `rec.run_id`; a reopen starts a new run. */
@@ -34,8 +36,9 @@ let run = 0;
 let submissions: Submission[] = [];
 /** The `proving` set plus its detached task: the id whose checks run outside the turn, or -1. */
 let proving = -1;
-/** `git::unsent` over the lane's worktrees right now. */
-let unsent = false;
+/** The checkout can have tracked changes or unpushed commits in either mode. */
+let checkoutDirty = false;
+const unsentWork = () => !lookOnly && checkoutDirty;
 /** Who recorded the close intent, and whether work was unsent at that moment. */
 let closedBy: Closer = "none";
 let closedUnsent = false;
@@ -54,8 +57,15 @@ const setLast = (phase: Phase, resultOf: number, checks: number) => {
 const recordIntent = (by: Closer) => {
   intent = true;
   closedBy = by;
-  closedUnsent = unsent;
+  closedUnsent = unsentWork();
   state = "closing";
+};
+
+/** Choose whether the session writes work or only reviews the checkout. */
+export const open = (review: boolean) => {
+  if (state !== "opening") return;
+  lookOnly = review;
+  state = "running";
 };
 
 /** `submit`: allowed from running or rejected without a close intent. */
@@ -103,7 +113,7 @@ export const settleInterrupted = () => {
 /** `advance_submission` on Ready: close if nothing is unsent now, else return the work. */
 export const closeOnPass = () => {
   if (!proofOpen() || lastPhase() !== "ready") return;
-  if (unsent) {
+  if (unsentWork()) {
     const s = submissions[submissions.length - 1];
     setLast("return", s.resultOf, s.checks);
     return;
@@ -135,7 +145,7 @@ export const leadClose = (checksPass: boolean) => {
     if (phase === "ready") pass = true;
     else if (phase !== "returned") return; // Standing::Owner or Standing::Proving: refused
   }
-  if (!pass || unsent) return;
+  if (!pass || unsentWork()) return;
   recordIntent("lead");
 };
 
@@ -161,10 +171,10 @@ export const reopen = () => {
   state = "running";
 };
 
-/** The session commits, pushes or edits its worktrees. */
+/** The session or someone else commits, pushes or edits the checkout. */
 export const work = (dirty: boolean) => {
-  if (state === "closed" || unsent === dirty) return;
-  unsent = dirty;
+  if (state === "closed" || checkoutDirty === dirty) return;
+  checkoutDirty = dirty;
 };
 
 /** A settled result comes from its own submission's checks, never from an earlier one's. */

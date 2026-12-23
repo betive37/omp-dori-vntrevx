@@ -75,7 +75,8 @@ qualifies. This grants no authority to the work session.
 
 - Close accepts the owner's decision despite unsent work or failing completion checks, and records
   that decision without claiming the checks passed. Worktree preservation still applies.
-- A clean repository with no remote has nothing to send; uncommitted tracked changes still hold.
+- A clean repository with no remote has nothing to send; uncommitted tracked changes still hold
+  a writing lane, not a look-only lane.
 - Open bypasses lane/session counts and pressure holds on the owner's word, not identity, placement,
   file ownership or spending checks. Worker-offline queues reauthenticate the citation at start.
   Changed in 0.2.11: the owner's word bypasses the session or worker cap; there is no pressure hold.
@@ -297,7 +298,7 @@ qualifies. This grants no authority to the work session.
 55. The lead may object with one or more reasons. The lane goes to rejected and is told the reasons and to claim again
     after fixing them. An objection after the close intent is recorded is refused.
 56. When the objection window (default 5 minutes after the claim) passes with no objection, the daemon settles the
-    claim. Before closing it checks, in order: no unsent work in the lane's worktrees (60); every completion signal
+    claim. Before closing it checks, in order: no unsent work when required (60); every completion signal
     reads back live now; no undelivered accepted messages. Unsent work or a failing signal turns into an automatic
     objection naming the reasons. Undelivered messages or a busy lane postpone the settle; it is retried every 30 s.
 57. A lead close runs exactly the same checks, without the window. It may attach a lesson (rule plus evidence) that
@@ -313,6 +314,8 @@ qualifies. This grants no authority to the work session.
 60. Unsent work: for each owned worktree (or, if none, the working directory when it is a git checkout), tracked
     uncommitted changes or commits on no remote count. Untracked files do not. Git state that cannot be read counts
     as unsent work. Git commands run with inherited git override variables removed and the C locale.
+    An explicitly look-only lane skips this implicit Git check at submission, settlement and lead close.
+    Empty workspace identity, declared checks, message delivery and worktree preservation (61) still apply.
 61. Worktree ownership: worktrees created at open, plus worktrees the lane registers through the extension. (The old
     name-prefix guess is a fallback only for lanes migrated without a list; see questions.) Removal has one boundary:
     it needs a durable close intent (or the rollback of a fresh attempt's own unused allocation), the writer proven

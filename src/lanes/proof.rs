@@ -285,6 +285,10 @@ impl<R: Runtime> Lanes<R> {
                 Err(why) => vec![failure("empty workspace", &why)],
             };
         }
+        // A review has no changes to send. The checkout may hold someone else's work.
+        if rec.look_only {
+            return Vec::new();
+        }
         let place = rec.place();
         let mut issues = Vec::new();
         for dir in if rec.worktrees.is_empty() {

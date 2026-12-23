@@ -24,6 +24,7 @@ use crate::host::{Runtime, SessionEvent, Snapshot, Status};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::jobs::ops::render::LeadState;
 use crate::log;
+use crate::relay::http::status_class;
 pub(crate) use crate::relay::intake::Shared;
 use crate::relay::intake::{Stop, supervise};
 use crate::relay::pipeline::{Arrival, HandoffSource, Pipeline, Step};
@@ -33,7 +34,7 @@ use crate::relay::{Facts, Inbound, PartOutcome, Relay};
 use crate::store::Store;
 use crate::store::relay::{Arrived, QueueRow, RelayDone, RelayWrite};
 use crate::sys::backoff::Backoff;
-use crate::sys::now_ms;
+use crate::sys::{ErrorClass, now_ms};
 
 mod adoption;
 
@@ -369,19 +370,11 @@ impl Scope {
         }
     }
 
-    fn pending_rooms(&mut self) -> Vec<(Snowflake, PendingRoom)> {
-        for (room, parent) in self
-            .listed
-            .iter()
-            .filter(|(_, l)| !l.forum())
-            .map(|(c, _)| (*c, None))
-            .chain(self.threads.iter().map(|(t, p)| (*t, Some(*p))))
-        {
-            self.catching_up.entry(room).or_insert(PendingRoom {
-                parent,
-                revision: self.revision,
-                overflow_before: None,
-            });
+    fn pending_rooms(&mut self, refreshed: bool) -> Vec<(Snowflake, PendingRoom)> {
+        // A complete listing may add rooms. During a discovery outage only finish
+        // outstanding reads; don't fence completed rooms again on each retry.
+        if refreshed {
+            self.fence_scope();
         }
         // A missing active-thread listing does not discard a pending read under a watched parent.
         // A room whose configured watch scope was removed no longer owes a read.
@@ -705,7 +698,7 @@ impl<T: Runtime> Intake<T> {
                 .await?;
         }
         self.publish_scope();
-        // A queue left from before is drained after a full catch-up read (DISC-IN req. 28).
+        // Each queued room waits for its own history, even before READY (DISC-IN req. 28).
         if self.fence_queued(None).await? {
             self.flag(true).await;
         }
@@ -1100,12 +1093,22 @@ impl<T: Runtime> Intake<T> {
         }
     }
 
+    /// A failed flag write must not strand a room or a listing retry after the last room drains.
+    fn catch_up_pending(&self) -> bool {
+        !self.scope().catching_up.is_empty()
+            || self
+                .catch_up_backoff
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .1
+                .is_some()
+    }
+
     /// Whether the round should come back soon: queue, answers, typing or catch-up work is open.
     /// A turn past [`TYPING_MAX`] shows no typing, so it alone keeps no fast round.
     async fn busy(&self) -> bool {
-        let owed = !self.scope().catching_up.is_empty();
         self.typing_wait().is_some()
-            || owed
+            || self.catch_up_pending()
             || self
                 .store
                 .read(|r| {
@@ -1150,9 +1153,7 @@ impl<T: Runtime> Intake<T> {
     /// The handling round: catch-up when owed, the queue, answers, questions, typing.
     async fn round(self: &Arc<Self>) -> Result<(), Stop> {
         self.retry_watch().await?;
-        // A failed flag write must not strand a room's in-memory fence.
-        let owed = !self.scope().catching_up.is_empty();
-        if owed
+        if self.catch_up_pending()
             || self
                 .store
                 .read(|r| r.flag(NAME, "catch_up"))
@@ -1357,9 +1358,17 @@ impl<T: Runtime> Intake<T> {
             }
         }
         let result = async {
-            self.refresh_threads().await?;
-            let rooms = self.scope().pending_rooms();
-            let mut failed = None;
+            let mut failed = match self.refresh_threads().await {
+                Ok(()) => None,
+                Err(HistoryError::Rest(e))
+                    if e.status
+                        .is_none_or(|s| status_class(s) == ErrorClass::Transient) =>
+                {
+                    Some(e)
+                }
+                Err(e) => return Err(e),
+            };
+            let rooms = self.scope().pending_rooms(failed.is_none());
             for (room, pending) in rooms {
                 match self.read_room(room, pending.parent, None).await {
                     Ok(true) => self.scope().finish_read(room, pending.revision),
@@ -1433,8 +1442,10 @@ impl<T: Runtime> Intake<T> {
             "catch-up read retried later",
             &[("error", &error), ("after_s", &wait.as_secs())],
         );
-        self.shared
-            .set(|h| h.last_error = Some(format!("catch-up read: {error}")));
+        self.shared.set(|h| {
+            h.caught_up = false;
+            h.last_error = Some(format!("catch-up read: {error}"));
+        });
     }
 
     /// A pending lookup owns the prefix strictly before its message. The ordinary

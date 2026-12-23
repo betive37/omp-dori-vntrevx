@@ -1681,25 +1681,7 @@ impl<R: Runtime> Lead<R> {
                 }
             }
         };
-        let lease = self.resume_lease(&id).await;
-        if lease != Lease::Free {
-            let reason = format!(
-                "the lead's session {id} {}; not restarted, held for the owner",
-                if lease == Lease::Held {
-                    "is held by another OMP"
-                } else if lease == Lease::TimedOut {
-                    "lease check timed out"
-                } else {
-                    "has an unknown lease"
-                }
-            );
-            self.set_phase(Phase::Held, Some(reason.clone()));
-            self.emit(
-                Emit::new(EventKind::LeadNotStarted, Severity::Warning, true, "lead")
-                    .with("reason", &reason),
-            );
-            return;
-        }
+        // `target` verifies this binding before checking its lease under the same lock.
         match Box::pin(self.launch(false, false, Some((&id, &file)))).await {
             Ok(_) => log::info("lead restarted", &[("session", &id)]),
             Err(reason) => {
@@ -2769,14 +2751,14 @@ mod tests {
             Plan::Resume { note: Some(_), .. }
         ));
         let held = row("orphan_held", None, Some(&file));
-        assert!(matches!(
-            plan(Some(&held), None, false, Lease::Held),
-            Plan::Refuse(_)
-        ));
-        assert!(matches!(
-            plan(Some(&held), None, false, Lease::Unknown),
-            Plan::Refuse(_)
-        ));
+        for lease in [Lease::Held, Lease::Unknown, Lease::TimedOut] {
+            for record in [&held, &crashed] {
+                assert!(matches!(
+                    plan(Some(record), None, false, lease),
+                    Plan::Refuse(_)
+                ));
+            }
+        }
         assert!(matches!(
             plan(Some(&held), None, false, Lease::Free),
             Plan::Resume { note: Some(_), .. }
