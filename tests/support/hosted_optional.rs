@@ -12,14 +12,13 @@ use crate::policy::{self, Role};
 const MCP: &str = r"
 import { createInterface } from 'node:readline';
 import { existsSync, watch, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
-const [gate, started] = process.argv.slice(2);
-writeFileSync(started, 'started');
+const gate = 'browser-ready';
+writeFileSync('browser-started', 'started');
 async function ready() {
   if (existsSync(gate)) return;
   await new Promise(resolve => {
     const finish = () => { if (existsSync(gate)) { watcher.close(); resolve(); } };
-    const watcher = watch(dirname(gate), finish);
+    const watcher = watch('.', finish);
     finish();
   });
 }
@@ -33,6 +32,7 @@ for await (const line of lines) {
       result = { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'offline-browser', version: '1' } };
       break;
     case 'tools/list':
+      writeFileSync('browser-listing', 'tools/list');
       await ready();
       result = { tools: [{ name: 'inspect', description: 'Offline browser capability fixture.', inputSchema: { type: 'object', properties: {} } }] };
       break;
@@ -52,9 +52,10 @@ for await (const line of lines) {
 
 pub(crate) fn browser_fixture(host: &Hosted, ready: bool) -> PathBuf {
     let root = &host.hub.root;
-    let script = root.join("browser.mjs");
-    let gate = root.join("browser-ready");
-    std::fs::write(&script, MCP).unwrap();
+    // Both reference and hosted sessions use this folder. Keep Windows paths out of argv.
+    let work = root.join("work");
+    let gate = work.join("browser-ready");
+    std::fs::write(work.join("browser.mjs"), MCP).unwrap();
     if ready {
         std::fs::write(&gate, "ready").unwrap();
     }
@@ -66,7 +67,7 @@ pub(crate) fn browser_fixture(host: &Hosted, ready: bool) -> PathBuf {
     std::fs::write(
         root.join("agent/mcp.json"),
         json!({"mcpServers": {"browser": {
-            "type": "stdio", "command": node, "args": [script, gate, root.join("browser-started")],
+            "type": "stdio", "command": node, "cwd": work, "args": ["browser.mjs"],
             "instructions": false, "timeout": 15000,
         }}})
         .to_string(),

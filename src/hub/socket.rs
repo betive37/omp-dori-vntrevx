@@ -843,7 +843,7 @@ mod tests {
         let listener = bind(&path).unwrap();
         assert!(matches!(bind(&path), Err(BindError::Live)));
         let (mut caller, mut server) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::try_join!(crate::sys::pipe::connect(&path), accept(&listener))
+            tokio::try_join!(crate::sys::pipe::connect(&path), listener.pipe.accept())
         })
         .await
         .unwrap()
