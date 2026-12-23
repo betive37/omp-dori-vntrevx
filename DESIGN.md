@@ -83,8 +83,10 @@ the hub (**light**: the old product ran a dozen resident processes).
   wait. Each work session is an actor that serialises lifecycle actions (LANE req. 31). Each relay is a task. The scheduler
   is one task holding a min-heap of due times. There are no file locks between parts.
 - **Supervision.** Every long-lived task is started by a supervisor that logs its exit reason and restarts it
-  with backoff (1 s doubling to 60 s). More than 5 restarts of one task in 10 minutes, or any failure of the
+  with backoff (1 s doubling to 60 s). More than 5 failures of one task in 10 minutes, or any failure of the
   store-writer thread, makes the hub exit with status 70 so the service manager restarts it cleanly.
+  Errors returned by the update or Superkit service restart only that service and do not count toward
+  this limit. Panics, cancellation and unexpected normal exits still count for every task.
 - **Liveness.** A stall detector thread watches a counter the main loop advances every second. Under systemd
   the hub sends `WATCHDOG=1` every 10 s only while the counter moves (unit `WatchdogSec=30`); under launchd it
   exits after 60 s without progress (OJ requirement 47). The next start posts one note.
@@ -590,7 +592,8 @@ veto, model checks, bridge hellos and a worker's parent lookup read only the wor
 - **One socket.** Unix stream socket `hub.sock` in a 0700 directory the hub creates: `$XDG_RUNTIME_DIR/cataly/`
   on Linux, `/tmp/cataly-<uid>/` on macOS (its per-user temp path is too long for the 103-byte limit). The
   socket is 0600. A stale socket is removed only after a refused connect; the exclusive `hub.lock` is the real
-  single-instance guard (DISC-IN-25, WS-32).
+  single-instance guard (DISC-IN-25, WS-32). While running, the hub rebinds a missing path without
+  disturbing connected clients or resetting the connection limit. It leaves a replacement alone.
 - **Authentication by the file system.** The directory and socket modes, plus a peer-credential check
   (Tokio's `peer_cred`: `SO_PEERCRED` on Linux, `getpeereid` on macOS) that the connecting UID equals the
   hub's. Other UIDs are closed without a reply (HOST req. 72).

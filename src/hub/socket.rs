@@ -3,8 +3,6 @@
 //! close; a request runs to completion even if its caller disconnects.
 
 use std::fmt;
-#[cfg(unix)]
-use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -32,13 +30,24 @@ const BODY_REUSE_GRACE: Duration = Duration::from_millis(8);
 const FOLLOW_WRITE_BYTES: usize = 8 * 1024;
 
 #[cfg(unix)]
-pub(crate) type Listener = tokio::net::UnixListener;
+mod unix;
+#[cfg(unix)]
+pub(crate) use unix::Binding;
 #[cfg(unix)]
 type Stream = tokio::net::UnixStream;
 #[cfg(windows)]
-pub(crate) type Listener = crate::sys::pipe::Listener;
-#[cfg(windows)]
 type Stream = crate::sys::pipe::Stream;
+
+/// The binding and connection budget survive a restart of the accept loop.
+pub(crate) struct Listener {
+    slots: Arc<Semaphore>,
+    #[cfg(unix)]
+    binding: tokio::sync::Mutex<Binding>,
+    #[cfg(unix)]
+    pub(super) check: tokio::sync::Notify,
+    #[cfg(windows)]
+    pipe: crate::sys::pipe::Listener,
+}
 
 /// Binding failed.
 #[derive(Debug)]
@@ -61,60 +70,41 @@ impl fmt::Display for BindError {
     }
 }
 
-/// Binds the socket. An existing socket file is removed only when connecting to it is refused.
-#[cfg(unix)]
 pub(crate) fn bind(path: &Path) -> Result<Listener, BindError> {
-    if std::fs::symlink_metadata(path).is_ok() {
-        match std::os::unix::net::UnixStream::connect(path) {
-            Ok(_) => return Err(BindError::Live),
-            Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
-                log::info(
-                    "replacing a stale socket file",
-                    &[("path", &path.display())],
-                );
-                std::fs::remove_file(path).map_err(BindError::Io)?;
-            }
-            Err(e) => return Err(BindError::Io(e)),
-        }
-    }
-    let listener = Listener::bind(path).map_err(BindError::Io)?;
-    crate::sys::fs::set_owner_only(path).map_err(BindError::Fs)?;
-    Ok(listener)
-}
-
-#[cfg(windows)]
-pub(crate) fn bind(path: &Path) -> Result<Listener, BindError> {
-    // A first instance rejects a pre-existing pipe, including one owned by another user. Never
-    // connect to it to test whether it is a hub; simply refuse to start.
-    crate::sys::pipe::bind(path).map_err(|e| {
+    #[cfg(windows)]
+    // A first instance rejects a pre-existing pipe. Never connect to it to test it.
+    let pipe = crate::sys::pipe::bind(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
             BindError::Live
         } else {
             BindError::Io(e)
         }
+    })?;
+    Ok(Listener {
+        slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+        #[cfg(unix)]
+        binding: tokio::sync::Mutex::new(Binding::bind(path)?),
+        #[cfg(unix)]
+        check: tokio::sync::Notify::new(),
+        #[cfg(windows)]
+        pipe,
     })
-}
-
-async fn accept(listener: &Listener) -> std::io::Result<Stream> {
-    #[cfg(unix)]
-    {
-        listener.accept().await.map(|(stream, _)| stream)
-    }
-    #[cfg(windows)]
-    {
-        listener.accept().await
-    }
 }
 
 /// The accept loop; ends when the hub shuts down.
 pub(crate) async fn serve(hub: Arc<Hub>, listener: Arc<Listener>) -> Result<(), std::io::Error> {
-    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     #[cfg(unix)]
     let own_uid = crate::sys::own_uid();
+    #[cfg(unix)]
+    let mut binding = listener.binding.lock().await;
     let mut shutdown = hub.shutdown.clone();
     loop {
+        #[cfg(unix)]
+        let incoming = binding.accept(&listener.check);
+        #[cfg(windows)]
+        let incoming = listener.pipe.accept();
         let stream = tokio::select! {
-            accepted = accept(&listener) => accepted?,
+            accepted = incoming => accepted?,
             _ = shutdown.changed() => return Ok(()),
         };
         #[cfg(unix)]
@@ -129,7 +119,7 @@ pub(crate) async fn serve(hub: Arc<Hub>, listener: Arc<Listener>) -> Result<(), 
                 continue;
             }
         };
-        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+        let Ok(permit) = Arc::clone(&listener.slots).try_acquire_owned() else {
             let mut stream = stream;
             let line = Response::err(0, code::BUSY, "too many connections").to_line();
             let _ = tokio::time::timeout(Duration::from_secs(1), stream.write_all(line.as_bytes()))
@@ -610,6 +600,8 @@ mod tests {
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _listener = rt.block_on(async { bind(Path::new(&path)).unwrap() });
+        // A normal return would run the binding's destructor and remove the socket.
+        std::process::exit(0);
     }
 
     #[tokio::test]

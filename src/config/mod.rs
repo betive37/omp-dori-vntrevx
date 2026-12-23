@@ -541,17 +541,24 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     crate::sys::hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
 
+#[derive(Clone, Copy)]
+enum FileMode {
+    Optional,
+    Required,
+    Reload,
+}
+
 /// Reads and validates the file; a missing file yields the defaults.
 pub(crate) fn load(path: &Path) -> Result<Config, Vec<ConfigError>> {
-    load_file(path, false)
+    load_file(path, FileMode::Optional)
 }
 
 /// Reads and validates an explicitly named file, which must exist.
 pub(crate) fn load_required(path: &Path) -> Result<Config, Vec<ConfigError>> {
-    load_file(path, true)
+    load_file(path, FileMode::Required)
 }
 
-fn load_file(path: &Path, required: bool) -> Result<Config, Vec<ConfigError>> {
+fn load_file(path: &Path, mode: FileMode) -> Result<Config, Vec<ConfigError>> {
     let file_error = |message: String| {
         vec![ConfigError {
             path: path.display().to_string(),
@@ -559,10 +566,14 @@ fn load_file(path: &Path, required: bool) -> Result<Config, Vec<ConfigError>> {
         }]
     };
     match crate::sys::fs::read_private(path, FILE_MAX) {
-        Ok(None) if required => Err(file_error("file does not exist".into())),
-        Ok(None) => Ok(Config::default()),
+        Ok(None) if matches!(mode, FileMode::Optional) => Ok(Config::default()),
+        Ok(None) => Err(file_error("file does not exist".into())),
         Ok(Some(bytes)) => {
             let text = String::from_utf8(bytes).map_err(|_| file_error("not UTF-8".into()))?;
+            // An editor can truncate the file before writing it. Check the bytes we parse.
+            if matches!(mode, FileMode::Reload) && text.trim().is_empty() {
+                return Err(file_error("cannot reload an empty file".into()));
+            }
             parse(&text)
         }
         Err(e) => Err(file_error(e.to_string())),

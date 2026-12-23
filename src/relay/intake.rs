@@ -253,6 +253,30 @@ pub(crate) enum Stop {
     Shutdown,
 }
 
+/// One live source per intake. Dropping the intake cancels the source even during unwinding;
+/// a panic in the source belongs to the same supervised task, not to hub shutdown.
+pub(super) struct Source(tokio::task::JoinHandle<Stop>);
+
+impl Source {
+    pub(super) fn spawn(source: impl Future<Output = Stop> + Send + 'static) -> Self {
+        Self(crate::sys::spawn(source))
+    }
+
+    pub(super) async fn join(&mut self) -> Stop {
+        match (&mut self.0).await {
+            Ok(end) => end,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(_) => Stop::Retry("relay source cancelled".into()),
+        }
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// The supervised intake task of one relay: runs while `off` finds nothing missing in the config;
 /// fatal conditions wait for the owner instead of ending the task (DISC-IN req. 1-3, 20).
 pub(crate) async fn supervise<F, Fut>(
@@ -459,7 +483,7 @@ impl<T: Runtime> Round<T> {
                 return Stop::Again;
             }
             let (halt, halted) = watch::channel(false);
-            (current.clone(), halt, crate::sys::spawn(source(halted)))
+            (current.clone(), halt, Source::spawn(source(halted)))
         };
         drop(started);
         let changed = |next: &Config| settings(next) != &current;
@@ -469,7 +493,7 @@ impl<T: Runtime> Round<T> {
 
     async fn serve_started(
         &self,
-        mut task: tokio::task::JoinHandle<Stop>,
+        mut task: Source,
         halt: watch::Sender<bool>,
         mut config: watch::Receiver<Arc<Config>>,
         changed: &(dyn Fn(&Config) -> bool + Sync),
@@ -485,6 +509,7 @@ impl<T: Runtime> Round<T> {
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => break Stop::Shutdown,
+                end = task.join() => return end,
                 () = self.wake.notified() => {}
                 () = shared.answer_wake.notified() => {}
                 event = events.recv() => match event {
@@ -493,7 +518,6 @@ impl<T: Runtime> Round<T> {
                     Err(broadcast::error::RecvError::Closed) => events = self.core.lead.follow(),
                 },
                 () = tokio::time::sleep(tick) => {}
-                end = &mut task => return end.unwrap_or(Stop::Shutdown),
                 _ = config.changed() => {
                     if changed(&config.borrow_and_update()) {
                         break Stop::Again;
@@ -503,8 +527,8 @@ impl<T: Runtime> Round<T> {
             }
         };
         let _ = halt.send(true);
-        match task.await {
-            Ok(failed @ (Stop::Fatal(_) | Stop::Retry(_))) if matches!(end, Stop::Again) => failed,
+        match task.join().await {
+            failed @ (Stop::Fatal(_) | Stop::Retry(_)) if matches!(end, Stop::Again) => failed,
             _ => end,
         }
     }
@@ -689,6 +713,30 @@ pub(crate) fn read_secret(path: &std::path::Path) -> Result<String, String> {
 mod tests {
     use crate::sys::fs::{create_atomic, tests::scratch};
     use crate::sys::secrets::mask_known;
+
+    #[tokio::test]
+    async fn an_intake_cannot_leave_its_old_source_running_or_swallow_its_panic() {
+        use super::Source;
+        use tokio::sync::oneshot;
+
+        let (held, released) = oneshot::channel::<()>();
+        let (started, running) = oneshot::channel();
+        let source = Source::spawn(async move {
+            let _held = held;
+            started.send(()).unwrap();
+            std::future::pending().await
+        });
+        running.await.unwrap();
+        drop(source);
+        let released = tokio::time::timeout(super::TICK, released).await.unwrap();
+        assert!(released.is_err());
+
+        let intake = tokio::spawn(async {
+            let mut source = Source::spawn(async { panic!("poller failed") });
+            source.join().await;
+        });
+        assert!(intake.await.unwrap_err().is_panic());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn repeated_failures_keep_their_retry_policy_when_the_notice_is_suppressed() {

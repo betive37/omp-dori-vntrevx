@@ -19,8 +19,8 @@ always matches this build.
 as the XDG rules require. `cataly setup` shows which of these came from the environment.
 
 The config file must be a regular file owned by you, with no access for group or others
-(`chmod 600`), not a symlink, not hard-linked, UTF-8, and at most 1 MiB. A missing file means
-built-in defaults for everything. `cataly setup` applies the same rule: it refuses an existing file
+(`chmod 600`), not a symlink, not hard-linked, UTF-8, and at most 1 MiB. At startup, a missing
+file means built-in defaults. `cataly setup` applies the same rule: it refuses an existing file
 that breaks it and names the fix (for example `chmod go=`). The folders it owns (the config folder,
 `secrets/` and the state folder) it creates with mode `700` and its files with mode `600`, whatever
 your umask; one of those folders that is yours but open to group or others is tightened to `700`.
@@ -141,9 +141,10 @@ left out. A token replaced in its file stays masked until the hub restarts.
   setting path, such as `jobs.nightly.cron: never fires`. Nothing in an invalid file is applied.
 - `cataly config reload` (or `SIGHUP` to the hub on Unix) reads the file again. A valid file replaces the
   running configuration as a whole; the log level changes at once, and a job whose trigger changed
-  starts a new schedule. An invalid file is refused, the previous configuration stays in force, a
-  `config.invalid` event is sent, and the `config` health check warns until a valid file is applied
-  (then `config.valid`).
+  starts a new schedule. If the file is missing, empty, all whitespace or invalid, the running
+  configuration stays in force. A `config.invalid` event is sent, and the `config` health check
+  warns until a valid file is applied (then `config.valid`). To explicitly reload the defaults,
+  use a file containing `[hub]`.
   The `jobs` count is the number of configured scheduled jobs, not message handlers.
   `jobs=0` is valid and does not disable Discord.
 - The hub reads the file when it starts. Editing the file does nothing until a reload or restart.

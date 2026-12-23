@@ -289,8 +289,10 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 73. Requests and replies are single JSON lines; a request over 1 MiB closes the connection with an error line. An
     idle connection is closed after 60 s; a request runs to completion even if its caller disconnects.
 74. At most 64 concurrent connections; further ones are refused.
-75. Before binding, a stale socket file is removed only if connecting to it is refused; a live one means another
-    daemon runs, and this one exits with that message.
+75. At startup, a stale socket file is removed only if connecting to it is refused; a live one means another
+    daemon runs, and this one exits with that message. If the pathname disappears while running, bind it again
+    in a private directory. Preserve connected clients and their slots. Never overwrite a replacement or
+    remove it at shutdown.
 76. Event stream: per session the daemon keeps the last 256 events, numbered by a sequence that only increases. A
     subscriber passes the last number it saw and gets later events (pages of at most 40 when reading on demand).
     If that number is older than the oldest kept event, the reply says events were missed.

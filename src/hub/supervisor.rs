@@ -1,6 +1,6 @@
 //! Supervision (DESIGN 2.2): every long-lived task runs under a supervisor that logs why it ended and
-//! restarts it with backoff (1 s doubling to 60 s). More than 5 restarts of one task within 10 minutes
-//! asks the hub to exit with status 70 so the service manager restarts it cleanly.
+//! restarts it with backoff (1 s doubling to 60 s). Only unexpected exits and failures of core
+//! tasks count toward a hub restart. An optional service's returned error stays local.
 
 use std::collections::VecDeque;
 use std::fmt::Display;
@@ -43,6 +43,11 @@ struct Inner {
     exit: watch::Sender<Option<u8>>,
     panics: AtomicU64,
     restarts: AtomicU64,
+}
+
+enum FailureScope {
+    Hub,
+    Task,
 }
 
 /// Starts and restarts the hub's long-lived tasks.
@@ -91,14 +96,31 @@ impl Supervisor {
         // An async block capturing a future and awaiting it reserves space for
         // both the capture and the suspended future in every long-lived task.
         let factory: Factory = Box::new(move || Box::pin(factory().map_err(|e| e.to_string())));
-        crate::sys::spawn_detached(supervise(Arc::clone(&self.0), name, factory));
+        self.start(name, FailureScope::Hub, factory);
+    }
+
+    /// A restartable service whose own errors cannot be repaired by restarting the hub.
+    pub(crate) fn spawn_optional<F, Fut>(&self, name: &'static str, factory: F)
+    where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        self.start(
+            name,
+            FailureScope::Task,
+            Box::new(move || Box::pin(factory())),
+        );
+    }
+
+    fn start(&self, name: &'static str, scope: FailureScope, factory: Factory) {
+        crate::sys::spawn_detached(supervise(Arc::clone(&self.0), name, scope, factory));
     }
 }
 
 /// A [`Supervisor::spawn`] factory with its future and error types erased.
 type Factory = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send>;
 
-async fn supervise(inner: Arc<Inner>, name: &'static str, factory: Factory) {
+async fn supervise(inner: Arc<Inner>, name: &'static str, scope: FailureScope, factory: Factory) {
     let mut shutdown = inner.shutdown.clone();
     let mut started = Instant::now();
     let mut ended = tokio::spawn(factory()).await;
@@ -111,6 +133,7 @@ async fn supervise(inner: Arc<Inner>, name: &'static str, factory: Factory) {
         let mut recent: VecDeque<Instant> = VecDeque::new();
         let mut backoff = Backoff::new(policy.first_backoff, policy.max_backoff);
         loop {
+            let local = matches!((&scope, &ended), (FailureScope::Task, Ok(Err(_))));
             match ended {
                 Ok(Ok(())) => log::warn("task ended", &[("task", &name)]),
                 Ok(Err(e)) => log::warn("task failed", &[("task", &name), ("error", &e)]),
@@ -127,7 +150,9 @@ async fn supervise(inner: Arc<Inner>, name: &'static str, factory: Factory) {
             {
                 recent.pop_front();
             }
-            recent.push_back(now);
+            if !local {
+                recent.push_back(now);
+            }
             if recent.len() > policy.max_restarts {
                 log::error(
                     "task keeps failing; the hub exits so it is restarted",
@@ -194,6 +219,71 @@ mod tests {
         assert_eq!(sup.restarts(), 5);
         // 5 + 10 + 20 + 40 + 40 ms of backoff.
         assert!(started.elapsed() >= Duration::from_millis(115));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn optional_errors_back_off_until_recovered_but_panics_still_escalate() {
+        let (_stop, stop_rx) = watch::channel(false);
+        let (sup, mut exit) = Supervisor::new(Policy::HUB, stop_rx);
+        let runs = AtomicUsize::new(0);
+        let (ready, mut recovered) = watch::channel(false);
+        let started = Instant::now();
+        sup.spawn_optional("optional", move || {
+            let attempt = runs.fetch_add(1, Ordering::SeqCst);
+            let ready = ready.clone();
+            async move {
+                if attempt < 8 {
+                    return Err("service unavailable".into());
+                }
+                ready.send(true).unwrap();
+                std::future::pending().await
+            }
+        });
+        tokio::time::timeout(Duration::from_mins(4), recovered.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(183));
+        assert_eq!(*exit.borrow(), None);
+        assert_eq!(sup.restarts(), 8);
+
+        sup.spawn_optional("broken", || async { panic!("unexpected failure") });
+        tokio::time::timeout(Duration::from_mins(1), exit.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*exit.borrow(), Some(EXIT_RESTARTS));
+        assert_eq!(sup.panics(), 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_local_error_neither_counts_nor_clears_unexpected_exits() {
+        let (_stop, stop_rx) = watch::channel(false);
+        let (sup, mut exit) = Supervisor::new(
+            Policy {
+                max_restarts: 1,
+                ..Policy::HUB
+            },
+            stop_rx,
+        );
+        let attempts = AtomicUsize::new(0);
+        sup.spawn_optional("mixed", move || {
+            let run = attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match run {
+                    0 => panic!("unexpected failure"),
+                    1 => Err("service unavailable".into()),
+                    _ => Ok(()),
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), exit.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*exit.borrow(), Some(EXIT_RESTARTS));
+        assert_eq!(sup.restarts(), 2);
+        assert_eq!(sup.panics(), 1);
     }
 
     #[tokio::test]

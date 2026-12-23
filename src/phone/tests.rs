@@ -734,7 +734,7 @@ async fn place_with(
             let Line::KoreaAiTel(k) = &plan.line else {
                 unreachable!()
             };
-            let agent = k.agent(&plan.from).await.unwrap();
+            let (agent, _) = k.agent(&plan.from).await.unwrap();
             plan.agent = Some(agent.clone());
             resident = Some(agent);
         }

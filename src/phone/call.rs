@@ -173,16 +173,22 @@ async fn connect(plan: &Plan, token: &str, log: &std::path::Path) -> Result<(Str
                 return Ok((incoming.call.clone(), Way::KoreaAiTel { arrivals, relay }));
             }
             // The hub's resident agent connection when it holds one, else one for this call.
-            let (agent, resident) = match plan.agent.as_ref().filter(|a| a.is_open()) {
-                Some(a) => (a.clone(), true),
-                None => (kat.agent(&plan.from).await?, false),
+            let resident = plan.agent.as_ref().filter(|a| a.is_open());
+            let (agent, events) = if let Some(agent) = resident {
+                (agent.clone(), agent.subscribe())
+            } else {
+                kat.agent(&plan.from).await?
             };
-            let events = agent.subscribe();
             let sid = kat
                 .create(&plan.to, &plan.from, plan.ring.as_secs(), &plan.id)
                 .await?;
-            let relay =
-                crate::sys::spawn(koreaaitel::relay(agent, events, sid.clone(), tx, !resident));
+            let relay = crate::sys::spawn(koreaaitel::relay(
+                agent,
+                events,
+                sid.clone(),
+                tx,
+                resident.is_none(),
+            ));
             Ok((sid, Way::KoreaAiTel { arrivals, relay }))
         }
     }
