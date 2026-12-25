@@ -290,11 +290,10 @@ impl<R: Runtime> Lanes<R> {
         Ok(accepted.into())
     }
 
-    pub(super) async fn proof_results(&self, rec: &Record) -> Vec<Outcome> {
-        if let Err(why) = self.verify_empty_workspace(rec).await {
-            return vec![failure("empty workspace", &why)];
-        }
-        self.read_checks(rec).await
+    pub(super) async fn workspace_proof(&self, rec: &Record) -> Result<(), Outcome> {
+        self.verify_empty_workspace(rec)
+            .await
+            .map_err(|why| failure("empty workspace", &why))
     }
 
     pub(super) async fn ready_to_close(&self, rec: &Record) -> bool {
@@ -420,7 +419,10 @@ impl<R: Runtime> Lanes<R> {
                     self.save(&rec, Some(rev), None).await?;
                 }
                 drop(turn);
-                let results = self.proof_results(&rec).await;
+                let results = match self.workspace_proof(&rec).await {
+                    Ok(()) => self.read_checks(&rec).await,
+                    Err(failure) => vec![failure],
+                };
                 let Some(current) = self.submission_turn(key, rec.submissions.last()).await? else {
                     return Ok(());
                 };
@@ -431,28 +433,33 @@ impl<R: Runtime> Lanes<R> {
                 .record_proof(&mut rec, rev, results, ticket.as_deref())
                 .await?;
         }
-        if rec.submission()?.phase == Phase::Ready && self.ready_to_close(&rec).await {
+        if rec.submission()?.phase == Phase::Ready {
             // The directory may have changed while the session was busy or awaiting its owner.
             let mut identity = Ok(());
             if rec.empty_workspace.is_some() {
+                if !self.ready_to_close(&rec).await {
+                    return Ok(());
+                }
                 drop(turn);
                 identity = self.verify_empty_workspace(&rec).await;
                 let Some(current) = self.submission_turn(key, rec.submissions.last()).await? else {
                     return Ok(());
                 };
                 (turn, rec, rev) = current;
-                if identity.is_ok() && !self.ready_to_close(&rec).await {
-                    return Ok(());
-                }
             }
             let Err(why) = identity else {
+                let gate = self.inboxes.gate(key);
+                let Some(writer) = self.close_guard(&rec, &gate).await else {
+                    return Ok(());
+                };
                 let receipt = lines(&rec.submission()?.results);
                 let note = if receipt.is_empty() {
                     "work submitted"
                 } else {
                     "proof passed"
                 };
-                self.commit_close(rec, rev, note, receipt).await?;
+                self.commit_close(rec, rev, note, receipt, Some(writer))
+                    .await?;
                 self.approvals.notify_one();
                 return Ok(());
             };
