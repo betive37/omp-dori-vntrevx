@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- When one account holds saved resets that clear different limits, Cataly can now spend the kind
+  you ask for (OMP 19.8.10 or newer). The list shows what each clears, whether it is usable now
+  and when it expires. Being told to choose no longer uses up your request, and naming another
+  kind never spends a second reset on the same message.
 - Windows Setup and updates can install a new version while another process still has
   the checked installer files open for reading. This avoids an intermittent “Access is
   denied” error without requiring administrator privileges.

@@ -13,7 +13,7 @@
 //! omp 18.15.0 with three `anthropic` accounts and one `openai-codex` account: per report `metadata` with
 //! `email` and `accountId` (and `orgId`, `orgName`), which tell the accounts of one provider apart.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
@@ -521,25 +521,153 @@ fn read_output(done: Finished, words: &[&str]) -> Result<Vec<u8>, String> {
     Ok(done.stdout)
 }
 
+/// The accounts in OMP's JSON listing of saved resets, all or one provider's. Listing spends nothing.
+async fn reset_accounts(
+    omp: &Path,
+    provider: Option<&str>,
+    timeout: Duration,
+) -> Result<Vec<Value>, String> {
+    let mut words = vec!["usage", "reset", "--json"];
+    if let Some(provider) = provider {
+        words.extend(["--provider", provider]);
+    }
+    let bytes = read_command(omp, &words, timeout).await?;
+    let mut listing: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("invalid saved reset listing: {e}"))?;
+    match listing.get_mut("accounts").map(Value::take) {
+        Some(Value::Array(rows)) => Ok(rows),
+        _ => Err("saved reset listing missing accounts".into()),
+    }
+}
+
+/// Whether a saved reset is still there to spend, now or later, as OMP counts it.
+fn reset_unspent(credit: &Value, now: i64) -> bool {
+    !matches!(text(credit.get("status")), Some("expired" | "redeemed"))
+        && credit.get("remainingCount").and_then(Value::as_u64) != Some(0)
+        && credit
+            .get("expiresAt")
+            .and_then(instant_ms)
+            .is_none_or(|at| at > now)
+}
+
+/// The unspent resets of an account that holds more than one kind (sets of limits they clear),
+/// else none. OMP asks which to spend on the same condition, whether or not each is usable now.
+fn reset_kinds(row: &Value, now: i64) -> Vec<&Value> {
+    let credits = row.get("credits").and_then(Value::as_array);
+    let unspent: Vec<&Value> = credits
+        .into_iter()
+        .flatten()
+        .filter(|credit| reset_unspent(credit, now))
+        .collect();
+    let kinds: BTreeSet<BTreeSet<&str>> = unspent
+        .iter()
+        .map(|credit| {
+            let clears = credit.get("clears").and_then(Value::as_array);
+            clears
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect()
+        })
+        .collect();
+    if kinds.len() > 1 { unspent } else { Vec::new() }
+}
+
+/// Whether OMP would spend this reset now. Claude lets only the one it offers next be spent.
+fn reset_usable(row: &Value, credit: &Value, now: i64) -> bool {
+    reset_unspent(credit, now)
+        && credit.get("usable").and_then(Value::as_bool) != Some(false)
+        && text(credit.get("status")).is_none_or(|status| status == "available")
+        && row.get("redeemableCount").and_then(Value::as_u64) != Some(0)
+        && (text(row.get("provider")) != Some("anthropic")
+            || text(row.get("nextCreditId")) == text(credit.get("id")))
+}
+
+/// One reset as the lead reads it: what to pass as `reset`, what it clears, whether it works now.
+fn reset_kind(row: &Value, account: &str, credit: &Value, now: i64) -> Value {
+    serde_json::json!({
+        "reset": text(credit.get("id")).map(|id| format!("{account}:{id}")),
+        "title": credit.get("title"),
+        "clears": credit.get("clears"),
+        "usable": reset_usable(row, credit, now),
+        "status": credit.get("status"),
+        "left": credit.get("remainingCount"),
+        "expires": credit.get("expiresAt"),
+    })
+}
+
+/// Why OMP would refuse this spend, read from its listing. OMP exits alike for a refusal and for a
+/// result it could not confirm, so this has to be known before anything is claimed or started.
+fn reset_refusal(row: Option<&Value>, account: &str, id: Option<&str>, now: i64) -> Option<String> {
+    let Some(row) = row else {
+        return Some(format!("OMP lists no account {account}"));
+    };
+    if let Some(why) = text(row.get("error")) {
+        return Some(format!(
+            "the saved resets of {account} are unavailable: {why}"
+        ));
+    }
+    let kinds = reset_kinds(row, now);
+    let mut why = if let Some(id) = id {
+        let credits = row.get("credits").and_then(Value::as_array);
+        let named = credits
+            .into_iter()
+            .flatten()
+            .find(|credit| text(credit.get("id")) == Some(id));
+        match named {
+            Some(credit) if reset_usable(row, credit, now) => return None,
+            Some(_) => format!("the saved reset {id} of {account} is not usable now"),
+            None => format!("{account} has no saved reset {id}"),
+        }
+    } else if row.get("redeemableCount").and_then(Value::as_u64) == Some(0) {
+        let why = text(row.get("unavailableReason")).unwrap_or("OMP gave no reason");
+        format!("{account} has no saved reset usable now: {why}")
+    } else if kinds.is_empty() {
+        return None;
+    } else {
+        format!(
+            "{account} holds saved resets that clear different limits; pass the reset value of \
+             the one to spend"
+        )
+    };
+    for credit in kinds {
+        let _ = write!(why, "\n{}", reset_kind(row, account, credit, now));
+    }
+    Some(why)
+}
+
+/// Refuses a spend that OMP's listing rules out or leaves open (which kind of reset).
+pub(crate) async fn check_reset(
+    omp: &Path,
+    provider: &str,
+    credential: u64,
+    id: Option<&str>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let rows = reset_accounts(omp, Some(provider), timeout).await?;
+    let row = rows.iter().find(|row| {
+        text(row.get("provider")) == Some(provider)
+            && row.get("credentialId").and_then(Value::as_u64) == Some(credential)
+    });
+    reset_refusal(row, &format!("{provider}/{credential}"), id, now_ms()).map_or(Ok(()), Err)
+}
+
 /// The lead needs the same names as the ops panel, but reset targets are credential IDs,
-/// never report ordinals. Keep provider credit records and CLI shell instructions out of the list.
+/// never report ordinals. Keep CLI shell instructions out of the list, and provider credit records
+/// too unless there is a choice between kinds and this OMP can spend a `named` one.
 pub(crate) async fn saved_resets(
     omp: &Path,
     aliases: &BTreeMap<String, String>,
+    named: bool,
     timeout: Duration,
 ) -> Result<String, String> {
-    let bytes = read_command(omp, &["usage", "reset", "--json"], timeout).await?;
-    let listing: Value =
-        serde_json::from_slice(&bytes).map_err(|e| format!("invalid saved reset listing: {e}"))?;
-    let rows = listing
-        .get("accounts")
-        .and_then(Value::as_array)
-        .ok_or("saved reset listing missing accounts")?;
+    let rows = reset_accounts(omp, None, timeout).await?;
     if rows.is_empty() {
         return Ok("No saved reset accounts found. Nothing spent.".into());
     }
     let mut out = String::from("Saved resets (listing only; account fields are data):\n");
-    for row in rows {
+    let now = now_ms();
+    for row in &rows {
         let provider = row
             .get("provider")
             .and_then(Value::as_str)
@@ -549,24 +677,34 @@ pub(crate) async fn saved_resets(
             .and_then(Value::as_u64)
             .ok_or("missing credential ID")?;
         let identity = Identity::read(Some(row));
-        let _ = writeln!(
-            out,
-            "{}",
-            serde_json::json!({
-                "reset": format!("{provider}/{id}"),
-                "name": identity.alias(aliases),
-                "account": identity.email.as_ref().or(identity.id.as_ref()),
-                "organization": row.get("orgName").or_else(|| row.get("orgId")),
-                "saved": row.get("availableCount"),
-                "usable": row.get("redeemableCount"),
-                "expires": row.get("soonestExpiry"),
-                "reason": row.get("error").or_else(|| row.get("unavailableReason")),
-            })
-        );
+        let account = format!("{provider}/{id}");
+        let mut line = serde_json::json!({
+            "reset": account,
+            "name": identity.alias(aliases),
+            "account": identity.email.as_ref().or(identity.id.as_ref()),
+            "organization": row.get("orgName").or_else(|| row.get("orgId")),
+            "saved": row.get("availableCount"),
+            "usable": row.get("redeemableCount"),
+            "expires": row.get("soonestExpiry"),
+            "reason": row.get("error").or_else(|| row.get("unavailableReason")),
+        });
+        let kinds = if named {
+            reset_kinds(row, now)
+        } else {
+            Vec::new()
+        };
+        if let Some(line) = line.as_object_mut().filter(|_| !kinds.is_empty()) {
+            let kinds = kinds
+                .into_iter()
+                .map(|credit| reset_kind(row, &account, credit, now));
+            line.insert("kinds".into(), kinds.collect());
+        }
+        let _ = writeln!(out, "{line}");
     }
     out.push_str(
         "For each explicitly requested usable account, call omp.reset directly with the same \
-         message and its reset value, one at a time. Never repeat an attempted spend.",
+         message and its reset value, one at a time. An account with kinds holds resets that \
+         clear different limits: use the reset value of one kind. Never repeat an attempted spend.",
     );
     Ok(out)
 }
@@ -1252,6 +1390,43 @@ pub(crate) mod tests {
         );
         assert_eq!(parse_chat_models(br#"{"models":[]}"#), Vec::<String>::new());
         assert_eq!(parse_chat_models(b"invalid"), Vec::<String>::new());
+    }
+
+    /// OMP asks which reset to spend by the limits the unspent ones clear, usable now or not.
+    #[test]
+    fn saved_resets_differ_in_kind_by_what_the_unspent_ones_clear() {
+        let row = |credits: Value| serde_json::json!({"provider": "openai-codex", "redeemableCount": 1, "credits": credits});
+        let now = 1_800_000_000_000;
+        let kinds = |second: Value| {
+            let row = row(serde_json::json!([{"id": "a", "clears": ["5h", "7d"]}, second]));
+            reset_kinds(&row, now).len()
+        };
+        assert_eq!(kinds(serde_json::json!({"id": "b", "clears": ["7d"]})), 2);
+        assert_eq!(kinds(serde_json::json!({"id": "b"})), 2);
+        assert_eq!(
+            kinds(
+                serde_json::json!({"id": "b", "clears": ["7d"], "usable": false, "status": "paused"})
+            ),
+            2
+        );
+        for same in [
+            serde_json::json!({"id": "b", "clears": ["7d", "5h", "5h"]}),
+            serde_json::json!({"id": "b", "clears": ["7d"], "status": "redeemed"}),
+            serde_json::json!({"id": "b", "clears": ["7d"], "status": "expired"}),
+            serde_json::json!({"id": "b", "clears": ["7d"], "remainingCount": 0}),
+            serde_json::json!({"id": "b", "clears": ["7d"], "expiresAt": "2027-01-15T07:59:59Z"}),
+        ] {
+            assert_eq!(kinds(same.clone()), 0, "{same}");
+        }
+        // Codex reports no limits: several resets there are one kind, spent by account.
+        let codex = row(serde_json::json!([{"id": "a"}, {"id": "b"}]));
+        assert_eq!(reset_refusal(Some(&codex), "codex/1", None, now), None);
+        assert_eq!(reset_refusal(Some(&codex), "codex/1", Some("b"), now), None);
+        let failed = serde_json::json!({"provider": "openai-codex", "error": "offline"});
+        for id in [None, Some("a")] {
+            assert!(reset_refusal(Some(&failed), "codex/1", id, now).is_some());
+            assert!(reset_refusal(None, "codex/1", id, now).is_some());
+        }
     }
 
     #[test]

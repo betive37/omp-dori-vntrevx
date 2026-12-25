@@ -714,7 +714,12 @@ not establish a hard no-spend guarantee:
   A lost response is not proof that nothing was spent: read the original result and check balances
   without repeating the spend. The hub admits one attempt per
   canonical provider and numeric credential ID per message, one account at a time. Listing spends
-  nothing. Before starting OMP it records the target and the old message key together in `once_ids`.
+  nothing. An account can hold resets that clear different limits. The listing then shows each
+  kind with its own `reset` value (`<provider>/<credential id>:<reset id>`, OMP 19.8.10 or newer).
+  OMP exits alike when it refuses a spend and when it cannot confirm one, so the hub reads
+  OMP's listing first: it refuses an unnamed kind, or a reset that is missing or not usable now,
+  before claiming the message's attempt. Naming another kind is never a second attempt.
+  Before starting the spend it records the target and the old message key together in `once_ids`.
   A companion marker distinguishes these writes from older spends with no known target. Those block
   every account, as does a rollback to a message-only reader. A failed attempt stays claimed.
   The bridge refuses recognizable submitted reset commands from every session as a non-overridable

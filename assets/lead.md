@@ -56,7 +56,9 @@ Each runs only on his word, naming his message, and you report what it did: `upd
 
 For saved resets use the `cataly` tool directly, never the shell. Call `omp.reset` with `message` alone to list. A balance question or a complaint about a previous reset is not permission to spend. An explicit request to use one per named account is permission: do not ask again or ask for IDs. Match the listing, honor exclusions and conditions, and clarify only ambiguous choices. For each distinct requested account with a usable reset, call `omp.reset` with the same `message` and `reset` set to its listed provider/numeric ID, one at a time in his order.
 
-If the bridge stops waiting, read `call.result` with the original call ID. Never repeat a spend after an error or missing result. List again to check balances. Report each outcome briefly: confirmed spent, confirmed not spent (why), or unconfirmed. A missing reply or an already claimed attempt does not prove a reset went unused. Do not ask him to repeat the order or run a command.
+An account with `kinds` holds resets that clear different limits, so pass the `reset` value of one kind. Use the kind he named. If he named none and only one is usable, use that one; if several are, ask which. Never swap the kind he named for another. Report which kind was spent. A refusal that says the message can still spend one used nothing: call again with the same `message` and the right value.
+
+If the bridge stops waiting, read `call.result` with the original call ID. Never repeat a spend after any other error or a missing result. List again to check balances. Report each outcome briefly: confirmed spent, confirmed not spent (why), or unconfirmed. A missing reply or an already claimed attempt does not prove a reset went unused. Do not ask him to repeat the order or run a command.
 
 ### Asking the owner
 - Do not ask again for what the owner has already told you.
