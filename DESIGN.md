@@ -273,8 +273,9 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
   Debug and LSP remain offered when owner-enabled; offered tools retain owner approvals.
   Hosted language servers are private and start on demand: neither session startup nor
   automatic diagnostics or formatting on file changes should allocate a workspace index.
-  The machine starting OMP supplies a private, low-priority LSP profile. OMP owns idle
-  shutdown and recovery. Linux limits the default Rust analyzer's data allocations at exec,
+  The machine starting OMP supplies a private, low-priority LSP profile. An unsafe or unavailable
+  profile is not loaded and does not disable OMP's LSP tools. OMP owns idle shutdown and
+  recovery. Linux limits the default Rust analyzer's data allocations at exec,
   never the hub, OMP or the lane's other commands.
   Owner-installed MCP and extensions are trusted, and their live non-stock tools are reported at startup.
 - Child environment starts empty: `PATH`, `HOME`, `TMPDIR`, `LANG`, listed provider credentials,
@@ -326,7 +327,8 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
 ### 4.4 Headless on a worker
 
 - A work session may run on a worker (`docs/design/workers.md`): the headless runtime spawns the worker's own OMP over
-  the worker's SSH stream (`worker::Place`), with no hub credentials. Its session file stays on the worker and
+  the worker's SSH stream (`worker::Place`), with no hub credentials. Admission and recovery use the
+  worker's OMP and bridge, not the local executable or its startup probe. Its session file stays on the worker and
   is recorded as `worker:<name>:<path>`; delivery and resume checks run there with the same parsers.
 - Git worktree operations, preservation checks and declared proof commands run on the worker.
   The worker uses its own bare clone per origin and a worktree per work session at a pushed commit.
@@ -334,7 +336,7 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
 - A drop ends the remote OMP; the work session is lost and comes back through the hub-restart path (decision 9) once
   the worker answers. A delivery the drop left unconfirmed is then found in the session file or ends in doubt
   (9.3); unlike a local process, the remote one ended out of the hub's sight, so its file never proves it
-  absent: only a batch carrying a relayed owner message is resent, once, in doubt. A work session for an offline
+  absent and no uncertain batch is replayed. A work session for an offline
   worker is queued and starts when the worker is reachable.
 
 ## 5. Relays and voice
@@ -822,7 +824,11 @@ path, including remote workers and shared MCP/LSP brokers. This credential isola
   OMP starts a run for either at once, and the terminal runtime's bridge steers only a streaming turn), an
   idle session a `prompt`, and a session waiting on a dialog nothing (a steer would end OMP's `ask`). OMP's
   answer to a steer or follow-up only says it was queued; the entry in the session file confirms it, and
-  OMP writes that entry only when it takes the message in. So a written batch is not in doubt while OMP
+  OMP writes that entry only when it takes the message in. Writes are serialized, not receipt waits:
+  a running session can take further input while its prior batches await confirmation. Each batch
+  keeps its own ID and is confirmed independently. Live receipts share one transcript search
+  per check, on the worker itself when it supports batched lookups. A missing marker in this
+  search is not proof of non-delivery. A written batch is not in doubt while OMP
   still holds it (its readback counts the queue, which keeps the session busy) or the session is busy (in
   a turn or a dialog), however long that takes; doubt needs a real signal: the 30 s for its entry run once
   the session is idle, from the end of the turn the batch went into (PATCH-01 rule 10), and a process that
