@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## 0.3.0 (unreleased candidate)
+
+- The owner can use `/usage-reset` to check saved resets without waking a model. Only a
+  request naming one account and an explicit count of `1` uses a reset.
+
+- Ask a work session to switch models once if a submitted command check or a linked PR check
+  fails. It keeps taking messages while waiting. You can name a specific PR check or cancel
+  the condition before it fires.
+- Work-session reports can include the original message reference without being mistaken
+  for model changes. Informational reports no longer need to name someone to reply.
+
+- New setups prefer GPT-6.2 Sol for chat and new work sessions when OMP lists it. Existing
+  model choices are kept.
+- If OMP rejects an automatic wake before a turn starts, Cataly keeps the notification for
+  the next wake and shows the error in `cataly health`. An uncertain automatic notification
+  no longer wakes the same chat to report its own delivery.
+
 - Windows Setup and updates can install a new version while another process still has
   the checked installer files open for reading. This avoids an intermittent “Access is
   denied” error without requiring administrator privileges.

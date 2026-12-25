@@ -261,6 +261,21 @@ pub(crate) fn set_omp_path(text: &str, path: &str) -> Result<String, String> {
     source::set_table_setting(text, settings, omp.span(), "path", &rendered, "path")
 }
 
+/// Keep the existing work table's spelling, including the legacy `[lanes]` name.
+pub(crate) fn set_work_model(text: &str, model: &str) -> Result<String, String> {
+    let document = source::document(text)?;
+    let root = document.get_ref();
+    let section = super::WORK_SECTION
+        .select(|key| root.contains_key(key))
+        .ok_or("[work] and [lanes] cannot be declared together")?;
+    let rendered = toml_string(model);
+    let Some(work) = root.get(section) else {
+        return Ok(append_setting(text, section, "model", &rendered));
+    };
+    let settings = work.get_ref().as_table().ok_or("[work] must be a table")?;
+    source::set_table_setting(text, settings, work.span(), "model", &rendered, "cwd")
+}
+
 /// Update Discord's watch list and, when needed, pin a previously implicit home.
 pub(crate) fn watched_channels(
     text: &str,
@@ -726,6 +741,39 @@ mod tests {
                 set_omp_path(text, path).unwrap(),
                 text.replace("= 'omp'", &format!("= {}", toml_string(path)))
             );
+        }
+    }
+
+    #[test]
+    fn adding_work_model_preserves_empty_and_nested_tables() {
+        for (before, insertion) in [
+            ("work = {} # keep\n", "model = \"fake/a\""),
+            (
+                "lanes = { oversight = { enabled = false } } # keep\n",
+                "model = \"fake/a\", ",
+            ),
+            (
+                "'work' = { oversight.enabled = false } # keep\n",
+                "model = \"fake/a\", ",
+            ),
+            (
+                "  'lanes' . oversight.enabled = false # keep\r\n",
+                "'lanes' . model = \"fake/a\"\r\n  ",
+            ),
+            ("[work] # keep\n", "model = \"fake/a\"\n"),
+            (
+                "[lanes] # keep\n[lanes.oversight]\nenabled = false\n",
+                "model = \"fake/a\"\n",
+            ),
+            (
+                "[ 'work' . oversight ] # keep\r\nenabled = false\r\n",
+                "\r\n['work']\r\nmodel = \"fake/a\"\r\n",
+            ),
+        ] {
+            let edited = set_work_model(before, "fake/a").unwrap();
+            let config = config::parse(&edited).unwrap();
+            assert_eq!(config.lanes.model.as_deref(), Some("fake/a"), "{edited}");
+            assert_eq!(edited.replacen(insertion, "", 1), before, "{edited}");
         }
     }
 
