@@ -716,6 +716,7 @@ not establish a hard no-spend guarantee:
   canonical provider and numeric credential ID per message, one account at a time. Listing spends
   nothing. An account can hold resets that clear different limits. The listing then shows each
   kind with its own `reset` value (`<provider>/<credential id>:<reset id>`, OMP 19.8.10 or newer).
+  A reset whose ID the spend would not accept is listed without that value, as not usable.
   OMP exits alike when it refuses a spend and when it cannot confirm one, so the hub reads
   OMP's listing first: it refuses an unnamed kind, or a reset that is missing or not usable now,
   before claiming the message's attempt. Naming another kind is never a second attempt.

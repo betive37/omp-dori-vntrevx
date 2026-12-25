@@ -573,20 +573,36 @@ fn reset_kinds(row: &Value, now: i64) -> Vec<&Value> {
     if kinds.len() > 1 { unspent } else { Vec::new() }
 }
 
-/// Whether OMP would spend this reset now. Claude lets only the one it offers next be spent.
+/// Whether a reset ID can name what to spend. The listing and the spend both ask this, so nothing
+/// is offered that the spend would refuse. It keeps options, spaces and separators from OMP.
+pub(crate) fn reset_id_accepted(id: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+    (1..=128).contains(&id.len()) && id.bytes().all(plain)
+}
+
+/// The ID that names this reset in a spend, if it has one. Untrimmed: OMP compares it exactly.
+fn reset_id(credit: &Value) -> Option<&str> {
+    let id = credit.get("id").and_then(Value::as_str);
+    id.filter(|id| reset_id_accepted(id))
+}
+
+/// Whether this reset can be named and OMP would spend it now. Claude lets only the one it offers
+/// next be spent.
 fn reset_usable(row: &Value, credit: &Value, now: i64) -> bool {
-    reset_unspent(credit, now)
+    let id = reset_id(credit);
+    id.is_some()
+        && reset_unspent(credit, now)
         && credit.get("usable").and_then(Value::as_bool) != Some(false)
         && text(credit.get("status")).is_none_or(|status| status == "available")
         && row.get("redeemableCount").and_then(Value::as_u64) != Some(0)
         && (text(row.get("provider")) != Some("anthropic")
-            || text(row.get("nextCreditId")) == text(credit.get("id")))
+            || row.get("nextCreditId").and_then(Value::as_str) == id)
 }
 
 /// One reset as the lead reads it: what to pass as `reset`, what it clears, whether it works now.
 fn reset_kind(row: &Value, account: &str, credit: &Value, now: i64) -> Value {
     serde_json::json!({
-        "reset": text(credit.get("id")).map(|id| format!("{account}:{id}")),
+        "reset": reset_id(credit).map(|id| format!("{account}:{id}")),
         "title": credit.get("title"),
         "clears": credit.get("clears"),
         "usable": reset_usable(row, credit, now),
@@ -613,7 +629,7 @@ fn reset_refusal(row: Option<&Value>, account: &str, id: Option<&str>, now: i64)
         let named = credits
             .into_iter()
             .flatten()
-            .find(|credit| text(credit.get("id")) == Some(id));
+            .find(|credit| reset_id(credit) == Some(id));
         match named {
             Some(credit) if reset_usable(row, credit, now) => return None,
             Some(_) => format!("the saved reset {id} of {account} is not usable now"),
@@ -625,10 +641,13 @@ fn reset_refusal(row: Option<&Value>, account: &str, id: Option<&str>, now: i64)
     } else if kinds.is_empty() {
         return None;
     } else {
-        format!(
-            "{account} holds saved resets that clear different limits; pass the reset value of \
-             the one to spend"
-        )
+        let choice = kinds.iter().any(|credit| reset_usable(row, credit, now));
+        let what = if choice {
+            "pass the reset value of the one to spend"
+        } else {
+            "none of them can be named and spent now"
+        };
+        format!("{account} holds saved resets that clear different limits; {what}")
     };
     for credit in kinds {
         let _ = write!(why, "\n{}", reset_kind(row, account, credit, now));
