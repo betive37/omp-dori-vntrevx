@@ -1,8 +1,7 @@
 //! Shell rule 0 (DESIGN 9.2) and the one shell tokeniser, for every session's shell (the lead's,
 //! each lane's and their subagents'). Rule 0 cannot be granted: no `omp usage reset` and no
 //! `omp config set` of a reset setting, because those spend a saved usage reset and no session
-//! spends on its own. The session's bridge tool is a direct call; mistaken shell invocations get
-//! a pointer to that call. When the tool name is also the `cataly` CLI, only tool operations match.
+//! spends on its own.
 //! The control socket's roles still refuse a session's owner verbs (DESIGN 8). Rule 0 guards
 //! against mistakes, not against deliberate escape.
 
@@ -24,16 +23,6 @@ const KEYWORDS: [&str; 9] = [
 /// Nesting depth for quoted commands and command substitutions.
 const NESTING: usize = 4;
 
-/// One shell line as simple-command segments of words, the way the shell splits it: `;`, `&`, `|`,
-/// `(`, `)`, backquotes, `$(` and line breaks end a segment; quotes are removed and backslash
-/// escapes applied; `${…}` stays in its word. A quoted word keeps its spaces.
-fn segments(command: &str) -> Vec<Vec<String>> {
-    words(command)
-        .into_iter()
-        .map(|segment| segment.into_iter().map(|w| w.text).collect())
-        .collect()
-}
-
 /// A word of a segment, and where the shell substitutes a command inside it: a backquote or `$(`
 /// in double quotes, or one inside an unquoted `${…}`. One in single quotes or after a backslash is
 /// text. Each is read again from where it starts, so a quote character before it in the same word
@@ -43,7 +32,7 @@ struct Word {
     subs: Vec<usize>,
 }
 
-/// [`segments`] with each word's [`Word::subs`]. `&` right after an unquoted `<` or `>` belongs to
+/// Simple-command segments with each word's substitutions. `&` right after `<` or `>` belongs to
 /// the redirection (`2>&1`, `>&2`), not a segment break. Where the shell's quoting cannot be
 /// followed here (a here-document, `$'…'`, a quote left open), every word holding a backquote or
 /// `$(` is read again whole, as written.
@@ -380,99 +369,25 @@ pub(crate) fn rule_zero(command: &str) -> bool {
     blocked_at(command, 0)
 }
 
-/// Whether a segment of `command` runs the session's own bridge tool `tool` by name, past leading
-/// assignments. OMP offers that tool only as a direct call (`loadMode: essential`, DESIGN 12.2 A13),
-/// so a mistaken shell invocation is refused before OMP would ask. For the `cataly` tool, match
-/// only namespaced operations and the two unqualified ops, never a valid CLI invocation. A path
-/// or a runner in front reaches a program on `PATH` and is judged as usual.
-pub(crate) fn runs_tool(command: &str, tool: &str) -> bool {
-    segments(command).iter().any(|words| {
-        let mut argv = words.iter().skip_while(|w| assignment(w).is_some());
-        argv.next().is_some_and(|w| w == tool)
-            && (tool != crate::omp::tools::LEAD_BRIDGE.name
-                || argv
-                    .next()
-                    .is_some_and(|op| op.contains('.') || matches!(op.as_str(), "jobs" | "answer")))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn one_tokeniser_splits_like_the_shell() {
-        assert_eq!(
-            segments(r#"a 'b c' "d\"e" x\ y; f|g && $(h i) `j`"#),
-            [
-                vec!["a", "b c", "d\"e", "x y"],
-                vec!["f"],
-                vec!["g"],
-                vec!["h", "i"],
-                vec!["j"]
-            ]
-        );
-        assert_eq!(segments("echo ${a}b $c"), [vec!["echo", "${a}b", "$c"]]);
+    fn rule_zero_refuses_shared_reset_cases() {
+        // The extension must forward every refusal here, even when the arguments are assembled.
+        let cases: HashMap<&str, Vec<String>> =
+            serde_json::from_str(include_str!("../../extension/reset-cases.json"))
+                .expect("shared reset cases");
+        for (group, commands) in cases {
+            for cmd in commands {
+                assert!(rule_zero(&cmd), "{group}: {cmd}");
+            }
+        }
     }
 
     #[test]
-    fn rule_zero_ignores_order_and_follows_indirection() {
-        for cmd in [
-            "omp usage reset",
-            "omp usage --json reset",
-            "omp usage -p anthropic reset",
-            "omp config set claudeResets.autoRedeem5h yes",
-            "x; /usr/bin/omp usage reset",
-            "o=omp; $o usage reset",
-            "o=om; ${o}p usage reset",
-            "$TOOL usage reset",
-            "env FOO=1 omp usage reset",
-            "sudo omp usage reset",
-            "echo x | xargs omp usage reset",
-            "sh -c 'omp usage reset'",
-            "env bash -c 'omp usage reset'",
-            "eval 'omp usage reset'",
-            "ssh box 'omp usage reset'",
-            "ssh box omp usage reset",
-            "echo \"$(omp usage reset)\"",
-            "if true; then omp usage reset; fi",
-            "while ! omp usage reset; do :; done",
-            "o\\mp usage reset",
-            "x=1 /opt/bin/omp usage reset",
-            // A leading redirection, with or without a descriptor number, runs what follows.
-            "2>/dev/null omp usage reset",
-            "2>&1 omp usage reset",
-            ">&2 omp usage reset",
-            "x; 2> err omp usage reset",
-            // A substitution in double quotes runs, also inside a quoted command line.
-            "echo \"`omp usage reset`\"",
-            "echo \"a $(omp usage reset) b\"",
-            "sh -c \"echo \\`omp usage reset\\`\"",
-            "sh -c 'echo \"$(omp usage reset)\"'",
-            // A quote character before a substitution in the same word hides nothing.
-            "echo \"Don't run $(omp usage reset)\"",
-            "git commit -m \"it's done: $(omp usage reset)\"",
-            "echo \"it's `omp usage reset`\"",
-            "echo \"$(true) don't $(omp usage reset)\"",
-            "eval \"echo '$(omp usage reset)'\"",
-            "echo \"'$(omp usage reset)'\"",
-            "echo \"${x:-it's} $(omp usage reset)\"",
-            // A value set aside for later runs where the variable is used.
-            "x='$(omp usage reset)'; eval \"$x\"",
-            "x='echo $(omp usage reset)'; sh -c \"$x\"",
-            "x='a $(omp usage reset)'; eval $x",
-            "export x='$(omp usage reset)'; eval \"$x\"",
-            // A here-document, `$'…'` or a quote left open is read as written, its quotes perhaps
-            // literal.
-            "cat <<EOF\nit's\n$(omp usage reset)\nEOF",
-            "sh <<EOF\necho it's $(omp usage reset)\nEOF",
-            "cat <<X\n\"'\"'$(omp usage reset)'\"'\"\nX",
-            "echo $'\\'' $(omp usage reset)",
-            // A substitution inside an unquoted `${…}` runs.
-            "echo ${x:-$(omp usage reset)}",
-        ] {
-            assert!(rule_zero(cmd), "{cmd}");
-        }
+    fn rule_zero_allows_unrelated_commands_and_literal_examples() {
         // The `cataly` CLI is the roles' business (DESIGN 8), and words that only name a command
         // are text: rule 0 refused all of these before 0.2.9.
         for cmd in [
@@ -501,55 +416,9 @@ mod tests {
             "cargo test 2>&1 | tail -5",
             "echo ${x:-$(date)} \"it's $(date)\"",
             "cat <<EOF\nit's\n$(date)\nEOF",
-        ] {
-            assert!(!rule_zero(cmd), "{cmd}");
-        }
-    }
-
-    #[test]
-    fn every_runner_in_front_of_a_spend_is_refused() {
-        for prefix in [
-            "env",
-            "sudo",
-            "xargs",
-            "timeout 5",
-            "nohup",
-            "nice -n 5",
-            "exec",
-            "command",
-            "time",
-            "stdbuf -oL",
-            "setsid",
-            "ssh box",
-        ] {
-            let cmd = format!("{prefix} omp usage reset");
-            assert!(rule_zero(&cmd), "{cmd}");
-        }
-        for cmd in ["find . -name x", "watch -n1 ls", "timeout 5 cargo test"] {
-            assert!(!rule_zero(cmd), "{cmd}");
-        }
-    }
-
-    #[test]
-    fn rule_zero_reads_env_split_strings_and_find_actions() {
-        for cmd in [
-            "doas omp usage reset",
-            "env -S 'omp usage reset'",
-            "env -S'omp usage reset'",
-            "env -iS 'omp usage reset'",
-            "env --split-string='omp usage reset'",
-            "env -u HOME -S 'omp usage' reset",
-            "sudo env -S 'omp usage reset'",
-            "find . -exec omp usage reset \\;",
-            "find . -execdir omp usage reset {} +",
-            "find . -ok omp usage reset ';'",
-            "find . -name x -okdir sudo omp usage reset \\;",
-            "find . -exec sh -c 'omp usage reset' \\;",
-            "nice find . -exec omp usage reset \\;",
-        ] {
-            assert!(rule_zero(cmd), "{cmd}");
-        }
-        for cmd in [
+            "find . -name x",
+            "watch -n1 ls",
+            "timeout 5 cargo test",
             "doas ls",
             "env -S 'cargo test' --quiet",
             "env -u HOME ls",
@@ -576,56 +445,5 @@ mod tests {
             let verdict = rx.recv_timeout(std::time::Duration::from_secs(10));
             assert!(verdict.is_ok(), "{prefix}");
         }
-    }
-
-    #[test]
-    fn a_line_that_runs_the_sessions_own_tool_by_name_is_found() {
-        // The owner's lead's lines (DESIGN 12.2 A13), with redirections, pipes and chains.
-        for cmd in [
-            "cataly_lead onboarding.start 2>&1; echo ---; cataly_lead requests 2>&1",
-            "cataly_lead question.ask --help 2>&1 | head -30",
-            "cataly_lead --help 2>&1 | head -60",
-            "cataly_lead request.close --id 1 --text \"a; b\" 2>&1; cataly_lead request.next --id 2",
-            "ls && X=1 cataly_lead requests",
-            "cataly_lead requests; cataly lead send hi",
-        ] {
-            assert!(runs_tool(cmd, "cataly_lead"), "{cmd}");
-        }
-        assert!(runs_tool(
-            "cataly_lane report --kind progress",
-            "cataly_lane"
-        ));
-        for cmd in [
-            "cataly lead send hi",
-            "cataly onboarding.start",
-            "/usr/bin/cataly_lead requests",
-            "env cataly_lead requests",
-            "grep -rn cataly_lead src",
-            "echo 'cataly_lead requests'",
-            "cataly_lane report",
-            "",
-        ] {
-            assert!(!runs_tool(cmd, "cataly_lead"), "{cmd}");
-        }
-        for cmd in [
-            "cataly work.status",
-            "cataly chat.restart",
-            "echo before; X=1 cataly lane.open 2>&1 | head",
-            "cataly jobs",
-            "cataly answer",
-        ] {
-            assert!(runs_tool(cmd, "cataly"), "{cmd}");
-        }
-        for cmd in [
-            "cataly chat status",
-            "cataly work interrupt session",
-            "cataly status work session",
-            "cataly lead status",
-            "cataly lane answer session dialog true",
-            "cataly --help",
-        ] {
-            assert!(!runs_tool(cmd, "cataly"), "{cmd}");
-        }
-        assert!(runs_tool("cataly_work report", "cataly_work"));
     }
 }

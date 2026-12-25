@@ -271,7 +271,7 @@ fn hello(hub: &TestHub, rec: &Value) -> (Bridge, Value) {
 
 const SUB_NO_TOOL: &str = "a subagent has no Cataly tool";
 
-/// A lead subagent has the lead's role for shell rules only; the hub runs no Cataly op for it.
+/// A lead subagent inherits the reset guard, not the lead's authority.
 #[test]
 fn lead_subagent_cannot_run_the_lead_tool() {
     let (mut hub, work) = lane_hub("");
@@ -298,7 +298,7 @@ fn lead_subagent_cannot_run_the_lead_tool() {
     hub.stop();
 }
 
-/// A lane's subagent connection gets the lane's shell rules but cannot run the lane tool.
+/// A lane's subagent inherits the reset guard but cannot run the lane tool.
 #[test]
 fn lane_subagent_cannot_run_the_lane_tool() {
     let (mut hub, _) = lane_hub("");
@@ -313,6 +313,11 @@ fn lane_subagent_cannot_run_the_lane_tool() {
     );
     assert_eq!(welcome["role"], "lane", "{welcome}");
     assert_eq!(welcome["tools"], json!([]));
+    let veto = sub.call(
+        "bridge.shell",
+        json!({"tool":"bash", "session":"lane-sub", "command":"omp config set claudeResets.autoRedeem5h yes"}),
+    );
+    assert_eq!(veto["allow"], false, "{veto}");
     let v = sub.lane_tool(
         "sub-report",
         &json!("lane-sub"),
@@ -1854,10 +1859,9 @@ fn quiet_proof_reaches_the_lead_once_after_a_crash_before_the_stream_wake() {
     hub.stop();
 }
 
-/// The command passes but leaves tracked changes after the first check for unsent work.
-/// With no result card, Cataly needs both the pass and the subsequent return.
+/// The requested check changes the index. Cataly gets its pass once, not a second Git verdict.
 #[test]
-fn quiet_proof_reports_a_return_before_close_to_cataly() {
+fn quiet_proof_reports_a_passing_check_that_stages_changes_once() {
     let (mut hub, work) =
         lane_hub("[cataly]\nmodel = 'fake/chat'\nautostart = false\nwork_threads = 'cataly'\n");
     git(&work, &["init", "-q"]);
@@ -1870,8 +1874,10 @@ fn quiet_proof_reports_a_return_before_close_to_cataly() {
     );
     lane(&hub, "submit", &json!({ "key": "changed" })).unwrap();
     hub.until(WAIT, || {
-        (record(&hub, "changed")["state"] == "rejected").then_some(())
+        (record(&hub, "changed")["state"] == "closed").then_some(())
     });
+    assert_eq!(record(&hub, "changed")["outcome"], "completed");
+    assert_eq!(git(&work, &["show", ":change"]), b"new work");
     let db = recovery::db(&hub);
     let mut query = db
         .prepare("SELECT json_extract(fields, '$.proof') FROM events WHERE kind = 'work.submitted' ORDER BY id")
@@ -1881,14 +1887,14 @@ fn quiet_proof_reports_a_return_before_close_to_cataly() {
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    assert_eq!(proofs.len(), 2, "{proofs:?}");
+    assert_eq!(proofs.len(), 1, "{proofs:?}");
     assert!(proofs[0].contains("pass command git"), "{proofs:?}");
-    assert!(proofs[1].contains("fail unsent work"), "{proofs:?}");
+    assert!(!proofs[0].contains("fail"), "{proofs:?}");
     hub.stop();
 }
 
 #[test]
-fn look_only_submission_keeps_dirty_files_that_block_a_writer() {
+fn closing_a_writer_and_submitting_a_review_leave_existing_edits_alone() {
     let (mut hub, work) = lane_hub("");
     let repo = pushed_repo(&work);
     let file = repo.join("a.txt");
@@ -1896,8 +1902,9 @@ fn look_only_submission_keeps_dirty_files_that_block_a_writer() {
     start(&mut hub);
 
     open(&hub, "writer", &json!({"cwd": repo}));
-    let why = lane(&hub, "close", &json!({"key": "writer"})).unwrap_err();
-    assert!(why.contains("unsent work"), "{why}");
+    lane(&hub, "close", &json!({"key": "writer"})).unwrap();
+    assert_eq!(record(&hub, "writer")["outcome"], "completed");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "unfinished draft");
 
     open(&hub, "review", &json!({"cwd": repo, "look_only": true}));
     lane(&hub, "submit", &json!({"key": "review"})).unwrap();
@@ -1951,29 +1958,78 @@ fn look_only_close_requires_declared_checks_not_a_push() {
     assert_eq!(record(&hub, "review")["outcome"], "completed");
     assert_eq!(std::fs::read_to_string(file).unwrap(), "local change");
     open(&hub, "writer", &json!({"cwd": repo}));
-    let why = lane(&hub, "close", &json!({"key": "writer"})).unwrap_err();
-    assert!(why.contains("commits on no remote"), "{why}");
+    lane(&hub, "close", &json!({"key": "writer"})).unwrap();
+    assert_eq!(record(&hub, "writer")["outcome"], "completed");
+    assert_eq!(git(&repo, &["show", "HEAD:a.txt"]), b"local change");
+    assert_eq!(git(&repo, &["show", "origin/main:a.txt"]), b"original");
     hub.stop();
 }
 
-/// Failed proof and unsent work go back to the session; passing proof closes automatically.
+/// A plain request needs no citation or checks. Completion does not authorize deleting local work.
+#[test]
+fn submission_without_checks_keeps_dirty_and_unpushed_worktrees() {
+    let (_fake, mut hub, work) = discord_lane_hub();
+    let repo = pushed_repo(&work);
+    let (mut bridge, meta) = lead_bridge(&hub);
+    for key in ["dirty", "unpushed"] {
+        let tree = work.join(key);
+        let mut input = json!({
+            "op": "work.open", "key": key, "title": "Local draft",
+            "request": "Leave a draft for review.", "cwd": repo,
+            "worktree": {"path": tree, "branch": key, "base": "HEAD"}
+        });
+        if key == "unpushed" {
+            input["checks"] = json!([]);
+        }
+        let (text, error) = lead_tool(&mut bridge, &meta["session"], key, input);
+        assert!(!error && text.contains("started"), "{text}");
+        let rec = record(&hub, key);
+        assert!(first_prompt(&hub, &rec["session_file"]).contains("Leave a draft for review."));
+        assert!(stored_record(&hub, key)["origin"].is_null());
+        assert_eq!(lane(&hub, "drift", &json!({})).unwrap(), json!([]));
+        std::fs::write(tree.join("a.txt"), "local draft").unwrap();
+        if key == "unpushed" {
+            git(&tree, &["commit", "-qam", "local draft"]);
+        }
+        let (mut lane_bridge, _) = hello(&hub, &rec);
+        let submitted = lane_bridge.lane_tool("finish", &rec["session_id"], json!({"op":"submit"}));
+        assert_eq!(submitted["error"], false, "{submitted}");
+        let closed = hub.until(WAIT, || {
+            let r = record(&hub, key);
+            (r["state"] == "closed").then_some(r)
+        });
+        assert_eq!(closed["outcome"], "completed", "{closed}");
+        assert_eq!(closed["worktrees"], json!([tree]));
+        assert!(closed["receipt"].to_string().contains("kept"), "{closed}");
+        assert_eq!(
+            std::fs::read_to_string(tree.join("a.txt")).unwrap(),
+            "local draft"
+        );
+        if key == "unpushed" {
+            assert_eq!(git(&tree, &["show", "HEAD:a.txt"]), b"local draft");
+            assert_eq!(git(&tree, &["show", "origin/main:a.txt"]), b"original");
+        }
+    }
+    hub.stop();
+}
+
+/// Failed command checks go back to the session; passing proof closes automatically.
 /// A crash after the close intent resumes the close from its step.
 #[test]
 fn submission_returns_failures_and_close_survives_a_crash() {
     let (mut hub, work) = lane_hub("");
-    let repo = work.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-q"]);
-    std::fs::write(repo.join("a.txt"), "1").unwrap();
-    git(&repo, &["add", "a.txt"]);
-    git(&repo, &["commit", "-qm", "one"]);
+    let repo = pushed_repo(&work);
     start(&mut hub);
     open(
         &hub,
         "c-fail",
         &json!({ "checks": [{ "kind": "command", "argv": ["false"] }] }),
     );
-    open(&hub, "c-git", &json!({ "cwd": repo }));
+    open(
+        &hub,
+        "c-git",
+        &json!({ "cwd": repo, "checks": [{"kind":"command", "argv":["git", "diff", "--quiet"]}] }),
+    );
     std::fs::write(repo.join("a.txt"), "2").unwrap();
     for key in ["c-fail", "c-git"] {
         let out = lane(
@@ -1990,7 +2046,10 @@ fn submission_returns_failures_and_close_survives_a_crash() {
             (r["state"] == "rejected").then_some(r)
         })
     };
-    for (key, expected) in [("c-fail", "fail command"), ("c-git", "unsent work")] {
+    for (key, expected) in [
+        ("c-fail", "fail command false"),
+        ("c-git", "fail command git"),
+    ] {
         let failed = rejected(key);
         let file = failed["session_file"].as_str().unwrap();
         hub.until(WAIT, || {
@@ -2000,6 +2059,16 @@ fn submission_returns_failures_and_close_survives_a_crash() {
             .then_some(())
         });
     }
+    // The requested check covers only unstaged changes. The index can stay dirty on resubmission.
+    git(&repo, &["add", "a.txt"]);
+    lane(&hub, "submit", &json!({"key": "c-git"})).unwrap();
+    let retried = hub.until(WAIT, || {
+        let r = record(&hub, "c-git");
+        (r["state"] == "closed").then_some(r)
+    });
+    assert_eq!(retried["outcome"], "completed", "{retried}");
+    assert!(retried["receipt"].to_string().contains("pass command git"));
+    assert_eq!(git(&repo, &["show", ":a.txt"]), b"2");
     // Successful proof needs no vote. The submitted evidence is masked before it leaves the hub.
     open(&hub, "c-ok", &json!({}));
     let evidence = "report 1, log /home/someone/proj/test.log";
@@ -2289,7 +2358,7 @@ fn model_barrier_tells_a_headless_lane_once(hub: &TestHub, b: &mut Bridge, key: 
     assert_eq!(check(), Value::Null, "a passing turn clears the finding");
 }
 
-/// Retired per-lane rules no longer veto commands; rule 0, bridge identity and model guards stay.
+/// The lane bridge still enforces the reset guard and reports model mismatches.
 #[test]
 fn shell_keeps_rule_zero_without_lane_grants() {
     let (mut hub, _) = lane_hub("");
@@ -2298,30 +2367,17 @@ fn shell_keeps_rule_zero_without_lane_grants() {
     let rec = record(&hub, "s-1");
     let (mut b, answer) = hello(&hub, &rec);
     assert_eq!(answer["shell"], true);
-    let shell = |b: &mut Bridge, command: &str| {
-        b.call(
-            "bridge.shell",
-            json!({ "tool": "bash", "command": command, "session": rec["session_id"] }),
-        )
-    };
-    assert_eq!(shell(&mut b, "ls -la")["allow"], true);
-    assert_eq!(shell(&mut b, "git push origin main")["allow"], true);
-    assert_eq!(shell(&mut b, "rm -rf scratch")["allow"], true);
-    // The lane's own tool named in bash is refused with a pointer to the direct call (DESIGN 12.2
-    // A13); the tool name by path is judged by the rules as usual.
-    for tool in ["cataly_work", "cataly_lane"] {
-        let report = format!("{tool} report --kind progress --text 'ready' 2>&1 | head -5");
-        for line in [&report, &format!("ls; {report}")] {
-            let refused = shell(&mut b, line).to_string();
-            let pointer = "\"allow\":false,\"reason\":\"No command ran: cataly_lane is a tool";
-            assert!(refused.contains(pointer), "{refused}");
-        }
-    }
-    assert_eq!(
-        shell(&mut b, "/tmp/cataly_lane report --text 'git push'")["allow"],
-        true
+    let veto = b.call(
+        "bridge.shell",
+        json!({ "tool": "bash", "command": "omp usage reset", "session": rec["session_id"] }),
     );
-    assert_eq!(shell(&mut b, "omp usage reset")["allow"], false);
+    assert_eq!(veto["allow"], false, "{veto}");
+    assert!(
+        veto["reason"]
+            .as_str()
+            .unwrap()
+            .contains("built-in shell rule 0")
+    );
     assert!(
         lane(
             &hub,
@@ -2331,29 +2387,7 @@ fn shell_keeps_rule_zero_without_lane_grants() {
         .unwrap_err()
         .contains("unknown work-session op")
     );
-    assert_eq!(
-        b.call("bridge.shell", json!({ "tool": "bash", "command": 7 }))["allow"],
-        false,
-        "no command string"
-    );
-    // A subagent spawn needs the session on disk (EXT req. 34).
-    assert_eq!(
-        b.call("bridge.shell", json!({ "tool": "task", "saved": false }))["allow"],
-        false
-    );
-    assert_eq!(
-        b.call("bridge.shell", json!({ "tool": "task", "saved": true }))["allow"],
-        true
-    );
     model_barrier_tells_a_headless_lane_once(&hub, &mut b, "s-1");
-    // A session that belongs to no open lane is blocked.
-    lane(
-        &hub,
-        "stop",
-        &json!({ "key": "s-1", "reason": "done with it" }),
-    )
-    .unwrap();
-    assert_eq!(shell(&mut b, "ls")["allow"], false);
     hub.stop();
 }
 
@@ -3434,7 +3468,7 @@ fn owner_says(fake: &FakeDiscord, hub: &TestHub, base: u64, text: &str) -> Cited
 }
 
 #[test]
-fn owner_word_closes_unsent_work_and_failed_checks_without_reasking() {
+fn owner_word_waives_failed_checks_without_discarding_local_work() {
     let (fake, mut hub, work) = discord_lane_hub();
     let repo = pushed_repo(&work);
     open(
@@ -3449,7 +3483,7 @@ fn owner_word_closes_unsent_work_and_failed_checks_without_reasking() {
     let session = &meta["session"];
     let call = json!({"op": "lane.close", "key": "owner-close"});
     let (why, error) = lead_tool(&mut bridge, session, "close-guard", call.clone());
-    assert!(error && why.contains("unsent work"), "{why}");
+    assert!(error && why.contains("fail command false"), "{why}");
     let words = owner_says(
         &fake,
         &hub,
@@ -4964,10 +4998,9 @@ fn nonstock_capabilities_reach_status_and_stay_scoped_to_live_connections() {
     });
 }
 
-/// Shell veto preserves harmless work and steers the lead to direct tool calls without granting
-/// permission to spend.
+/// Only the fake bridge sees this command string; the reset guard must refuse it.
 #[test]
-fn the_leads_shell_veto_refuses_spend_and_requires_direct_tool_calls() {
+fn the_leads_shell_veto_points_to_the_owner_bound_reset_operation() {
     let (mut hub, work) = lane_hub("");
     let text = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&format!(
@@ -4982,14 +5015,10 @@ fn the_leads_shell_veto_refuses_spend_and_requires_direct_tool_calls() {
     let (listed, error) = lead_tool(&mut b, &s, "list", json!({ "op": "lane.status" }));
     assert!(!error, "{listed}");
     assert_eq!(serde_json::from_str::<Value>(&listed).unwrap(), json!([]));
-    let shell = |b: &mut Bridge, command: &str| {
-        b.call(
-            "bridge.shell",
-            json!({ "tool": "bash", "command": command, "session": s }),
-        )
-    };
-    // The veto points the lead back to the owner-bound op, even for a listing.
-    let refused = shell(&mut b, "omp usage reset");
+    let refused = b.call(
+        "bridge.shell",
+        json!({ "tool": "bash", "command": "omp usage reset", "session": s }),
+    );
     assert_eq!(refused["allow"], false);
     let why = refused["reason"].as_str().unwrap();
     assert!(
@@ -4998,29 +5027,6 @@ fn the_leads_shell_veto_refuses_spend_and_requires_direct_tool_calls() {
             && why.contains("without asking again"),
         "{refused}"
     );
-    // A `cataly` line passes the veto: the socket's roles refuse a session's owner verbs (DESIGN 8;
-    // `lead.rs` checks that), so rule 0 no longer refuses it (it did before 0.2.9).
-    assert_eq!(shell(&mut b, "cataly chat send hello")["allow"], true);
-    // The lead's own tool named in bash (the owner's line) is refused with a pointer to the direct
-    // call, which is the only form OMP offers (DESIGN 12.2 A13). This bridge did not announce the
-    // renamed tools, so the pointer names the tool it registered, for either spelling of the line.
-    for line in [
-        "cataly work.status 2>&1; echo ---; cataly jobs",
-        "cataly_lead lane.status 2>&1; echo ---; cataly_lead jobs",
-    ] {
-        let own = shell(&mut b, line);
-        assert_eq!(own["allow"], false, "{line}: {own}");
-        assert!(
-            own["reason"]
-                .as_str()
-                .unwrap()
-                .contains("Call cataly_lead directly as a tool call"),
-            "{line}: {own}"
-        );
-    }
-    assert_eq!(shell(&mut b, "cataly job run nightly")["allow"], true);
-    assert_eq!(shell(&mut b, "ls ~/.config")["allow"], true);
-    assert_eq!(shell(&mut b, "cataly status")["allow"], true);
     drop(b);
     hub.stop();
 }
@@ -5214,15 +5220,27 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
     // opens a second lane with a thread of its own (Discord nests no threads, so it sits beside
     // the first in the channel).
     let split = 800_000_000_000_000_103u64;
-    fake.say(FakeDiscord::message(
-        &thread_a,
-        split,
-        OWNER,
-        "do the session check in a new thread",
-    ));
+    let request = format!(
+        "do the session check in a new thread\n{}\nInclude the logout timeout.",
+        "Check both contexts. ".repeat(26)
+    );
+    fake.say(FakeDiscord::message(&thread_a, split, OWNER, &request));
+    let source = format!("discord:{thread_a}/{split}");
+    let db = recovery::db(&hub);
+    let message = split.to_string();
     hub.until(WAIT, || {
-        holds(&a["session_file"], "do the session check in a new thread").then_some(())
+        db.query_row(
+            "SELECT 1 FROM handoffs h
+             JOIN receipts r ON r.target=h.target AND r.request_id=h.request_id
+             JOIN inbox i ON i.id=r.inbox_id
+             WHERE h.target='login-fix' AND h.relay='discord' AND h.message=?1
+             AND h.state IN ('handed','delivered') AND i.state='delivered'",
+            [&message],
+            |_| Ok(()),
+        )
+        .ok()
     });
+    assert!(holds(&a["session_file"], "Include the logout timeout."));
     assert!(!holds(&lead_file, "do the session check"));
     lb.lane_tool(
         "r2",
@@ -5232,15 +5250,31 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
     );
     let wt_b = work.join("wt-b");
     let open_b = json!({
-        "op": "lane.open", "key": "session-check", "title": "Check sessions",
-        "brief": "Check sessions.", "checks": [{ "kind": "command", "argv": ["true"] }],
-        "thread_from": format!("discord:{thread_a}/{split}"),
+        "op": "work.open", "key": "session-check", "title": "Check sessions",
+        "checks": [{ "kind": "command", "argv": ["true"] }],
+        "thread_from": source,
         "kickoff": "Checking sessions; done when the check true passes.",
         "cwd": repo, "worktree": { "path": wt_b, "branch": "lane-b", "base": "HEAD" },
     });
     let (text, err) = lead_tool(&mut b, &s, "l2", open_b);
     assert!(!err && text.contains("started"), "{text}");
     let bb = record(&hub, "session-check");
+    assert_eq!(stored_record(&hub, "session-check")["origin"], source);
+    let prompt = first_prompt(&hub, &bb["session_file"]);
+    assert!(
+        prompt.contains("do the session check in a new thread"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Include the logout timeout."), "{prompt}");
+    // A source handed to the first lane is not authority over its sibling.
+    let (why, refused) = lead_tool(
+        &mut b,
+        &s,
+        "wrong-stop",
+        json!({"op":"work.stop", "key":"session-check", "message":source}),
+    );
+    assert!(refused && why.contains("owner message"), "{why}");
+    assert_eq!(record(&hub, "session-check")["live"], true);
     let thread_b = bb["thread"]
         .as_str()
         .unwrap()
@@ -5307,13 +5341,12 @@ fn first_prompt(hub: &TestHub, file: &Value) -> String {
                     .as_str()
                     .map(str::to_string)
             })
-            .filter(|t| t.contains("Work session instructions"))
     })
 }
 
 /// Cataly writes no request: `work.open` names the owner's message, and the work session starts
 /// from its text as Cataly received it, without Cataly's answer instructions, plus Cataly's one-line
-/// note. Without an owner message to start from, or naming one that is not his, nothing opens.
+/// note. With neither a request nor a verified source, nothing opens.
 #[test]
 fn a_work_session_starts_from_the_owners_own_words() {
     let fake = FakeDiscord::start();
@@ -5355,7 +5388,10 @@ fn a_work_session_starts_from_the_owners_own_words() {
         input
     };
     let (text, err) = lead_tool(&mut b, &s, "o1", open("no-words", json!({})));
-    assert!(err && text.contains("give origin"), "{text}");
+    assert!(
+        err && text.contains("request, origin or thread_from"),
+        "{text}"
+    );
     let bot = FakeDiscord::message(CH, 800_000_000_000_000_122, support::discord::BOT, "hi");
     fake.say(bot);
     let (text, err) = lead_tool(
@@ -6638,7 +6674,7 @@ fn close_published_symlink_worktree(legacy: bool, missing_link: bool) {
     std::os::unix::fs::symlink(&work, &link).unwrap();
     let given = link.join("lane-tree");
     start(&mut hub);
-    // Close runs signals after the unsent-work check but before the preservation boundary.
+    // The requested check runs before the preservation boundary.
     let argv = if missing_link {
         json!(["rm", link])
     } else {

@@ -168,7 +168,7 @@ export class Bridge {
 	wire: Wire | undefined; private live: Wire | undefined; connecting = false; shutting = false; lastRx = 0; attempt = 0;
 	pending = new Map<number, (v: Json | undefined, refused?: boolean) => void>();
 	next = 1; seq = 0; queue: string[] = []; queued = 0; dropped = 0;
-	warned = false; lastAnswer = false; shell = false; fallbackTo = "";
+	warned = false; lastAnswer = false; fallbackTo = "";
 	jobs = new Set<string>(); pin: string | undefined;
 	// Terminal sessions (DESIGN 4.3): change mark, commands applying, order, delivery outcomes, open forms.
 	tern = false; changing = 0; applying = 0; chain = Promise.resolve(); private activeTurn?: string;
@@ -187,7 +187,7 @@ export class Bridge {
 
 	/** Session start or switch: a candidate connects; anything else stays inert (EXT req. 1-3). A subagent of an
 	 * accepted session connects as `sub` with its parent: its spawner's session in this realm, else (inside a hub
-	 * launch) its header's parent file, which the hub resolves. Its veto stands first, so no verdict blocks (EXT req. 9). */
+	 * launch) its header's parent file, which the hub resolves. Protect saved resets even during its first hello. */
 	async consider(ctx: Ctx, transition?: Json): Promise<void> {
 		const sub = ctx?.agent?.kind === "sub";
 		if (sub && (this.wired || this.parent)) return;
@@ -213,7 +213,7 @@ export class Bridge {
 			const header = this.token ? safe(() => ctx.sessionManager.getHeader()?.parentSession) : undefined;
 			[this.parent, this.token] = [owners.get(String(ctx.agent.parentId)) ?? header ?? "", undefined];
 			if (!this.parent) return;
-			this.pi.on("tool_call", (e, c) => this.veto(e, c));
+			this.pi.on("tool_call", this.toolCall);
 		} else if (!this.token && !marked(ctx)) return;
 		[this.ctx, this.session, this.sessionFile] = [ctx, id, file];
 		if (!sub && ctx.mode === "rpc" && this.deps.env.CATALY_MANAGED_SUPERKIT === "on") this.keywordEnabled = await keywordSettings(ctx);
@@ -301,7 +301,6 @@ export class Bridge {
 		if (typeof answer.key === "string") this.key = answer.key;
 		if (typeof answer.guidance === "string") this.guidance = answer.guidance;
 		if ("pin" in answer || this.role !== "lane") this.pin = typeof answer.pin === "string" ? answer.pin : undefined;
-		if (answer.shell !== undefined) this.shell = Boolean(answer.shell);
 		if (typeof answer.tern === "boolean") this.tern = answer.tern;
 		if (Array.isArray(answer.tools) || this.role !== previousRole) this.set_tools(answer);
 		// The authenticated hub supplies a machine-local path only for enrolled sessions.
@@ -318,7 +317,7 @@ export class Bridge {
 			else if (wire === this.wire) this.live = wire;
 			return;
 		}
-		[this.switchTo, this.key, this.guidance, this.pin, this.shell, this.tern] = [undefined, undefined, "", undefined, false, false];
+		[this.switchTo, this.key, this.guidance, this.pin, this.tern] = [undefined, undefined, "", undefined, false];
 		this.queue.length = this.queued = this.dropped = 0;
 		owners.delete(agent); this.closed(); wire?.close(); this.status(undefined);
 	}
@@ -400,9 +399,9 @@ export class Bridge {
 		return promise;
 	}
 
-	/** Only an unsent veto or model check may wait for a welcome, within its original deadline.
+	/** Only an unsent reset or model check may wait for a welcome, within its original deadline.
 	 * A reconnect rotates the key, not the session or the role that owns the call. Never replay a request. */
-	private async verdict(method: "bridge.shell" | "bridge.model", facts: (file: string) => Json | Promise<Json>): Promise<{ answer?: Json; offline?: string }> {
+	private async verdict(method: "bridge.shell" | "bridge.model", facts: () => Json): Promise<{ answer?: Json; offline?: string }> {
 		const deadline = performance.now() + SHELL_MS, remaining = () => deadline - performance.now(), { session, revision, parent } = this;
 		let file = this.sessionFile;
 		// OMP can mutate its session manager before the switch hook, or switch away and back between polls.
@@ -415,8 +414,8 @@ export class Bridge {
 		if (!current()) return changed;
 		if (!wire || this.connecting || !this.key || remaining() <= 0)
 			return { offline: !wire ? "the connection to Cataly is down" : "Cataly has not accepted this session's connection" };
-		const params = await withTimeout(Promise.resolve(facts(file)), remaining()), ms = remaining();
-		if (!params || ms <= 0 || wire !== this.wire || !current()) return changed;
+		const params = facts(), ms = remaining();
+		if (ms <= 0 || wire !== this.wire || !current()) return changed;
 		const answer = await this.request(method, { session, ...params }, ms);
 		return wire === this.wire && current() ? { answer: remaining() > 0 ? answer : undefined } : changed;
 	}
@@ -487,9 +486,8 @@ export class Bridge {
 		this.wired = true; const pi = this.pi;
 		this.timer(() => this.capabilities(true), HEARTBEAT_MS, true);
 		pi.on("before_agent_start", async (e, ctx) => (await this.barrier(ctx), this.guide(e, ctx)));
-		// Lane and terminal hooks, added only once the hub said they apply (EXT req. 1, 32, 34, 38, 42).
-		if ((this.shell || this.tern) && !this.parent)
-			pi.on("tool_call", (e, ctx) => (this.tern && e.toolName === "ask" ? this.form(e, ctx) : this.shell ? this.veto(e, ctx) : undefined));
+		// A subagent already installed this hook before its first hello.
+		if (!this.parent) pi.on("tool_call", this.toolCall);
 		if (this.tern) [pi.on("session_before_switch", this.guard), pi.on("session_before_branch", this.guard), pi.on("session_before_tree", this.guard)];
 		pi.on("retry_fallback_applied", e => void (this.fallbackTo = e.to));
 		pi.on("session_stop", (_e, ctx) => this.stop(ctx));
@@ -622,18 +620,20 @@ export class Bridge {
 			: `The user answered (at ${won.by}): ${JSON.stringify(won.answer)}` };
 	}
 
-	/** Shell and spawn calls (EXT req. 32-35): the hub judges their facts; no answer blocks. */
-	async veto(e: ToolCallEvent, ctx: Ctx): Promise<ToolCallEventResult | undefined> {
-		const tool = String(e.toolName ?? "");
-		if (tool !== "bash" && tool !== "task") return undefined;
-		const { answer, offline } = await this.verdict("bridge.shell", async file => ({
-			agent: ctx?.agent?.id, call: e.toolCallId, tool, command: (e.input as Json | undefined)?.command,
-			saved: tool === "task" && file !== "" && (await Bun.file(file).exists()),
-		}));
-		if (answer?.allow) return undefined;
-		const silent = `No command ran: ${offline ?? "Cataly did not answer within 2 s"}. Report a blocker (kind waiting).`;
-		return { block: true, reason: String(answer?.reason || silent) };
-	}
+	/** OMP approves tools. Only forms and possible reset spends need the hub; Rust alone decides on a spend. */
+	private toolCall = (e: ToolCallEvent, ctx: Ctx) => {
+		if (this.tern && e.toolName === "ask") return this.form(e, ctx);
+		const command = e.toolName === "bash" && (this.parent || this.role !== "none") && (e.input as Json)?.command;
+		if (typeof command !== "string" || !/reset|[rset]['"\\]|\$/i.test(command)) return;
+		if (/^\s*(?:[ef]?grep|rg|git|echo|printf|cat|tee)\s/.test(command) && !/[;&|(`\n]/.test(command)) return;
+		if (/^\s*(?:cat|tee)\s+<<-?[ \t]*(['"])(\w+)\1[^\n;&|(`]*\n[\s\S]*\n\t*\2\s*$/.test(command)) return;
+		const text = command.replace(/\\\r?\n|['"\\]/g, "");
+		// Assigned fragments may assemble a word that is never present literally. Forward the original, not a reconstruction.
+		const joined = text.includes("=") && /\w\$|\$\{\w+\}[\w$]/.test(text);
+		if (!joined && !(/omp|\$/.test(text) && /reset/i.test(text) && (/\busage\b/.test(text) || /\bconfig\b/.test(text) && /\bset\b/.test(text)))) return;
+		return this.verdict("bridge.shell", () => ({ agent: ctx?.agent?.id, call: e.toolCallId, tool: "bash", command })).then(({ answer, offline }) =>
+			answer?.allow ? undefined : { block: true, reason: String(answer?.reason || `No command ran: ${offline ?? "Cataly did not answer within 2 s"}. Report a blocker (kind waiting).`) });
+	};
 
 	/** Model barrier (EXT req. 38-39): the hub judges what OMP runs; a hold or no answer aborts. */
 	async barrier(ctx: Ctx): Promise<void> {
