@@ -25,7 +25,7 @@ use crate::log;
 /// Oldest OMP the contract suite passed on (DESIGN 3.4).
 pub(crate) const MINIMUM: Version = Version(19, 1, 1);
 /// Newest OMP the contract suite passed on; a newer major is allowed and reported as untested.
-pub(crate) const TESTED: Version = Version(19, 8, 6);
+pub(crate) const TESTED: Version = Version(19, 8, 14);
 /// First OMP that spends a named saved reset (`<provider>/<credential id>:<reset id>`). From then
 /// on it also refuses an account alone when that holds resets clearing different limits.
 pub(crate) const NAMED_RESETS: Version = Version(19, 8, 10);

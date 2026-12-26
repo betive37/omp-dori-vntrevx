@@ -2,12 +2,21 @@
 
 ## Unreleased
 
-- When one account holds saved resets that clear different limits, Cataly can now spend the kind
-  you ask for (OMP 19.8.10 or newer). The list shows what each clears, whether it is usable now
-  and when it expires. Being told to choose no longer uses up your request, and naming another
-  kind never spends a second reset on the same message.
+- With OMP 19.8.10 or newer, choose which saved reset to use now when an account has
+  resets that clear different limits. A refused choice no longer uses up the request.
+  Scheduled resets still require an account with an unambiguous kind.
+- Windows Setup now adds Cataly to Start, Control Panel and Installed apps. Run the
+  new Setup to add these entries to an existing installation. Uninstall keeps your
+  settings and conversations unless you explicitly confirm their permanent removal.
+- In Windows Setup, sign in to Claude (Anthropic), ChatGPT or both, then choose
+  the account and model that will reply in Discord.
 
-## 0.3.0 (unreleased candidate)
+## 0.3.0 (2026-12-26)
+
+- Releases now cover Linux x64 and arm64, macOS on Apple Silicon, and Windows x64.
+  Intel Mac users can stay on 0.2.32. On Apple Silicon, use a native arm64 shell and runtime.
+  If a standalone hub or worker on Apple Silicon reports `darwin-x64`, use the new
+  installer in an arm64 shell on that Mac instead of updating with the Intel binary.
 
 - A refused reopen no longer cancels recovery. A pending answer survives a slow goal
   resume. Settled work can close without lifting a goal's budget stop.
@@ -55,8 +64,10 @@
   the work key. Completion checks are optional; requested checks still run. Local changes
   and unpushed commits no longer block completion, and worktrees with unsent work stay on disk.
 
-- The owner can use `/usage-reset` to check saved resets without waking a model. Only a
-  request naming one account and an explicit count of `1` uses a reset.
+- The owner can use `/usage-reset` to check saved resets without waking a model. Name one
+  account, a count of `1` and a time to schedule a reset. Ask to continue the original
+  chat or local work session after OMP confirms use. List or cancel pending orders even
+  when the chat is out of quota.
 
 - Ask a work session to switch models once if a submitted command check or a linked PR check
   fails. It keeps taking messages while waiting. You can name a specific PR check or cancel
@@ -99,7 +110,7 @@
 - Choose Core for chat, work sessions and jobs without Discord voice, carrier calls or the
   live Discord panel. Reinstalling with the scripts or Windows Setup keeps the installed
   edition unless you select another. npm and Bun install Full.
-- Neither macOS build has an Apple Developer ID signature or Apple notarization.
+- Neither Apple Silicon edition has an Apple Developer ID signature or Apple notarization.
   macOS may ask for approval or renewed privacy permissions. Cataly's signed
   checksums are separate from Apple signing and Windows Authenticode.
 - If an update already installed the requested files but the hub still runs an older version,
