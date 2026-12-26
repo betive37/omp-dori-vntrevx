@@ -2,7 +2,12 @@
 
 ## Unreleased
 
-## 0.3.0 (unreleased candidate)
+## 0.3.0 (2026-12-26)
+
+- Releases now cover Linux x64 and arm64, macOS on Apple Silicon, and Windows x64.
+  Intel Mac users can stay on 0.2.32. On Apple Silicon, use a native arm64 shell and runtime.
+  If a standalone hub or worker on Apple Silicon reports `darwin-x64`, use the new
+  installer in an arm64 shell on that Mac instead of updating with the Intel binary.
 
 - A refused reopen no longer cancels recovery. A pending answer survives a slow goal
   resume. Settled work can close without lifting a goal's budget stop.
@@ -94,7 +99,7 @@
 - Choose Core for chat, work sessions and jobs without Discord voice, carrier calls or the
   live Discord panel. Reinstalling with the scripts or Windows Setup keeps the installed
   edition unless you select another. npm and Bun install Full.
-- Neither macOS build has an Apple Developer ID signature or Apple notarization.
+- Neither Apple Silicon edition has an Apple Developer ID signature or Apple notarization.
   macOS may ask for approval or renewed privacy permissions. Cataly's signed
   checksums are separate from Apple signing and Windows Authenticode.
 - If an update already installed the requested files but the hub still runs an older version,
