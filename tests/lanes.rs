@@ -5853,7 +5853,8 @@ fn a_work_session_starts_from_the_owners_own_words() {
     );
     assert!(err && text.contains("not an owner message"), "{text}");
     assert!(record(&hub, "not-his").is_null() && record(&hub, "no-words").is_null());
-    let note = "the form is in\r\n  \n  src/auth/login.rs";
+    let context = "로그인 ".repeat(125);
+    let note = format!("{context}the form is in\r\n  \n  src/auth/login.rs");
     let (text, err) = lead_tool(
         &mut b,
         &s,
@@ -5884,7 +5885,9 @@ fn a_work_session_starts_from_the_owners_own_words() {
         "{start}"
     );
     assert!(
-        start.contains("Cataly's note: the form is in src/auth/login.rs"),
+        start.contains(&format!(
+            "Cataly's note: {context}the form is in src/auth/login.rs"
+        )),
         "{start}"
     );
     assert!(
