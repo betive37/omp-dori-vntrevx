@@ -1447,7 +1447,7 @@ impl<R: Runtime> Lanes<R> {
         thread_from: Option<&str>,
         note: Option<&str>,
         stored: &mut Value,
-    ) -> Result<(), String> {
+    ) -> Result<Option<&'static str>, String> {
         let written = [p::REQUEST, p::REQUEST_FILE]
             .iter()
             .any(|param| param.raw(stored).is_some());
@@ -1455,21 +1455,19 @@ impl<R: Runtime> Lanes<R> {
             if note.is_some() {
                 return Err("note goes with origin: the owner's words start the session".into());
             }
-            return Ok(());
+            return Ok(None);
         }
         let source = p::ORIGIN
             .text(input)
             .or(thread_from)
             .ok_or("give request, origin or thread_from to start a work session")?;
         let (tag, mut text) = crate::hub::owner::request(&self.env.store, source).await?;
-        if let Some(note) = note {
-            record::append_note(&mut text, note);
-        }
+        let warning = note.and_then(|note| record::append_note(&mut text, note));
         if let Some(m) = stored.as_object_mut() {
             m.insert(p::REQUEST.name().to_string(), json!(text));
             m.insert(p::ORIGIN.name().to_string(), json!(tag));
         }
-        Ok(())
+        Ok(warning)
     }
 
     /// Every argument check of an open against `config`, without side effects. Independent faults
@@ -1519,12 +1517,13 @@ impl<R: Runtime> Lanes<R> {
                 Err(e) => return Err(stop(errors, e)),
             }
         }
-        if let Err(e) = self
+        let note_warning = match self
             .owner_words(input, thread_from, note.as_deref(), &mut stored)
             .await
         {
-            return Err(stop(errors, e));
-        }
+            Ok(warning) => warning,
+            Err(e) => return Err(stop(errors, e)),
+        };
         let mut open = match p::parse::<OpenInput>(&stored) {
             Ok(open) => open,
             Err(e) => return Err(stop(errors, format!("work.open: {e}"))),
@@ -1559,6 +1558,7 @@ impl<R: Runtime> Lanes<R> {
                     open,
                     valid,
                     kickoff,
+                    note_warning,
                     owner_tag,
                 })
             }
@@ -1583,18 +1583,40 @@ impl<R: Runtime> Lanes<R> {
         let config = self.cfg();
         // On one line: the schema test follows `self.<function>(.., input, ..)` by its text.
         let checked = self.open_checks(caller, input, thread_from.as_deref(), &config);
+        let checked = checked.await?;
+        let warning = checked.note_warning;
+        let opening = self.open_checked(input, thread_from, &config, checked);
+        let mut result = opening.await?;
+        if let Some(warning) = warning
+            && let Some(fields) = result.as_object_mut()
+            && let Some(outcome) = fields.get("outcome").and_then(Value::as_str)
+            && (matches!(outcome, "started" | "queued") || outcome.starts_with("queued: "))
+        {
+            fields.insert("warning".into(), json!(warning));
+        }
+        Ok(result)
+    }
+
+    async fn open_checked(
+        self: &Arc<Self>,
+        input: &Value,
+        thread_from: Option<String>,
+        config: &Config,
+        checked: OpenChecked,
+    ) -> Result<Value, String> {
         let OpenChecked {
             stored,
             open,
             mut valid,
             kickoff,
             owner_tag,
-        } = checked.await?;
+            ..
+        } = checked;
         let empty = open.workspace.is_some();
         if !empty {
             valid.owner_word = self.owner_word(input).await?;
         }
-        remote::placement(&config, &valid)?;
+        remote::placement(config, &valid)?;
         let digest = record::open_digest(
             &open,
             &valid,
@@ -2980,6 +3002,7 @@ struct OpenChecked {
     open: OpenInput,
     valid: record::Validated,
     kickoff: Option<String>,
+    note_warning: Option<&'static str>,
     owner_tag: Option<String>,
 }
 

@@ -467,17 +467,21 @@ fn title(given: &str) -> Result<String, String> {
 }
 
 /// The owner's words take priority. Only the note can be shortened to fit the request.
-pub(super) fn append_note(request: &mut String, note: &str) {
+pub(super) fn append_note(request: &mut String, note: &str) -> Option<&'static str> {
     const LABEL: &str = "\n\nCataly's note: ";
     let room = BRIEF_MAX.saturating_sub(request.len() + LABEL.len());
     if note.len() <= room {
         request.push_str(LABEL);
         request.push_str(note);
+        None
     } else if room >= '…'.len_utf8() {
         request.push_str(LABEL);
         let end = note.floor_char_boundary(room - '…'.len_utf8());
         request.push_str(note.split_at(end).0);
         request.push('…');
+        Some("The note was shortened to fit the 64 KiB request limit.")
+    } else {
+        Some("The note was omitted because the 64 KiB request limit left no room for it.")
     }
 }
 
@@ -720,10 +724,12 @@ mod tests {
         let label = "\n\nCataly's note: ";
         let owner = "x".repeat(BRIEF_MAX - label.len() - 7);
         let mut request = owner.clone();
-        append_note(&mut request, "한글 메모");
+        let warning = append_note(&mut request, "한글 메모").unwrap();
+        assert!(warning.contains("shortened"));
         assert_eq!(request, format!("{owner}{label}한…"));
         let mut full = "y".repeat(BRIEF_MAX);
-        append_note(&mut full, "extra context");
+        let warning = append_note(&mut full, "extra context").unwrap();
+        assert!(warning.contains("omitted"));
         assert_eq!(full, "y".repeat(BRIEF_MAX));
     }
 
