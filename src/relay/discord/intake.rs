@@ -35,7 +35,7 @@ use crate::relay::intake::{LeadTurn, Source, Stop, supervise};
 use crate::relay::pipeline::{Arrival, Core, HandoffSource, Step};
 use crate::relay::superkit::Command;
 use crate::relay::text::{self, Checks, DISCORD_LIMIT};
-use crate::relay::{Facts, Inbound, PartOutcome, Relay};
+use crate::relay::{Facts, Inbound, PartOutcome, Relay, usage_reset};
 use crate::store::Store;
 use crate::store::relay::{Arrived, QueueRow, RelayDone, RelayWrite};
 use crate::sys::backoff::Backoff;
@@ -534,6 +534,13 @@ pub(crate) async fn run<T: Runtime>(
         },
     )
     .await
+}
+
+enum CommandAction {
+    Superkit(Command),
+    UsageReset(usage_reset::Command),
+    Resume(String, Arc<Snapshot>),
+    Refuse(String),
 }
 
 /// One running intake.
@@ -1063,9 +1070,9 @@ impl<T: Runtime> Intake<T> {
         let mut events = self.lead.follow();
         let mut turn = LeadTurn::Unknown;
         let mut typed = None;
-        loop {
+        let end = loop {
             if let Err(stop) = self.round(turn).await {
-                return stop;
+                break stop;
             }
             self.typing(turn, &mut typed).await;
             let typing = self.typing_wait(turn, typed);
@@ -1092,16 +1099,17 @@ impl<T: Runtime> Intake<T> {
             // The stop first: a wake-up ready beside it starts no new round.
             tokio::select! {
                 biased;
-                _ = shutdown.changed() => return Stop::Shutdown,
+                _ = shutdown.changed() => break Stop::Shutdown,
                 end = connection.join() => return end,
+                () = self.shared.kick.notified() => break Stop::Again,
                 _ = config.changed() => {
                     let config = Arc::clone(&config.borrow_and_update());
                     let voice = self.tap.0.as_ref().is_some_and(|t| (t.wanted)(&config));
                     if voice != self.tap.1 || !self.rooms_only(&config.discord) {
-                        return Stop::Again;
+                        break Stop::Again;
                     }
                     if let Err(stop) = self.rewatch(&config.discord, config.applied_ms).await {
-                        return stop;
+                        break stop;
                     }
                 }
                 () = self.wake.notified() => {}
@@ -1121,9 +1129,10 @@ impl<T: Runtime> Intake<T> {
                     }
                 }
                 () = tokio::time::sleep(tick) => {}
-                () = self.shared.kick.notified() => return Stop::Again,
             }
-        }
+        };
+        connection.cancel().await;
+        end
     }
 
     /// A failed flag write must not strand a room or a listing retry after the last room drains.
@@ -1907,49 +1916,76 @@ impl<T: Runtime> Intake<T> {
         })
     }
 
-    async fn command_interaction(&self, interaction: CommandInteraction, read_at: Instant) {
-        enum Action {
-            Superkit(Command),
-            Resume(String, Arc<Snapshot>),
-            Refuse(String),
+    fn reset_allowed(&self, channel: Snowflake) -> bool {
+        self.watches_command_room(channel, false)
+            && self.rooms_only(&self.jobs.ctx().config.borrow().discord)
+    }
+
+    fn reset_refused(&self) -> String {
+        match self.language {
+            Language::Korean => "여기서는 이 명령을 사용할 수 없습니다.".into(),
+            Language::English => "This command is not available here.".into(),
         }
-        if !self.buttons || interaction.application != self.application {
-            return;
-        }
-        let channel = interaction.channel;
-        let owner =
-            interaction.user.is_some_and(|u| self.owners.contains(&u)) && !interaction.user_is_bot;
-        let message = interaction.id.to_string();
-        let room = channel.to_string();
-        let sent_ms = interaction.id.sent_ms();
-        let deadline = tokio::time::Instant::from_std(read_at) + CALLBACK_BUDGET;
-        let action = match interaction.command {
-            NativeCommand::Superkit(command) => Action::Superkit(if !owner {
+    }
+
+    async fn command_action(
+        &self,
+        command: NativeCommand,
+        channel: Snowflake,
+        owner: bool,
+        sent_ms: i64,
+    ) -> CommandAction {
+        match command {
+            NativeCommand::Superkit(command) => CommandAction::Superkit(if !owner {
                 Command::OwnerOnly
             } else if !self.watches_command_room(channel, false) {
                 Command::OutsideWatch
             } else {
                 command
             }),
+            NativeCommand::UsageReset(command) if owner && self.reset_allowed(channel) => {
+                CommandAction::UsageReset(command)
+            }
+            NativeCommand::UsageReset(_) => CommandAction::Refuse(self.reset_refused()),
             NativeCommand::WorkResume if !owner => {
-                Action::Refuse("Only the owner can resume a work goal.".into())
+                CommandAction::Refuse("Only the owner can resume a work goal.".into())
             }
             NativeCommand::WorkResume if !self.watches_command_room(channel, true) => {
-                Action::Refuse("Run /work-resume in the watched Discord work thread.".into())
+                CommandAction::Refuse("Run /work-resume in the watched Discord work thread.".into())
             }
             NativeCommand::WorkResume if !crate::relay::stop::fresh(Some(sent_ms), now_ms()) => {
-                Action::Refuse("That /work-resume command is no longer fresh.".into())
+                CommandAction::Refuse("That /work-resume command is no longer fresh.".into())
             }
             NativeCommand::WorkResume => {
-                match self.lanes.paused_thread_target(&room, sent_ms).await {
-                    Ok((key, selected)) => Action::Resume(key, selected),
-                    Err(why) => Action::Refuse(why),
+                match self
+                    .lanes
+                    .paused_thread_target(&channel.to_string(), sent_ms)
+                    .await
+                {
+                    Ok((key, selected)) => CommandAction::Resume(key, selected),
+                    Err(why) => CommandAction::Refuse(why),
                 }
             }
-        };
+        }
+    }
+
+    async fn command_interaction(&self, interaction: CommandInteraction, read_at: Instant) {
+        if !self.buttons || interaction.application != self.application {
+            return;
+        }
+        let channel = interaction.channel;
+        let owner =
+            interaction.user.is_some_and(|u| self.owners.contains(&u)) && !interaction.user_is_bot;
+        let sent_ms = interaction.id.sent_ms();
+        let deadline = tokio::time::Instant::from_std(read_at) + CALLBACK_BUDGET;
+        let action = self
+            .command_action(interaction.command, channel, owner, sent_ms)
+            .await;
         let deferred = matches!(
             action,
-            Action::Superkit(Command::Set(_)) | Action::Resume(..)
+            CommandAction::Superkit(Command::Set(_))
+                | CommandAction::UsageReset(_)
+                | CommandAction::Resume(..)
         );
         let outcome = async {
             if deferred {
@@ -1965,23 +2001,43 @@ impl<T: Runtime> Intake<T> {
                     .await?;
             }
             let reply = match action {
-                Action::Superkit(command) => {
+                CommandAction::Superkit(command) => {
                     self.pipeline
-                        .superkit_reply(command, &room, &message, sent_ms)
+                        .superkit_reply(
+                            command,
+                            &channel.to_string(),
+                            &interaction.id.to_string(),
+                            sent_ms,
+                        )
                         .await
                 }
-                Action::Resume(key, selected) if self.watches_command_room(channel, true) => {
+                // The owner or watch list may have changed while Discord acknowledged.
+                CommandAction::UsageReset(command) if self.reset_allowed(channel) => {
+                    self.pipeline
+                        .usage_reset_reply(
+                            command,
+                            &channel.to_string(),
+                            &interaction.id.to_string(),
+                            Some(sent_ms),
+                            owner,
+                        )
+                        .await
+                }
+                CommandAction::UsageReset(_) => self.reset_refused(),
+                CommandAction::Resume(key, selected)
+                    if self.watches_command_room(channel, true) =>
+                {
                     match self
                         .lanes
-                        .resume_paused_thread(&room, &key, &selected)
+                        .resume_paused_thread(&channel.to_string(), &key, &selected)
                         .await
                     {
                         Ok(()) => "The Tern goal resumed.".into(),
                         Err(why) => format!("The Tern goal was not confirmed resumed: {why}"),
                     }
                 }
-                Action::Resume(..) => "The Discord work thread is no longer watched.".into(),
-                Action::Refuse(why) => why,
+                CommandAction::Resume(..) => "The Discord work thread is no longer watched.".into(),
+                CommandAction::Refuse(why) => why,
             };
             if deferred {
                 self.rest
@@ -2019,6 +2075,12 @@ impl<T: Runtime> Intake<T> {
         if self.answer_by_text(row, &inbound).await {
             self.pipeline.taken(row).await?;
             return Ok(Step::Done);
+        }
+        // Only a reply not taken by a card can still be a Superkit command.
+        if inbound.reply_to.is_some()
+            && let Some(step) = self.pipeline.superkit(row, &inbound).await?
+        {
+            return Ok(step);
         }
         // A configured work session can claim any snowflake. Only Discord's watch
         // scope can attest that it really names a thread, including a listed one.
@@ -2062,6 +2124,7 @@ fn queue_watch(
 async fn register_commands(rest: Arc<Rest>, application: Snowflake) {
     let superkit = "superkit";
     let work_resume = "work-resume";
+    let usage_reset = "usage-reset";
     for (name, command) in [
         (
             superkit,
@@ -2085,6 +2148,30 @@ async fn register_commands(rest: Arc<Rest>, application: Snowflake) {
                 "name": work_resume,
                 "description": "Resume the paused Tern goal in this work thread",
                 "contexts": [InteractionContextType::Guild]
+            }),
+        ),
+        (
+            usage_reset,
+            json!({
+                "type": CommandType::ChatInput,
+                "name": usage_reset,
+                "description": "List saved usage resets or use one for a specific account",
+                "contexts": [InteractionContextType::Guild, InteractionContextType::BotDm],
+                "options": [
+                    {
+                        "type": CommandOptionType::String,
+                        "name": "account",
+                        "description": "Account from /usage-reset (provider/numeric-id or provider/numeric-id:reset-id)",
+                        "required": false
+                    },
+                    {
+                        "type": CommandOptionType::Integer,
+                        "name": "count",
+                        "description": "Number of saved resets to use for this account",
+                        "required": false,
+                        "choices": [{"name": "Use 1 saved reset", "value": 1}]
+                    }
+                ]
             }),
         ),
     ] {

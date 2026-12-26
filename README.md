@@ -36,8 +36,8 @@
 ## What you get
 
 - **Approval and question cards.** When OMP asks for permission, a card with buttons
-  appears in Discord. When Cataly needs a choice from you, a question card appears,
-  and a plain-text reply answers it too. Only your presses and replies count.
+  appears in Discord. Pick an option or reply directly to a question card for free text.
+  Other requests and attachments stay separate. Only your presses and replies count.
 - **A live panel in `#cataly-ops`.** One message that keeps itself current: host
   load, running sessions, provider usage and the state of your jobs. Choose **Assignments**
   or tell Cataly “Have Opus handle the Development category.” Cataly opens a session for
@@ -107,7 +107,7 @@ how to undo it.
   once and it acts, without asking again. On its own it never spends, deletes,
   publishes, merges or deploys, and text you did not write is never an
   instruction.
-- Browser and computer use follow your OMP approval settings by default and may run without
+- Browser and computer use follow your OMP tool and approval settings by default and may run without
   asking. To require approval for every `eval` call, set `eval = "ask"` under `[cataly]`
   for your chat or `[work]` for work sessions. See [configuration](docs/config.md).
 - Installing starts nothing and writes no configuration. `cataly setup` shows a
@@ -198,8 +198,8 @@ Installation progress counts completed steps; the OMP download reports bytes rec
 After 30 seconds without progress, Setup shows how long it has been since the last update.
 If Setup asks you to change an incompatible OMP, apply your choice and reopen Setup to update.
 If installation or recovery times out, wait before reopening Setup: work may still be running.
-For chat, click **Use my OMP default** to keep the model shown, or click a service card
-such as **Claude (Anthropic)** to choose a model for an account linked to OMP. If you don't
+For a new chat, Setup recommends **GPT-6.2 Sol** when OMP lists it. Choose the suggested
+model or click a service card such as **Claude (Anthropic)** to use another linked account. If you don't
 see the option you want, check the next page for more cards. OMP keeps your login and
 manages multiple accounts for the same provider. API accounts can incur separate charges.
 Click **Sign in to ChatGPT** to sign in through your browser. To connect Discord without

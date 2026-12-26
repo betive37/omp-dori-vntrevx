@@ -123,13 +123,29 @@ pub(crate) struct OwedRow {
     pub(crate) settled_ms: Option<i64>,
 }
 
+/// Owed replies show at most 500 UTF-16 units. A preview ending after 499 units could
+/// also be clipped: the next scalar might need two. Return that ambiguity with the slice.
+pub(crate) fn owner_preview(text: &str) -> (&str, bool) {
+    if text.len() < 499 {
+        return (text, false);
+    }
+    let mut units = 0;
+    for (at, c) in text.char_indices() {
+        units += c.len_utf16();
+        if units > 500 {
+            return (text.get(..at).unwrap_or_default(), true);
+        }
+    }
+    (text, units >= 499)
+}
+
 /// What the relay can attest at the first hand-off. A work thread never owes a lead reply.
 #[derive(Debug, Clone)]
 pub(crate) enum OwnerWords {
     Lead {
         text: String,
         original_owner_sent_ms: Option<i64>,
-        /// Only present if the relay removed its own address from the words.
+        /// Original control text when the preview might be clipped or includes a bot address.
         superkit_text: Option<String>,
     },
     Thread {
@@ -280,9 +296,8 @@ pub(crate) enum RelayWrite {
         room: String,
         message: String,
     },
-    /// Releases the rooms earlier versions held for a hand-off in doubt, or because the lead's
-    /// transcript could not be searched; their messages stay queued. `only` limits it to one exact
-    /// `(relay, room)`, every relay without it. The rooms released come back.
+    /// Releases legacy uncertainty and transcript-search holds. At startup (`only: None`)
+    /// also restore queued thread conflicts that never reached a recipient. No message is removed.
     ReleaseDoubts { only: Option<(String, String)> },
     Flag {
         relay: String,
@@ -1241,7 +1256,8 @@ fn write_queue(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
 /// [`RelayWrite::ReleaseDoubts`]: a room held for a queued hand-off of it in doubt (the hold names
 /// its message), or because the lead's transcript could not be searched, loses its hold. Its
 /// message stays queued for the relay: one in doubt is told to the lead and finished, never handed
-/// again; one with no hand-off yet is decided by the transcript first.
+/// again; one with no hand-off yet is decided by the transcript first. An old thread conflict
+/// predates the hand-off: only restore that exact queued item to ordinary routing at startup.
 fn release_doubts(
     tx: &Transaction<'_>,
     only: Option<&(String, String)>,
@@ -1252,10 +1268,12 @@ fn release_doubts(
             "SELECT p.relay, p.room FROM positions p WHERE p.held IS NOT NULL \
              AND (?1 IS NULL OR (p.relay = ?1 AND p.room = ?2)) AND ( \
              p.held LIKE 'message %: the lead''s transcript could not be searched%' OR EXISTS ( \
-             SELECT 1 FROM arrival_queue q JOIN handoffs h ON h.relay = q.relay \
-             AND h.room = q.room AND h.message = q.message \
-             WHERE q.relay = p.relay AND q.room = p.room AND h.state = 'in_doubt' \
-             AND p.held LIKE 'message ' || q.message || ':%')) \
+             SELECT 1 FROM arrival_queue q LEFT JOIN handoffs h USING (relay, room, message) \
+             WHERE q.relay = p.relay AND q.room = p.room AND ( \
+                 (h.state = 'in_doubt' AND p.held LIKE 'message ' || q.message || ':%') OR \
+                 (?1 IS NULL AND h.message IS NULL AND q.relay = 'discord' AND \
+                  p.held GLOB 'message ' || q.message || ': work sessions ?*, ?* all claim this thread') \
+             ))) \
              ORDER BY p.relay, p.room",
         )?;
         let (relay, room) = only.map(|(relay, room)| (relay, room)).unzip();
@@ -1716,14 +1734,29 @@ fn original_owner_word(
     message: &str,
     waiting_seq: Option<i64>,
 ) -> rusqlite::Result<Option<(String, i64, i64)>> {
+    read_original(db, relay, room, message, waiting_seq, |r| {
+        let (preview, _) = owner_preview(r.get_ref(0)?.as_str()?);
+        Ok((preview.to_owned(), r.get(1)?, r.get(2)?))
+    })
+}
+
+fn read_original<T>(
+    db: &rusqlite::Connection,
+    relay: &str,
+    room: &str,
+    message: &str,
+    waiting_seq: Option<i64>,
+    read: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Option<T>> {
     db.query_row(
-        "SELECT COALESCE(o.superkit_text, o.text), o.original_owner_sent_ms, o.admitted_ms \
+        "SELECT COALESCE(o.superkit_text, o.text), o.original_owner_sent_ms, o.admitted_ms, \
+         o.superkit_text IS o.text \
          FROM handoffs h JOIN owed_replies o USING (relay, room, message) \
          WHERE h.relay = ?1 AND h.room = ?2 AND h.message = ?3 AND h.target = ?4 \
          AND h.state IN ('handed', 'delivered') AND o.original_owner_sent_ms IS NOT NULL \
          AND (?5 IS NULL OR (h.seq = ?5 AND h.answer = 'waiting'))",
         params![relay, room, message, inbox::LEAD, waiting_seq],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        read,
     )
     .optional()
 }
@@ -1811,6 +1844,41 @@ impl Reads {
             })
         })?
         .collect()
+    }
+
+    /// Only an unclaimed head can wait for a thread recipient. Rank before excluding
+    /// hand-offs: a pinned retry blocks later arrivals even if their route is ambiguous.
+    pub(crate) fn discord_thread_conflicts(
+        &self,
+    ) -> rusqlite::Result<Vec<(QueueKey, Vec<String>)>> {
+        let mut stmt = self.0.prepare(
+            "WITH ranked AS (
+                SELECT room, message, seq,
+                       row_number() OVER (PARTITION BY room ORDER BY seq, id) AS place
+                FROM arrival_queue WHERE relay = 'discord'
+             )
+             SELECT q.room, q.message, q.seq FROM ranked q
+             JOIN positions p ON p.relay = 'discord' AND p.room = q.room
+             WHERE q.place = 1 AND p.held IS NULL AND NOT EXISTS (
+                SELECT 1 FROM handoffs h
+                WHERE h.relay = 'discord' AND h.room = q.room AND h.message = q.message
+             ) ORDER BY q.room",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut conflicts = Vec::new();
+        while let Some(row) = rows.next()? {
+            let room: String = row.get(0)?;
+            let owners = self.open_keys_in_thread(&format!("discord:{room}"))?;
+            if owners.len() > 1 {
+                let head = QueueKey {
+                    room,
+                    message: row.get(1)?,
+                    seq: row.get(2)?,
+                };
+                conflicts.push((head, owners.into_iter().map(|(key, _)| key).collect()));
+            }
+        }
+        Ok(conflicts)
     }
 
     /// One queued message; `None` once it left the queue.
@@ -1978,15 +2046,15 @@ impl Reads {
             .optional()
     }
 
-    /// Only the original direct route can supply the text. The relay records its target
-    /// before delivery, so require the owner's confirmed inbox entry for that exact request.
+    /// The owner's own words, admission time and exact delivered envelope. The relay
+    /// records its target before delivery, so require the matching confirmed inbox entry.
     pub(crate) fn thread_owner_word(
         &self,
         relay: &str,
         room: &str,
         message: &str,
         key: &str,
-    ) -> rusqlite::Result<Option<(String, i64)>> {
+    ) -> rusqlite::Result<Option<(String, i64, String)>> {
         self.0
             .query_row(
                 "SELECT h.thread_owner_text, h.created_ms, r.digest, i.text FROM handoffs h \
@@ -2000,11 +2068,11 @@ impl Reads {
                 |r| {
                     // Retention can remove an inbox row before an open receipt. SQLite
                     // may reuse its ID; the receipt must still match the delivered envelope.
-                    let digest = inbox::prompt_digest("owner", &r.get::<_, String>(3)?);
-                    if digest != r.get::<_, String>(2)? {
+                    let envelope: String = r.get(3)?;
+                    if inbox::prompt_digest("owner", &envelope) != r.get::<_, String>(2)? {
                         return Ok(None);
                     }
-                    Ok(Some((r.get(0)?, r.get(1)?)))
+                    Ok(Some((r.get(0)?, r.get(1)?, envelope)))
                 },
             )
             .optional()
@@ -2020,6 +2088,22 @@ impl Reads {
         message: &str,
     ) -> rusqlite::Result<Option<(String, i64, i64)>> {
         original_owner_word(&self.0, relay, room, message, None)
+    }
+
+    /// Verbatim owner evidence, and whether its end proves a sentence boundary. Older
+    /// writers kept only a preview, even for the separate text after a Slack address.
+    pub(crate) fn persona_word(
+        &self,
+        relay: &str,
+        room: &str,
+        message: &str,
+    ) -> rusqlite::Result<Option<(String, i64, bool)>> {
+        read_original(&self.0, relay, room, message, None, |r| {
+            let text: String = r.get(0)?;
+            let (preview, boundary) = owner_preview(&text);
+            let complete = !boundary || preview.len() < text.len() || r.get::<_, bool>(3)?;
+            Ok((text, r.get(2)?, complete))
+        })
     }
 
     /// A proposal is one exact, confirmed answer part. Bind the actual destination, including
@@ -2797,6 +2881,12 @@ mod tests {
         };
         assert_eq!(get("1").as_deref(), Some("first"));
         assert_eq!(get("2"), None);
+        let origin = crate::hub::owner::request;
+        assert_eq!(
+            origin(&store, "[discord room/1]").await.unwrap(),
+            ("discord:room/1".into(), "body".into())
+        );
+        assert!(origin(&store, "discord:room/2").await.is_err());
         assert!(
             reads
                 .owner_word("discord", "room", "1", inbox::LEAD)
@@ -2825,6 +2915,7 @@ mod tests {
         store.maintain(now + KEEP_MS + 86_400_000).await.unwrap();
         assert_eq!(get("1"), None);
         assert!(reads.receipt("work", "1").unwrap().is_none());
+        assert!(origin(&store, "discord:room/1").await.is_err());
         let words = reads
             .0
             .query_row(
@@ -4069,6 +4160,32 @@ mod tests {
                 .unwrap(),
             released(&[])
         );
+    }
+
+    #[tokio::test]
+    async fn startup_restores_only_unrouted_thread_conflicts_without_discarding_input() {
+        let (store, _w, _dir) = open_temp("relay-shared-upgrade");
+        let conflict = "message 12: work sessions parser, tests all claim this thread";
+        for room in ["unrouted", "different"] {
+            store.relay(arrive(room, 12)).await.unwrap();
+            store.relay(arrive(room, 13)).await.unwrap();
+            hold(&store, room, conflict).await;
+        }
+        hold(&store, "different", &conflict.replace("12:", "11:")).await;
+        held_for(&store, "failed", "failed", conflict).await;
+        let before = queued(&store).await;
+        let released = store
+            .relay(RelayWrite::ReleaseDoubts { only: None })
+            .await
+            .unwrap();
+        assert_eq!(
+            released,
+            RelayDone::Released(vec![("discord".into(), "unrouted".into())])
+        );
+        assert_eq!(held(&store, "unrouted").await, None);
+        assert!(held(&store, "different").await.is_some());
+        assert_eq!(held(&store, "failed").await.as_deref(), Some(conflict));
+        assert_eq!(queued(&store).await, before);
     }
 
     fn release(room: &str, message: &str) -> RelayWrite {

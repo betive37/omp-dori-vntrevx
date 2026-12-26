@@ -18,7 +18,6 @@ mod persona;
 #[cfg(feature = "phone")]
 mod phone;
 pub(crate) mod setup_completion;
-pub(crate) mod shell_rule;
 pub(crate) mod socket;
 #[cfg(test)]
 mod stream_cwd_tests;
@@ -105,8 +104,6 @@ pub(crate) struct Hub {
     pub(crate) voice: Arc<voice::Voice<Hosted>>,
     /// The one op waiting to end the hub (an update, a hub restart).
     ending: owner::Ending,
-    /// Do not start another saved reset while OMP is still handling one.
-    reset_in_progress: tokio::sync::Mutex<()>,
     setup_completion: setup_completion::Completion,
 }
 
@@ -790,7 +787,6 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         #[cfg(feature = "voice")]
         voice: relays.voice,
         ending: owner::Ending::default(),
-        reset_in_progress: tokio::sync::Mutex::new(()),
         setup_completion: setup_completion::Completion::default(),
     });
     hub.setup_completion().await;
@@ -1249,15 +1245,15 @@ fn hub_events(jobs: &Jobs) -> Events {
     })
 }
 
-/// A hand-off in doubt no longer holds its room: rooms an earlier version held for one are released
-/// before intake starts ([`crate::store::relay::RelayWrite::ReleaseDoubts`]); nothing is resent.
+/// Restore queued messages held by earlier versions before intake starts. An uncertain
+/// hand-off is never resent; an unresolved thread assignment goes back through routing.
 async fn release_doubt_holds(store: &Store) {
     use crate::store::relay::{RelayDone, RelayWrite};
     match store.relay(RelayWrite::ReleaseDoubts { only: None }).await {
         Ok(RelayDone::Released(rooms)) => {
             for (relay, room) in rooms {
                 log::info(
-                    "room held for a hand-off in doubt released",
+                    "legacy room hold released, pending input retained",
                     &[("relay", &relay), ("room", &room)],
                 );
             }

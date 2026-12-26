@@ -110,14 +110,15 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 18. Extra flags may not choose mode, session directory, resume, continue, restore, fork, print, goal, plan, approval
     mode, auto-approve or working directory, and may not add initial prompt text. Such a flag fails config
     validation at daemon start, not at session start.
-19. The daemon always adds: `--mode rpc-ui`, `--approval-mode always-ask`, `--config <overlay>`, `--model
-    <provider/id>`, the optional `--thinking <level>`, the Cataly extension with `-e <path>`, and for role
-    sessions `--append-system-prompt <owner-only file>` holding the role instructions. The working directory is
+19. The daemon adds `--mode rpc-ui`, `--config <overlay>`, `--model <provider/id>` and
+    the optional `--thinking <level>` for headless sessions. OMP loads the installed bridge
+    and applies the owner's approval settings. The working directory is
     set as the child's process cwd, and `--allow-home` keeps it when it is the home directory (OMP would
     otherwise move to a temporary directory, and an exact resume would then refuse the recorded cwd).
-20. The overlay file is written once per daemon run, owner-only, and sets two public OMP settings: questions from
-    the ask tool never time out (`ask.timeout` 0), and goals may continue in rpc mode (`goal.continuationModes`
-    includes rpc).
+20. OMP owns question deadlines, goal availability and approvals. A headless work session
+    defaults to RPC goal continuation only if the owner has not configured the modes.
+    Hosted sessions do not automatically spend saved resets or switch models to bypass a
+    usage limit (DESIGN 4.2 and 9.2).
 21. The child environment starts empty and receives only: PATH, HOME, TMPDIR, LANG, the provider credentials the
     owner listed, the session handle the extension needs to find its record, and the daemon socket path.
     Messenger tokens and Cataly's own secrets are never passed. Secrets never appear in argv.
@@ -141,13 +142,12 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
     it requests (a suffix `:<level>` of the documented levels, or the explicit thinking setting, which wins; an ID
     with a colon part of its own stays whole). The model OMP reports in get_state must equal that provider/id
     (provider exact, id case-insensitive), and the reported thinking level must equal the requested one when one
-    was requested; a clamped level is a mismatch. If not, the session stays open but held with reason
-    "model mismatch". A bridge whose hello lacks `model_resolution_version` 1 (older than the hub) cannot answer:
+    was requested; a clamped level is a mismatch. A bridge whose hello lacks `model_resolution_version` 1 cannot answer:
     the model is unverified at once, without a query, a retry or waiting for the deadline. A session whose bridge
     never says hello is not a failed start either: when the deadline has all but run out it binds, unverified.
-    Either way the session is held with reason "model unverified"; the owner hears it once, not on every start,
-    with the fix (`cataly update` or a restart of the session) and `cataly lead accept-model`. No input is
-    delivered and no goal is set until the owner closes it or explicitly accepts the observed model.
+    A mismatch or missing proof is reported, not a reason to stop ordinary headless work or chat.
+    A turn that requires an enforced selection still needs the decision in EXT-38–40. A warning
+    neither changes the saved model nor confirms a requested switch.
 28. Start returns only after steps 23-27 complete or fail: within the 60 s deadline of 23 plus at most 30 s of
     owned cleanup (end of input, TERM, KILL and reap). At 15 s a still-starting attempt is reported as still
     starting, not failed (108). Callers are notified by event, not by polling.
@@ -174,7 +174,8 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 36. Status precedence: error (faulted) beats blocked (pending dialog, or goal blocked by budget) beats unknown (not
     yet bound, stopping, or no fresh readback) beats idle beats working.
 37. Idle means OMP reports no streaming, no compaction and no queued messages. Working means any of those.
-38. Input is blocked on: pending dialog, fault, stopping, unbound, model mismatch, or no fresh readback.
+38. A pending dialog, budget block, fault, shutdown, missing binding or stale readback prevents input.
+    A budget block alone does not imply a running turn or prevent closing settled work.
 39. Identity fields (session id, path, goal, model) appear only for a bound, non-faulted session.
 40. The output ring keeps the last 40 of: final assistant text of a message, command output, OMP notify texts.
     Each is cut to its last 2000 characters, control characters other than newline and tab removed, blanks skipped.
@@ -186,8 +187,10 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
     approve option), confirm, input (secret when OMP marks it so), editor, a multi-question form if OMP sends one,
     or unsupported (any other method, URL-open included). Cancel frames remove the named dialog. Notify, status,
     widget, title and editor-text frames are not dialogs.
-43. A dialog id seen again replaces the earlier one in place.
-44. An answer must name the bound session id and the dialog id exactly; otherwise it is refused.
+43. An OMP dialog id seen again replaces the earlier one in place. Headless confirm and select
+    dialogs expose a fresh id per opening, including when OMP reuses the same id.
+44. An answer must name the bound session id and the current public dialog id exactly; otherwise it
+    is refused. Only the response to OMP uses its original id.
 45. Allowed answers: cancel (any supported kind); confirm yes or no; a select value that is one of the offered
     options; for approvals only Deny or a single-call approval (never a session-wide or permanent grant); input
     or editor text; for ask, one answer per question in order, each choosing offered options without repeats,
@@ -444,7 +447,7 @@ OMP public surfaces (installed 19.1.1 checked):
   `--resume=<path>`, `--no-session`, `--append-system-prompt`, `-e`, `--no-extensions`, `--no-skills`,
   `--no-rules`, `--no-context-files`, `--no-tools`, `--offline`, `--allow-home`, `--version`,
   `omp session lease --json`.
-- Settings in an overlay: `ask.timeout`, `goal.continuationModes`.
+- OMP settings registry: scoped `goal.continuationModes` for RPC work.
 - rpc-ui commands: negotiate_protocol, get_state, prompt (with streamingBehavior), steer, follow_up, abort,
   set_model, set_host_tools (health check only). Frames: ready, response, rpc_chunk, rpc_frame_error, events
   agent_start, agent_end, message_end, extension_ui_request, extension_ui_response. End of stdin as shutdown.

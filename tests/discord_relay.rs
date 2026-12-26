@@ -214,7 +214,8 @@ const REPLACED: [&str; 3] = ["PUT ⏳", "PUT ✅", "DELETE ⏳"];
 fn owner_message_is_answered_in_linked_parts() {
     let fake = FakeDiscord::start();
     let mut hub = relay_hub(&fake, &[], "");
-    let long = "word ".repeat(600);
+    let literal = r#"`format!("{name}")` {"template":"{foo_bar}"}"#;
+    let long = format!("{literal} {}", "word ".repeat(600));
     hub.fixture("omp", "answer.json", Some(&json!(long).to_string()));
     hub.fixture("omp", "hold", Some("hello lead"));
     hub.start();
@@ -263,6 +264,7 @@ fn owner_message_is_answered_in_linked_parts() {
     // Split at Discord's full limit, as every earlier version stored its parts: a repeated
     // answer is matched against those stored parts.
     let first = creates[0].body["content"].as_str().unwrap();
+    assert!(first.starts_with(literal), "{first}");
     assert!(first.encode_utf16().count() > 1958, "{}", first.len());
     // Only after the answer is posted: add ✅, then remove ⏳.
     fake.wait(WAIT, |f| (reactions(f, source) == REPLACED).then_some(()));
@@ -303,63 +305,66 @@ fn owner_message_is_answered_in_linked_parts() {
     assert!(hub.stop().success());
 }
 
-/// Check 2, with steering: a second message while the lead works is steered into its running turn
-/// at the next tool boundary, not held to the turn's end. The turn's one final answer covers both:
-/// it is posted as the reply to the second (the latest owner message of the turn), and the first
-/// is settled by it with its done mark and its owed reply closed. Nothing is posted twice.
+/// Two follow-ups reach a working lead before OMP writes either receipt. One final reply
+/// targets the latest message, and settles all three only after a successful post.
 #[test]
 fn busy_lead_answers_in_order() {
     let fake = FakeDiscord::start();
-    let mut hub = relay_hub(&fake, &["slow"], "");
+    let mut hub = relay_hub(&fake, &["hold-busy", "no-boundary"], "");
+    hub.fixture("omp", "hold", Some("> first"));
     hub.start();
     ready(&hub);
     fake.script_in(CH, &[500; 64]);
+    let ids = [
+        "800000000000000011",
+        "800000000000000012",
+        "800000000000000013",
+    ];
     fake.say(FakeDiscord::message(
         CH,
-        800_000_000_000_000_011,
+        ids[0].parse().unwrap(),
         OWNER,
         "first",
     ));
-    std::thread::sleep(Duration::from_millis(500));
-    fake.say(FakeDiscord::message(
-        CH,
-        800_000_000_000_000_012,
-        OWNER,
-        "second",
-    ));
+    hub.until(WAIT, || (requests(&hub).len() == 1).then_some(()));
+    for (id, text) in [(ids[1], "second"), (ids[2], "third")] {
+        fake.say(FakeDiscord::message(CH, id.parse().unwrap(), OWNER, text));
+        hub.until(WAIT, || {
+            (prompts_with(&hub, &["\"type\":\"steer\"", id]) == 1).then_some(())
+        });
+    }
+    assert_eq!(requests(&hub).len(), 1);
+    hub.fixture("omp", "no-boundary", None);
+    let asked = hub.until(WAIT, || {
+        let entries = requests(&hub);
+        (entries.len() == 3).then_some(entries)
+    });
+    for (request, text) in asked.iter().zip(["> first", "> second", "> third"]) {
+        assert!(request.contains(text), "{asked:?}");
+    }
+    hub.fixture("omp", "release", Some(""));
     fake.wait(WAIT, |f| {
         (!f.calls("POST", &format!("/channels/{CH}/messages"))
             .is_empty())
         .then_some(())
     });
-    assert!(!owed_settled(&hub, "800000000000000011"));
-    assert!(!owed_settled(&hub, "800000000000000012"));
+    assert!(ids.iter().all(|id| !owed_settled(&hub, id)));
     fake.unscript_in(CH);
     let creates = fake.wait_creates(1, WAIT);
-    assert_eq!(
-        reference(&creates[0]).as_deref(),
-        Some("800000000000000012")
-    );
-    let asked = requests(&hub);
-    assert_eq!(asked.len(), 2, "{asked:?}");
-    assert!(asked[0].contains("> first") && asked[1].contains("> second"));
-    // Steered, and taken in before the turn's final message.
-    assert_eq!(prompts_with(&hub, &["\"type\":\"steer\"", "> second"]), 1);
+    assert_eq!(reference(&creates[0]).as_deref(), Some(ids[2]));
     let entries = std::fs::read_to_string(session_file(&hub)).unwrap();
-    let second_at = entries.find("> second").unwrap();
-    let answer_at = entries.find("\"role\":\"assistant\"").unwrap();
-    assert!(second_at < answer_at, "{entries}");
+    assert!(entries.find("> third").unwrap() < entries.find("\"role\":\"assistant\"").unwrap());
     fake.wait(WAIT, |f| {
-        ["800000000000000011", "800000000000000012"]
-            .iter()
-            .all(|m| reactions(f, m) == REPLACED)
+        ids.iter()
+            .all(|id| reactions(f, id) == REPLACED)
             .then_some(())
     });
     hub.until(WAIT, || {
-        (owed_settled(&hub, "800000000000000011") && owed_settled(&hub, "800000000000000012"))
-            .then_some(())
+        ids.iter().all(|id| owed_settled(&hub, id)).then_some(())
     });
-    assert_eq!(answer_state(&hub, "800000000000000011"), "posted");
+    for id in ids {
+        assert_eq!(answer_state(&hub, id), "posted");
+    }
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(fake.bot_messages(CH).len(), 1, "the retry posted only once");
     assert!(hub.stop().success());
@@ -3785,60 +3790,46 @@ fn questions_are_answered_by_the_owner_once() {
     assert!(hub.stop().success());
 }
 
-/// DISC-OUT req. 64, 70: a plain owner message that is no answer to the open confirmation or choice
-/// goes to normal intake, uncorrected. An explicit reply still answers the question without becoming
-/// another request.
+/// DISC-OUT req. 70: even exact matches stay in chat for native choices. Only the reply
+/// answers OMP, and its choice can differ from what the owner said in conversation.
 #[test]
 fn plain_non_answers_to_choice_questions_reach_the_lead() {
-    for mut dialog in [
-        json!({"method": "confirm", "title": "Continue?"}),
-        json!({"method": "select", "title": "Pick a color", "options": ["Red", "Blue"]}),
-        json!({"method": "form", "html": "<form><label>Color <select name=\"color\"><option value=\"Red\">Red</option><option value=\"Blue\">Blue</option></select></label></form>"}),
+    for (dialog, text, answer, expected) in [
+        (
+            json!({"method": "confirm", "title": "Continue?"}),
+            "yes",
+            "NO",
+            json!({"confirmed": false}),
+        ),
+        (
+            json!({"method": "confirm", "title": "Continue?"}),
+            "NO",
+            "yes",
+            json!({"confirmed": true}),
+        ),
+        (
+            json!({"method": "select", "title": "Pick a color", "options": ["Red", "Blue"]}),
+            "1",
+            "2",
+            json!({"value":"Blue"}),
+        ),
+        (
+            json!({"method": "form", "html": "<form><label>Color <select name=\"color\"><option value=\"Red\">Red</option><option value=\"Blue\">Blue</option></select></label></form>"}),
+            "tell me the current status",
+            "1",
+            json!({"data":{"color":"Red"}}),
+        ),
     ] {
         let fake = FakeDiscord::start();
-        let mut hub = relay_hub(&fake, &["ask"], "");
-        dialog["type"] = json!("extension_ui_request");
-        dialog["id"] = json!("d1");
-        hub.fixture("omp", "ask.json", Some(&dialog.to_string()));
-        hub.start();
-        ready(&hub);
-        assert!(hub.cli(&["chat", "send", "ASK"]).status.success());
-        let q = question(&fake);
-        let qid = q["id"].as_str().unwrap();
+        let (mut hub, qid) = open_question(&fake, dialog);
         let plain = qid.parse::<u64>().unwrap() + 1;
-        let text = "tell me the current status";
         let plain_id = plain.to_string();
         fake.say(FakeDiscord::message(CH, plain, OWNER, text));
-        // The lead's inbox accepts the request while its open dialog delays delivery to OMP.
-        // The old path posts a correction instead, so wait for either observable outcome.
-        let inbox = hub.until(WAIT, || {
-            let inbox = hub.json(&["chat", "inbox", "--json"]).to_string();
-            (inbox.contains(&plain_id)
-                || fake
-                    .creates()
-                    .iter()
-                    .any(|c| reference(c).as_deref() == Some(plain_id.as_str())))
-            .then_some(inbox)
-        });
-        assert!(
-            inbox.contains(&plain_id),
-            "plain owner request was consumed as an answer: {dialog}; inbox: {inbox}"
-        );
-        assert!(
-            !fake
-                .creates()
-                .iter()
-                .any(|c| reference(c).as_deref() == Some(plain_id.as_str())),
-            "a plain non-answer is not corrected: {dialog}"
-        );
-        assert_eq!(
-            hub.json(&["chat", "status", "--json"])["session"]["dialogs"][0]["id"],
-            "d1",
-            "the plain message leaves the question open"
-        );
+        waiting_request(&hub, &fake, plain);
 
         let reply = plain + 100;
-        fake.say(reply_to(reply, qid, "1"));
+        fake.say(reply_to(reply, &qid, answer));
+        expect_question_answer(&hub, expected);
         let forwarded = hub.until(WAIT, || {
             let forwarded = requests(&hub);
             (forwarded.iter().any(|r| r.contains(&plain_id))
@@ -3852,59 +3843,265 @@ fn plain_non_answers_to_choice_questions_reach_the_lead() {
     }
 }
 
-/// A plain owner message that parses as an answer still answers the only open question: free text
-/// for Ask and text forms, an option number or label for Confirm, Select and a select form.
 #[test]
-fn plain_owner_messages_still_answer_questions() {
-    for (mut dialog, answer) in [
+fn local_commands_take_precedence_over_implicit_free_input() {
+    let fake = FakeDiscord::start();
+    let mut hub = stop_hub(&fake);
+    hub.fixture("omp", "ask", Some(""));
+    hub.fixture(
+        "omp",
+        "ask.json",
+        Some(r#"{"type":"extension_ui_request","method":"ask","id":"d1","questions":[{"id":"q","question":"Which command?","options":[{"label":"!review cataly"},{"label":"/STOP"}]}]}"#),
+    );
+    hub.start();
+    ready(&hub);
+    assert!(hub.cli(&["chat", "send", "ASK"]).status.success());
+    let q = question(&fake);
+    let qid = q["id"].as_str().unwrap();
+    let base = qid.parse::<u64>().unwrap();
+    for (offset, text, expected) in [
+        (1, "!review external", "외부 담당자"),
+        (3, " !review status ", "외부 담당자"),
+        (5, "!review cataly", "기본 경로"),
+        (7, "/superkit status", "Superkit"),
+    ] {
+        fake.say(FakeDiscord::message(CH, base + offset, OWNER, text));
+        let receipt = bot_reply(&fake, base + offset);
+        assert!(receipt.contains(expected), "{receipt}");
+        assert_eq!(
+            hub.json(&["chat", "status", "--json"])["session"]["dialogs"][0]["id"],
+            "d1"
+        );
+    }
+    // Explicitly replying to the card is still an answer.
+    fake.say(reply_to(base + 9, qid, "!review external"));
+    hub.until(WAIT, || {
+        std::fs::read_to_string(hub.root.join("bin/omp-data/responses"))
+            .ok()?
+            .contains("!review external")
+            .then_some(())
+    });
+    lead_idle(&hub);
+    // A turn waiting for its tool is still streaming. The bare ask fixture alone
+    // presents a dialog but reports an idle session, which has no turn to interrupt.
+    hub.fixture("omp", "hold", Some("ASK"));
+    hub.fixture("omp", "hold-busy", Some(""));
+    assert!(hub.cli(&["chat", "send", "ASK"]).status.success());
+    fake.wait(WAIT, |f| {
+        f.bot_messages(CH)
+            .into_iter()
+            .find(|m| m["id"] != qid && m["components"].as_array().is_some_and(|c| !c.is_empty()))
+    });
+    let stop = id_now(1);
+    fake.say(FakeDiscord::message(CH, stop, OWNER, " /STOP "));
+    let receipt = bot_reply(&fake, stop);
+    assert!(receipt.contains("지금 턴을 멈췄습니다"), "{receipt}");
+    assert_eq!(handed(&hub, true), 1);
+    assert_eq!(aborts(&hub), 1);
+    assert_eq!(requests(&hub), Vec::<String>::new());
+    assert!(hub.stop().success());
+}
+
+/// Open a lead question without a Discord request, including cards with no buttons.
+fn open_question(fake: &FakeDiscord, mut dialog: Value) -> (TestHub, String) {
+    let mut hub = relay_hub(fake, &["ask"], "");
+    dialog["type"] = json!("extension_ui_request");
+    dialog["id"] = json!("d1");
+    hub.fixture("omp", "ask.json", Some(&dialog.to_string()));
+    hub.start();
+    ready(&hub);
+    assert!(hub.cli(&["chat", "send", "ASK"]).status.success());
+    let q = fake.wait(WAIT, |f| {
+        f.bot_messages(CH).into_iter().find(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("**Cataly의 질문**") || s.contains("**Cataly가 "))
+        })
+    });
+    (hub, q["id"].as_str().unwrap().to_string())
+}
+
+/// The open dialog delays the hand-off to OMP. The request must wait in the inbox, not close
+/// the question or receive a correction instead.
+fn waiting_request(hub: &TestHub, fake: &FakeDiscord, id: u64) {
+    let id = id.to_string();
+    hub.until(WAIT, || {
+        let inbox = hub.json(&["chat", "inbox", "--json"]).to_string();
+        assert!(
+            !fake
+                .creates()
+                .iter()
+                .any(|c| reference(c).as_deref() == Some(id.as_str())),
+            "request {id} was corrected as an answer"
+        );
+        inbox.contains(&id).then_some(())
+    });
+    let status = hub.json(&["chat", "status", "--json"]);
+    assert!(
+        status["session"]["dialogs"][0]["id"].is_string(),
+        "request {id} answered the question"
+    );
+}
+
+fn expect_question_answer(hub: &TestHub, mut expected: Value) {
+    expected["type"] = json!("extension_ui_response");
+    expected["id"] = json!("d1");
+    assert_eq!(lane_questions::wait_responses(hub, 1), [expected]);
+}
+
+#[test]
+fn discord_superkit_is_a_question_answer_only_on_an_explicit_reply() {
+    let fake = FakeDiscord::start();
+    let (mut hub, qid) = open_question(
+        &fake,
+        json!({"method": "ask", "questions": [{"id": "q1", "question": "Which command?",
+            "options": [{"label": "/superkit off"}, {"label": "/superkit on"}]}]}),
+    );
+    // Different send times so ordering alone cannot fence a misrouted change.
+    let base = id_now(1);
+    let standalone = base - (1 << 22);
+    fake.say(FakeDiscord::message(CH, standalone, OWNER, "/superkit off"));
+    let off = bot_reply(&fake, standalone);
+    assert!(off.contains("Superkit"), "{off}");
+
+    let discussion = "/superkit on 이 무슨 뜻이야? 설정은 건드리지 마";
+    fake.say(FakeDiscord::message(CH, base + 1, OWNER, discussion));
+    waiting_request(&hub, &fake, base + 1);
+
+    fake.say(reply_to(base + 2, &qid, "/superkit on"));
+    expect_question_answer(
+        &hub,
+        json!({"answers":[{"id":"q1","selectedOptions":["/superkit on"]}]}),
+    );
+    fake.say(FakeDiscord::message(
+        CH,
+        base + 3,
+        OWNER,
+        "/superkit status",
+    ));
+    assert_eq!(bot_reply(&fake, base + 3), off);
+    let forwarded = hub.until(WAIT, || {
+        let forwarded = requests(&hub);
+        (!forwarded.is_empty()).then_some(forwarded)
+    });
+    assert!(matches!(forwarded.as_slice(), [prompt] if prompt.contains(discussion)));
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn free_text_requires_a_reply_to_the_question() {
+    for (dialog, expected) in [
         (
             json!({"method": "ask", "questions": [{"id": "q1", "question": "Pick a color", "options": [{"label": "Red"}, {"label": "Blue"}]}]}),
-            "a custom answer",
+            json!({"answers":[{"id":"q1", "selectedOptions":[], "customInput":"neither"}]}),
         ),
         (
             json!({"method": "form", "html": "<form><label>Note <input type=\"text\" name=\"note\"></label></form>"}),
-            "a custom answer",
+            json!({"data":{"note":"neither"}}),
         ),
         (
             json!({"method": "form", "html": "<form><label>Note <textarea name=\"note\"></textarea></label></form>"}),
-            "a custom answer",
+            json!({"data":{"note":"neither"}}),
         ),
-        (json!({"method": "confirm", "title": "Continue?"}), "yes"),
+        // The checked radio leaves only the text field open.
         (
-            json!({"method": "select", "title": "Pick a color", "options": ["Red", "Blue"]}),
-            "2",
+            json!({"method":"form", "html":r#"<form><label><input type="radio" name="color" value="red" checked> Red</label><label>Note <input name="note" required></label></form>"#}),
+            json!({"data":{"color":"red","note":"neither"}}),
+        ),
+    ] {
+        let fake = FakeDiscord::start();
+        let (mut hub, qid) = open_question(&fake, dialog);
+        let plain = qid.parse::<u64>().unwrap() + 1;
+        let request = "지금 진행 상황 알려줘";
+        fake.say(FakeDiscord::message(CH, plain, OWNER, request));
+        waiting_request(&hub, &fake, plain);
+        fake.say(reply_to(plain + 1, &qid, "neither"));
+        expect_question_answer(&hub, expected);
+        let forwarded = hub.until(WAIT, || {
+            let forwarded = requests(&hub);
+            forwarded
+                .iter()
+                .any(|r| r.contains(request))
+                .then_some(forwarded)
+        });
+        assert_eq!(forwarded.len(), 1, "the explicit reply is only an answer");
+        assert!(hub.stop().success());
+    }
+}
+
+#[test]
+fn replies_with_files_reach_the_lead_instead_of_answering_the_card() {
+    let fake = FakeDiscord::start();
+    let (mut hub, qid) = open_question(
+        &fake,
+        json!({"method": "ask", "questions": [{"id": "q1", "question": "Pick a color", "options": [{"label": "Red"}, {"label": "Blue"}]}]}),
+    );
+    let base = qid.parse::<u64>().unwrap();
+    let report = "/usage-reset shows wrong count; investigate screenshot";
+    for (id, text, name) in [
+        (base + 1, "", "log.txt"),
+        (base + 2, "Red", "shot.png"),
+        (base + 3, report, "resets.png"),
+    ] {
+        let mut message = reply_to(id, &qid, text);
+        message["attachments"] = json!([{
+            "filename": name, "size": 42, "url": format!("https://cdn/{name}")
+        }]);
+        fake.say(message);
+        waiting_request(&hub, &fake, id);
+    }
+    fake.say(reply_to(base + 4, &qid, "2"));
+    expect_question_answer(
+        &hub,
+        json!({"answers":[{"id":"q1","selectedOptions":["Blue"]}]}),
+    );
+    let forwarded = hub.until(WAIT, || {
+        let forwarded = requests(&hub).join("\n");
+        (forwarded.contains("log.txt")
+            && forwarded.contains("shot.png")
+            && forwarded.contains(report))
+        .then_some(forwarded)
+    });
+    assert_eq!(
+        forwarded.matches("[file] attachment").count(),
+        3,
+        "{forwarded}"
+    );
+    assert!(forwarded.contains("https://cdn/resets.png"), "{forwarded}");
+    assert!(forwarded.contains("https://cdn/log.txt"), "{forwarded}");
+    assert!(forwarded.contains("https://cdn/shot.png"), "{forwarded}");
+    assert!(forwarded.contains("> Red"), "{forwarded}");
+    assert!(hub.stop().success());
+}
+
+/// An unambiguous option number or label still answers the sole open question without a reply.
+#[test]
+fn plain_owner_messages_still_answer_questions() {
+    for (dialog, answer, expected) in [
+        (
+            json!({"method": "ask", "questions": [{"id": "q1", "question": "Pick a color", "options": [{"label": "Red"}, {"label": "Blue"}]}]}),
+            "blue",
+            json!({"answers":[{"id":"q1", "selectedOptions":["Blue"]}]}),
         ),
         (
             json!({"method": "form", "html": "<form><label>Color <select name=\"color\"><option value=\"Red\">Red</option><option value=\"Blue\">Blue</option></select></label></form>"}),
             "Red",
+            json!({"data":{"color":"Red"}}),
         ),
     ] {
         let fake = FakeDiscord::start();
-        let mut hub = relay_hub(&fake, &["ask"], "");
-        dialog["type"] = json!("extension_ui_request");
-        dialog["id"] = json!("d1");
-        hub.fixture("omp", "ask.json", Some(&dialog.to_string()));
-        hub.start();
-        ready(&hub);
-        assert!(hub.cli(&["chat", "send", "ASK"]).status.success());
-        // `[hub] language` defaults to Korean: the card heads are Cataly's own words.
-        let q = fake.wait(WAIT, |f| {
-            f.bot_messages(CH).into_iter().find(|m| {
-                m["content"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("**Cataly의 질문**") || s.contains("**Cataly가 "))
-            })
-        });
-        let plain = q["id"].as_str().unwrap().parse::<u64>().unwrap() + 1;
+        let (mut hub, qid) = open_question(&fake, dialog);
+        let plain = qid.parse::<u64>().unwrap() + 1;
         fake.say(FakeDiscord::message(CH, plain, OWNER, answer));
         hub.until(WAIT, || {
             (hub.json(&["chat", "status", "--json"])["session"]["dialogs"] == json!([])
                 && queued(&hub, plain) == 0)
                 .then_some(())
         });
+        expect_question_answer(&hub, expected);
         assert!(
             requests(&hub).is_empty(),
-            "the plain message answers {dialog}"
+            "the plain message answers the card"
         );
         assert!(hub.stop().success());
     }
@@ -3933,12 +4130,16 @@ fn a_local_approval_is_announced_once_in_the_request_room() {
     let content = notice.body["content"].as_str().unwrap();
     assert!(content.contains("Approve this fake write?"), "{content}");
     assert!(content.contains("remote approvals are off"), "{content}");
+    let status = hub.json(&["chat", "status", "--json"]);
+    let id = status["session"]["dialogs"][0]["id"].as_str().unwrap();
     assert!(
-        content.contains(r#"`cataly chat answer approval-1 '{"value":"Approve Once"}'`"#),
+        content.contains(&format!(
+            r#"`cataly chat answer {id} '{{"value":"Approve Once"}}'`"#
+        )),
         "{content}"
     );
     assert_eq!(reference(&notice).as_deref(), Some("800000000000000081"));
-    let local = hub.cli(&["chat", "answer", "approval-1", r#"{"value":"Deny"}"#]);
+    let local = hub.cli(&["chat", "answer", id, r#"{"value":"Deny"}"#]);
     assert!(local.status.success(), "{local:?}");
     fake.wait(WAIT, |f| {
         f.creates().into_iter().find(|c| {
@@ -4748,17 +4949,7 @@ fn the_owners_word_shows_a_secret_as_is_to_him_alone() {
         OTHER,
         "show it as is",
     ));
-    fake.say(FakeDiscord::message(
-        CH,
-        800_000_000_000_000_442,
-        OWNER,
-        "그대로 보여줘",
-    ));
-    hub.until(WAIT, || {
-        requests(&hub)
-            .into_iter()
-            .find(|r| r.contains("800000000000000442"))
-    });
+    ask_tool_lead(&hub, &fake, 800_000_000_000_000_442, "그대로 보여줘");
     let secret = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
     let show = |message: Option<String>| {
         let mut input = json!({ "op": "secret.show", "text": secret });
@@ -4773,17 +4964,116 @@ fn the_owners_word_shows_a_secret_as_is_to_him_alone() {
         assert!(error, "{said}");
         assert_eq!(fake.bot_messages(&dm), Vec::<Value>::new());
     }
-    let (said, error) = lead.tool(&show(Some(format!("discord:{CH}/800000000000000442"))));
-    assert!(!error, "{said}");
+    let request = show(Some(format!("discord:{CH}/800000000000000442")));
+    let mut redirected = request.clone();
+    redirected["room"] = json!(CH);
+    let (_, error) = lead.tool(&redirected);
+    assert!(error);
+    let (said, error) = lead.tool(&request);
+    assert!(!error && !said.contains(secret), "{said}");
+    let (again, error) = lead.tool(&request);
+    assert!(error && !again.contains(secret), "{again}");
     let sent = fake.bot_messages(&dm);
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0]["content"], secret);
+    assert_eq!(sent[0]["flags"], 4);
     assert!(
         fake.bot_messages(CH)
             .iter()
             .all(|m| !m["content"].as_str().unwrap_or_default().contains(secret))
     );
     assert!(hub.stop().success());
+}
+
+fn secret_request(hub: &TestHub, fake: &FakeDiscord, id: u64) -> Value {
+    let source = ask_tool_lead(hub, fake, id, "show it to me privately");
+    json!({
+        "op": "secret.show", "message": format!("discord:{CH}/{source}"),
+        "text": "private fixture value"
+    })
+}
+
+#[test]
+fn discord_secret_show_requires_a_confirmed_one_to_one_destination() {
+    let fake = FakeDiscord::start();
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    let mut lead = ToolBridge::connect(&hub);
+    let wrong = support::discord::dm_channel(OTHER);
+    for (id, mut channel) in (now_id()..).zip([
+        json!({"id": CH, "type": 3, "recipients": [{"id": OWNER}]}),
+        json!({"id": wrong, "type": 1, "recipients": [{"id": OTHER}]}),
+        json!({"id": CH, "type": 1, "recipients": [{"id": OWNER}, {"id": OTHER}]}),
+        json!({"id": CH, "type": 1}),
+        json!({"id": CH, "type": 1, "guild_id": GUILD, "recipients": [{"id": OWNER}]}),
+    ]) {
+        let request = secret_request(&hub, &fake, id);
+        channel["message"] = json!("untrusted fixture body");
+        fake.next_dm(channel);
+        let (said, error) = lead.tool(&request);
+        assert!(error, "{said}");
+        assert!(said.contains("private messages are unavailable"), "{said}");
+        assert!(!said.contains("untrusted fixture body"), "{said}");
+        assert!(fake.creates().is_empty());
+    }
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn discord_secret_show_never_retries_a_refused_or_uncertain_send() {
+    let fake = FakeDiscord::start();
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    let mut lead = ToolBridge::connect(&hub);
+    let dm = support::discord::dm_channel(OWNER);
+    fake.script_in(&dm, &[403, 500]);
+    for (id, reason) in (now_id()..).zip(["was refused", "in doubt"]) {
+        let request = secret_request(&hub, &fake, id);
+        let (said, error) = lead.tool(&request);
+        assert!(error && said.contains(reason), "{said}");
+        let (again, error) = lead.tool(&request);
+        assert!(error && !again.contains("private fixture value"), "{again}");
+    }
+    assert!(hub.stop().success());
+    let attempts = fake.creates();
+    assert_eq!(attempts.len(), 2);
+    for attempt in attempts {
+        assert_eq!(attempt.path, format!("/channels/{dm}/messages"));
+        assert_eq!(attempt.body["content"], "private fixture value");
+        assert_eq!(attempt.body["enforce_nonce"], true);
+        assert!(
+            attempt.body["nonce"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+    }
+    assert_eq!(fake.bot_messages(&dm).len(), 1);
+}
+
+#[test]
+fn discord_secret_show_refuses_an_owner_revoked_while_opening_the_dm() {
+    let fake = FakeDiscord::start();
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    let mut lead = ToolBridge::connect(&hub);
+    let request = secret_request(&hub, &fake, now_id());
+    let path = "/users/@me/channels";
+    let release = fake.hold("POST", path);
+    let pending = std::thread::spawn(move || lead.tool(&request));
+    let open = fake.wait(WAIT, |f| f.calls("POST", path).pop());
+    assert_eq!(open.body, json!({"recipient_id": OWNER}));
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replace(OWNER, OTHER));
+    let reload = hub.cli(&["config", "reload"]);
+    assert!(reload.status.success(), "{reload:?}");
+    drop(release);
+    let (said, error) = pending.join().unwrap();
+    assert!(error && !said.contains("private fixture value"), "{said}");
+    assert!(hub.stop().success());
+    assert!(fake.creates().is_empty());
 }
 
 /// Without buttons over the Gateway, a simple OMP ask form is text-only and a reply still answers it.
@@ -4931,7 +5221,9 @@ fn a_reused_lead_approval_id_does_not_inherit_the_previous_press() {
     let old = first["id"].as_str().unwrap();
     let release = fake.press_held(OWNER, CH, old, &button(&first, 0));
     assert_eq!(callback(&fake, 0).body["type"], 6);
-    let local = hub.cli(&["chat", "answer", "approval-1", r#"{"value":"Deny"}"#]);
+    let status = hub.json(&["chat", "status", "--json"]);
+    let id = status["session"]["dialogs"][0]["id"].as_str().unwrap();
+    let local = hub.cli(&["chat", "answer", id, r#"{"value":"Deny"}"#]);
     assert!(local.status.success(), "{local:?}");
     settled(&hub);
     fake.say(FakeDiscord::message(
@@ -4946,6 +5238,9 @@ fn a_reused_lead_approval_id_does_not_inherit_the_previous_press() {
             .find(|m| m["id"] != old && m["components"].as_array().is_some_and(|c| !c.is_empty()))
     });
     let current = second["id"].as_str().unwrap();
+    let stale = hub.cli(&["chat", "answer", id, r#"{"value":"Approve Once"}"#]);
+    assert!(!stale.status.success(), "{stale:?}");
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("no such pending dialog"));
     release.send(()).unwrap();
     fake.wait(WAIT, |f| {
         f.bot_messages(CH)
@@ -5092,8 +5387,9 @@ fn a_lanes_eval_approval_is_the_owners_card_in_its_thread() {
     };
     // The lead may not approve it; the refusal says whose it is.
     let mut lead = ToolBridge::connect(&hub);
+    let status = hub.json(&["status", "work", "w-1", "--json"]);
     let (said, error) = lead.tool(&json!({
-        "op": "lane.answer", "key": "w-1", "dialog": "eval-1", "answer": { "value": "Approve" },
+        "op": "lane.answer", "key": "w-1", "dialog": status[0]["dialogs"][0]["id"], "answer": { "value": "Approve" },
     }));
     assert!(error && said.contains("owner's own"), "{said}");
     assert!(
@@ -7515,6 +7811,170 @@ fn bot_reply(fake: &FakeDiscord, id: u64) -> String {
     reply.body["content"].as_str().unwrap().to_string()
 }
 
+/// No lead model or RPC turn engine: even a successful reset must be a local command.
+fn usage_reset_hub(fake: &FakeDiscord) -> TestHub {
+    let mut hub = TestHub::new("");
+    let omp = hub.install_fake("omp");
+    let token = hub.private_file("token", "fake-token");
+    fake.channel(CH, 0, None);
+    hub.write_config(&format!(
+        "[hub]\nlanguage = \"en\"\n[omp]\npath = \"{}\"\n{}",
+        omp.display(),
+        fake.config(&token, OWNER, &[CH])
+    ));
+    hub.start();
+    hub.until(WAIT, || (status(&hub)["healthy"] == true).then_some(()));
+    hub
+}
+
+fn assert_reset_notice(text: &str) {
+    for private in ["PRO@example.invalid", "team-id", "spent openai-codex"] {
+        assert!(!text.contains(private), "{text}");
+    }
+}
+
+#[test]
+fn discord_usage_reset_native_is_private_and_requires_both_owner_options() {
+    let fake = FakeDiscord::start();
+    let mut hub = usage_reset_hub(&fake);
+    let log = hub.root.join("bin/omp-data/resets");
+    let registration = fake.wait(WAIT, |f| {
+        f.calls("POST", "/commands")
+            .into_iter()
+            .find(|call| call.body["name"] == "usage-reset")
+    });
+    let options = registration.body["options"].as_array().unwrap();
+    assert_eq!(options.len(), 2);
+    assert!(options.iter().all(|option| option["required"] != true));
+    assert_eq!(options[0]["name"], "account");
+    assert_eq!(options[0]["type"], 3);
+    assert_eq!(options[1]["name"], "count");
+    assert_eq!(options[1]["type"], 4);
+    let choices = options[1]["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0]["value"], 1);
+
+    let base = id_now(0);
+    let invoke = |n: u64, token, room, user, options| {
+        fake.gw(Gw::Dispatch(
+            "INTERACTION_CREATE",
+            json!({
+                "id": (base + n).to_string(),
+                "application_id": support::discord::APP, "type": 2,
+                "channel_id": room, "guild_id": GUILD, "token": token,
+                "member": {"user": {"id": user}},
+                "data": {"name": "usage-reset", "type": 1, "options": options}
+            }),
+        ));
+    };
+    let original = |token: &str| {
+        let msg = fake.wait(WAIT, |f| {
+            f.original(token).filter(|m| m["content"].is_string())
+        });
+        assert_eq!(msg["flags"], 64);
+        let text = msg["content"].as_str().unwrap();
+        assert_reset_notice(text);
+        text.to_string()
+    };
+    let account = json!({"name": "account", "type": 3, "value": "openai-codex/2"});
+    let count = json!({"name": "count", "type": 4, "value": 1});
+    let spend = json!([account, count]);
+    invoke(1, "foreign", CH, OTHER, spend.clone());
+    assert!(!original("foreign").contains("openai-codex/2"));
+    invoke(2, "unwatched", "600000000000000099", OWNER, spend.clone());
+    assert!(!original("unwatched").contains("openai-codex/2"));
+    invoke(3, "private-list", CH, OTHER, json!([]));
+    assert!(!original("private-list").contains("openai-codex/2"));
+    invoke(4, "no-count", CH, OWNER, json!([account]));
+    assert!(original("no-count").contains("/usage-reset"));
+    invoke(5, "no-account", CH, OWNER, json!([count]));
+    assert!(original("no-account").contains("/usage-reset"));
+    invoke(
+        6,
+        "two",
+        CH,
+        OWNER,
+        json!([account, {"name": "count", "type": 4, "value": 2}]),
+    );
+    assert!(original("two").contains("/usage-reset"));
+    assert!(!log.exists());
+
+    invoke(7, "use", CH, OWNER, spend.clone());
+    let success = original("use");
+    assert!(success.contains("openai-codex/2") && success.contains('1'));
+    // Re-deliver the same interaction, then wait for a new command behind it.
+    invoke(7, "use", CH, OWNER, spend);
+    invoke(8, "list", CH, OWNER, json!([]));
+    let inventory = original("list");
+    assert!(inventory.contains("openai-codex/1") && inventory.contains("openai-codex/2"));
+    assert_eq!(original("use"), success);
+    assert!(fake.creates().is_empty());
+    assert!(hub.stop().success());
+    assert_eq!(
+        std::fs::read_to_string(log).unwrap(),
+        "usage reset --json\nusage reset openai-codex/2\nusage reset --json\n"
+    );
+}
+
+#[test]
+fn discord_usage_reset_text_checks_inventory_and_spends_once_without_a_model() {
+    let fake = FakeDiscord::start();
+    let mut hub = usage_reset_hub(&fake);
+    let log = hub.root.join("bin/omp-data/resets");
+    let base = id_now(0);
+    let command = "/usage-reset openai-codex/2 1";
+    fake.say(FakeDiscord::message(CH, base, OTHER, command));
+    let ask = |n: u64, text| {
+        fake.say(FakeDiscord::message(CH, base + n, OWNER, text));
+        let reply = bot_reply(&fake, base + n);
+        assert_reset_notice(&reply);
+        reply
+    };
+    for (n, invalid) in [
+        (1, "/usage-reset openai-codex/2"),
+        (2, "/usage-reset openai-codex/2 2"),
+        (3, "/usage-reset openai-codex/2 1 extra"),
+        (4, "/usage-reset PRO@example.invalid 1"),
+    ] {
+        assert!(ask(n, invalid).contains("/usage-reset"));
+    }
+    assert!(!log.exists());
+    let unavailable = ask(5, "/usage-reset openai-codex/1 1");
+    assert!(unavailable.contains("openai-codex/1"));
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "usage reset --json\n"
+    );
+
+    let success = ask(6, command);
+    assert!(success.contains("openai-codex/2") && success.contains('1'));
+    fake.gw(Gw::Dispatch(
+        "MESSAGE_CREATE",
+        FakeDiscord::message(CH, base + 6, OWNER, command),
+    ));
+    let inventory = ask(7, "/usage-reset");
+    assert!(inventory.contains("openai-codex/1") && inventory.contains("openai-codex/2"));
+    fake.say(reply_to(base + 8, &(base + 7).to_string(), command));
+    let refused = bot_reply(&fake, base + 8);
+    assert_reset_notice(&refused);
+    assert!(refused.contains("No reset"), "{refused}");
+    assert!(hub.stop().success());
+    assert_eq!(
+        std::fs::read_to_string(log).unwrap(),
+        "usage reset --json\nusage reset --json\nusage reset openai-codex/2\nusage reset --json\n"
+    );
+    let replies = fake.creates();
+    let count = |id: u64| {
+        let id = id.to_string();
+        replies
+            .iter()
+            .filter(|m| reference(m).as_deref() == Some(id.as_str()))
+            .count()
+    };
+    assert_eq!(count(base), 0);
+    assert_eq!(count(base + 6), 1);
+}
+
 #[test]
 fn discord_superkit_supports_watched_text_and_native_owner_interactions() {
     let fake = FakeDiscord::start();
@@ -7556,8 +8016,8 @@ fn discord_superkit_supports_watched_text_and_native_owner_interactions() {
     assert!(bot_reply(&fake, off).contains("Superkit is off"));
     assert_eq!(setting(), "off");
     let stranger = say(1, OTHER, "/superkit on");
-    let invalid = say(2, OWNER, "/superkit invalid");
-    assert_eq!(bot_reply(&fake, invalid), "Usage: /superkit on|off|status");
+    let help = say(2, OWNER, "/superkit");
+    assert_eq!(bot_reply(&fake, help), "Usage: /superkit on|off|status");
     assert_eq!(setting(), "off");
     assert!(
         fake.creates()

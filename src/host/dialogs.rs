@@ -1,6 +1,6 @@
 //! Pure parsers over OMP rpc-ui frames (HOST-12 to HOST-14, HOST-18): goal and model readback,
 //! `get_state`, dialogs (`extension_ui_request`), output-ring entries, `extension_ui_response` answers,
-//! the status precedence, and the spend-offer test of DESIGN 9.2.
+//! the status precedence, and owner-configured dialog matching.
 
 use std::collections::VecDeque;
 use std::ops::Deref;
@@ -138,8 +138,6 @@ pub(crate) struct ReadState {
     pub(crate) thinking: Option<String>,
     pub(crate) upstream: Option<String>,
     pub(crate) configured_thinking: Option<String>,
-    /// `usageLimit` says the next request would bill extra usage (DESIGN 9.2).
-    pub(crate) extra_usage: bool,
     /// The todo progress and context use OMP reports; `None` when it reports neither.
     pub(crate) progress: Option<Progress>,
 }
@@ -251,8 +249,6 @@ pub(crate) fn read_state(data: Option<&Value>) -> Option<ReadState> {
     let settled = data.get("isSettled")?.as_bool()?;
     let streaming = data.get("isStreaming") == Some(&Value::Bool(true));
     let model = data.get("model");
-    let extra_usage = object(data.get("usageLimit"))
-        .is_some_and(|limit| limit.get("extraUsage") == Some(&Value::Bool(true)));
     Some(ReadState {
         session_id: session_id.to_owned(),
         session_file: session_file.to_owned(),
@@ -269,7 +265,6 @@ pub(crate) fn read_state(data: Option<&Value>) -> Option<ReadState> {
         thinking: string(data.get("thinkingLevel")).map(str::to_owned),
         upstream: upstream_of(model).map(str::to_owned),
         configured_thinking: string(data.get("configuredThinkingLevel")).map(str::to_owned),
-        extra_usage,
         progress: progress_of(data),
     })
 }
@@ -349,60 +344,26 @@ impl Dialog {
                 .any(|tool| tool.trim().trim_matches('`') == "eval")
     }
 
-    /// Every visible word of the dialog, lower-cased, for the spend-offer test.
-    fn text(&self) -> String {
-        let mut all = String::new();
-        let mut push = |part: &str| {
-            all.push_str(part);
-            all.push('\n');
-        };
-        for part in [&self.title, &self.message, &self.html]
-            .into_iter()
-            .flatten()
-        {
-            push(part);
-        }
-        for option in self.options.iter().flatten() {
-            push(option);
-        }
-        for q in self.questions.iter().flatten() {
-            push(&q.text);
-            for option in &q.options {
-                push(option);
-            }
-        }
-        if all.is_ascii() {
-            all.make_ascii_lowercase();
-            all
-        } else {
-            all.to_lowercase()
-        }
+    /// Owner-configured phrases deliberately apply to all dialog kinds (DESIGN 9.2).
+    pub(super) fn matches_owner_phrase(&self, phrases: &[String]) -> bool {
+        !phrases.is_empty()
+            && self
+                .title
+                .iter()
+                .chain(&self.message)
+                .chain(&self.html)
+                .chain(self.options.iter().flatten())
+                .chain(
+                    self.questions
+                        .iter()
+                        .flatten()
+                        .flat_map(|q| std::iter::once(&q.text).chain(&q.options)),
+                )
+                .any(|field| {
+                    let text = field.to_lowercase();
+                    phrases.iter().any(|p| !p.is_empty() && text.contains(p))
+                })
     }
-}
-
-/// Phrases that mark an offer to spend: redeem a saved reset, buy credits, enable overage (DESIGN 9.2).
-const SPEND_PHRASES: [&str; 12] = [
-    "redeem",
-    "saved reset",
-    "usage reset",
-    "reset now",
-    "buy credits",
-    "purchase credits",
-    "add credits",
-    "extra usage",
-    "overage",
-    "pay as you go",
-    "top up",
-    "upgrade your plan",
-];
-
-/// Whether a dialog offers to spend money or a saved reset.
-pub(crate) fn spend_offer(dialog: &Dialog, owner_phrases: &[String]) -> bool {
-    let text = dialog.text();
-    SPEND_PHRASES.iter().any(|p| text.contains(p))
-        || owner_phrases
-            .iter()
-            .any(|p| !p.is_empty() && text.contains(p.as_str()))
 }
 
 pub(crate) fn question_of(item: &Value) -> Option<Question> {
@@ -693,14 +654,23 @@ fn form_value(value: &Value) -> bool {
 /// (notably `timedOut`, which may submit recommended answers) are never forwarded, secrets are never
 /// answered, and approvals grant one call only: no session or global grants.
 pub(crate) fn answer_frame(dialog: &Dialog, answer: &Value) -> Option<ExtensionUiResponse> {
+    wire_answer(dialog, &dialog.id, answer)
+}
+
+/// Headless openings can have a public ID distinct from the request ID OMP expects.
+pub(super) fn wire_answer(
+    dialog: &Dialog,
+    wire_id: &str,
+    answer: &Value,
+) -> Option<ExtensionUiResponse> {
     let response = answer.as_object().filter(|response| response.len() == 1)?;
     if response.get("cancelled") == Some(&Value::Bool(true)) {
-        return (dialog.kind != DialogKind::Unsupported).then(|| cancel(&dialog.id));
+        return (dialog.kind != DialogKind::Unsupported).then(|| cancel(wire_id));
     }
     if dialog.secret {
         return None;
     }
-    let id = || dialog.id.clone();
+    let id = || wire_id.to_owned();
     match dialog.kind {
         DialogKind::Confirm => Some(ExtensionUiResponse::ConfirmUiResponse(ConfirmUiResponse {
             confirmed: response.get("confirmed")?.as_bool()?,
@@ -1174,9 +1144,6 @@ mod tests {
         assert!(state.foreground && !state.settled && !state.idle());
         assert_eq!(state.model.as_deref(), Some("fixture/initial"));
         assert_eq!(state.thinking.as_deref(), Some("low"));
-        let mut data = fixture_state(true);
-        data["usageLimit"] = json!({ "stage": "wrap_up", "extraUsage": true });
-        assert!(read_state(Some(&data)).unwrap().extra_usage);
         for key in ["sessionId", "sessionFile", "goal", "isSettled"] {
             let mut data = fixture_state(true);
             data.as_object_mut().unwrap().remove(key);
@@ -1343,15 +1310,16 @@ mod tests {
     }
 
     #[test]
-    fn spend_offers_are_recognised() {
+    fn cancellation_requires_an_owner_phrase() {
         let offer = dialog(&json!({
             "id": "s", "method": "select", "title": "Usage limit reached",
             "options": ["Redeem a saved reset", "Wait"],
         }));
-        assert!(spend_offer(&offer, &[]));
-        let plain = dialog(&fixture_approval());
-        assert!(!spend_offer(&plain, &[]));
-        assert!(spend_offer(&plain, &["fake write".to_string()]));
+        assert!(!offer.matches_owner_phrase(&[]));
+        assert!(!offer.matches_owner_phrase(&[String::new(), "buy credits".into()]));
+        assert!(offer.matches_owner_phrase(&["redeem a saved reset".into()]));
+        let approval = dialog(&fixture_approval());
+        assert!(approval.matches_owner_phrase(&["fake write".into()]));
     }
 
     /// Snapshots share the output ring while it is unchanged, and its entries always (#306). It

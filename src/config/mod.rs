@@ -196,7 +196,7 @@ impl Default for SetupSettings {
 pub(crate) struct OmpSettings {
     pub(crate) path: String,
     pub(crate) journals: BTreeMap<String, journals::Journal>,
-    /// Validated OMP `retry` for hosted sessions only; absent inherits OMP's own settings.
+    /// Legacy hosted retry overrides, applied before the usage-limit exclusion.
     pub(crate) retry: Option<serde_json::Value>,
 }
 
@@ -1821,7 +1821,6 @@ dry_run = true
         assert_eq!(
             c.omp.retry,
             Some(serde_json::json!({
-                "modelFallback": true,
                 "fallbackRevertPolicy": "cooldown-expiry",
                 "fallbackChains": {"default": ["p/b", "q/c"], "fast": []},
             }))
@@ -1861,8 +1860,8 @@ dry_run = true
         let text = adapted.as_str();
         let c =
             parse(text).unwrap_or_else(|e| panic!("docs/config-example.toml: {}", describe(&e)));
-        let lead = c.lead.as_ref().expect("[lead]");
-        assert_eq!(lead.model, "anthropic/claude-sonnet-4-5");
+        let lead = c.lead.as_ref().expect("[cataly]");
+        assert_eq!(c.lanes.model.as_ref(), Some(&lead.model));
         assert!(c.discord.intake());
         assert!(matches!(
             c.destinations["owner-dm"],

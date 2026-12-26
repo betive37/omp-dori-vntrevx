@@ -295,6 +295,49 @@ fn goal_ids(entries: &[Value]) -> BTreeSet<&str> {
         .collect()
 }
 
+/// A work session opts into RPC continuation only when OMP has no explicit preference.
+#[test]
+fn stock_work_goal_continuation_respects_an_explicit_omp_profile() {
+    if !enabled() {
+        return;
+    }
+    for (configured, expected) in [
+        ("", json!(["interactive", "rpc"])),
+        (
+            "goal:\n  continuationModes: [interactive]\n",
+            json!(["interactive"]),
+        ),
+    ] {
+        let mut l = Lanes::new();
+        let agent = l.hub.root.join("agent");
+        let profile = agent.join("config.yml");
+        let settings = format!("startup:\n  setupWizard: false\n{configured}");
+        std::fs::write(&profile, &settings).unwrap();
+        let witness = l.hub.root.join("continuation.json");
+        std::fs::write(
+            agent.join("extensions/modes.ts"),
+            r#"import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
+import { writeFileSync } from "node:fs";
+export default function (pi: any) {
+  pi.on("before_provider_request", () => {
+    writeFileSync(OUTPUT, JSON.stringify(lookup("goal.continuationModes").get(pi.pi.settings)));
+  });
+}"#
+            .replace("OUTPUT", &serde_json::to_string(&witness).unwrap()),
+        )
+        .unwrap();
+        l.start();
+        let opened = l.open("modes");
+        assert!(opened.to_string().contains("started"), "{opened}");
+        let observed: Value = l.hub.until(WAIT, || {
+            serde_json::from_slice(&std::fs::read(&witness).ok()?).ok()
+        });
+        assert_eq!(observed, expected);
+        assert!(l.hub.stop().success());
+        assert_eq!(std::fs::read_to_string(&profile).unwrap(), settings);
+    }
+}
+
 /// The real lead chooses methods through its tool, then real stock OMP and the official release
 /// activate them in the lane against the fake provider. No network or user installation writes.
 #[test]
@@ -833,15 +876,21 @@ fn thread_switch_model(tag: String) -> FakeModel {
             0 => "second",
             1 => "not-a-fake-id",
             2 => return Some((tool, json!({"op":"models", "model":"secondary"}))),
-            3 => "secondary",
+            3 => {
+                return Some((
+                    tool,
+                    json!({"op":"report", "text":"Found fake/secondary.", "message":tag, "needs":"none"}),
+                ));
+            }
+            4 => "secondary",
             _ => return None,
         };
         Some((tool, json!({"op":"model", "model":model, "message":tag})))
     })
 }
 
-/// The provider scripts the tool call for one Discord envelope, not an interpretation of Korean.
-/// OMP must return the queued result on the old model and bring the same history to the new one.
+/// The loopback provider scripts the calls, not an interpretation of Korean. One authenticated
+/// message must support both the report and the corrected switch without losing the calculation.
 #[test]
 fn stock_lane_switches_its_own_model_on_a_direct_owner_thread_request() {
     use support::discord::FakeDiscord;
@@ -850,13 +899,16 @@ fn stock_lane_switches_its_own_model_on_a_direct_owner_thread_request() {
     const THREAD: &str = "800000000000000001";
     const ID: u64 = 950_000_000_000_000_001;
     const KEY: &str = "thread-switch";
+    const BRIEF: &str = "Keep working on the calculation of 347 times 29.";
     if !enabled() {
         return;
     }
     let fake = FakeDiscord::start();
     fake.channel(CHANNEL, 0, None);
     fake.thread(THREAD, CHANNEL);
-    let model = thread_switch_model(format!("[discord {THREAD}/{ID}]"));
+    let tag = format!("[discord {THREAD}/{ID}]");
+    let origin = format!("{tag} request from the owner (authenticated)");
+    let model = thread_switch_model(tag);
     let mut l = Lanes::with_provider(
         "",
         "[lead]\nmodel = \"fake/primary\"\ncwd = \"{work}\"\n",
@@ -876,7 +928,7 @@ fn stock_lane_switches_its_own_model_on_a_direct_owner_thread_request() {
     l.lane(
         "open",
         &json!({
-            "key": KEY, "title":"Thread switch", "brief":"Keep working on the calculation.",
+            "key": KEY, "title":"Thread switch", "brief":BRIEF,
             "thread":format!("discord:{THREAD}"),
             "checks":[{"kind":"command","argv":["true"]}]
         }),
@@ -884,28 +936,37 @@ fn stock_lane_switches_its_own_model_on_a_direct_owner_thread_request() {
     .unwrap();
     wait_for_idle_lane(&l, KEY);
     let before = work_status(&l, KEY);
-    let request = "이 작업은 유지하고 다음 턴부터 fake/secondary로 바꿔 줘.";
+    let request = "다음 턴부터 fake/second-test로 바꿔 줘. 아니, fake/second-test 말고 fake/secondary로. \
+                   바꾸기 전에 그 모델을 찾았는지 먼저 보고하고, 하던 계산은 그대로 이어 가 줘.";
     fake.say(FakeDiscord::message(THREAD, ID, OWNER, request));
-    // Both misses must return to the same turn, leaving the citation usable for the retry.
+    // Neither miss nor a progress report with the same citation spends the owner's request.
     let replies = l.hub.until(WAIT, || {
         let mut replies = Vec::new();
         for body in l.model.bodies() {
             let Some(tail) = body["messages"].as_array().and_then(|m| m.last()) else {
                 continue;
             };
-            if tail["role"] == "tool" && latest(&body, "user").contains(request) {
-                assert_eq!(body["model"], "primary");
+            let user = latest(&body, "user");
+            if !user.contains(&origin) {
+                continue;
+            }
+            assert!(user.contains(request), "{user}");
+            assert_eq!(body["model"], "primary");
+            if tail["role"] == "tool" {
                 replies.push(content(tail));
             }
         }
-        (replies.len() >= 4).then_some(replies)
+        (replies.len() >= 5).then_some(replies)
     });
     for choice in ["Ambiguous model", "fake/secondary", "fake/second-test"] {
         assert!(replies[0].contains(choice), "{replies:?}");
     }
     assert!(replies[1].contains("model not found"), "{replies:?}");
     assert_model_choices(&replies[2], KEY, &before, &["fake/secondary"]);
-    assert!(replies[3].contains("queued"), "{replies:?}");
+    let reports = l.lane("reports", &json!({"key":KEY})).unwrap();
+    assert_eq!(reports.as_array().unwrap().len(), 1, "{reports}");
+    assert_eq!(reports[0]["text"], "Found fake/secondary.", "{replies:?}");
+    assert!(replies[4].contains("queued"), "{replies:?}");
     let after = l.hub.until(WAIT, || {
         let row = work_status(&l, KEY);
         (row["model"] == "fake/secondary" && row["agent"] == "idle").then_some(row)
@@ -923,12 +984,11 @@ fn stock_lane_switches_its_own_model_on_a_direct_owner_thread_request() {
             .find(|body| latest(body, "user").contains(follow_up))
     });
     assert_eq!(next["model"], "secondary");
+    assert!(carries(&next, BRIEF));
     assert!(carries(&next, request));
     wait_for_idle_lane(&l, KEY);
-    let mut roster = json!({"op":"work.subagents", "key":KEY});
-    let missing = lead_call(&l, &roster);
-    assert!(missing.contains("owner"), "{missing}");
-    roster["message"] = format!("discord:{THREAD}/{}", ID + 1).into();
+    assert!(l.model.seen().iter().all(|id| id != "second-test"));
+    let roster = json!({"op":"work.subagents", "key":KEY});
     assert_eq!(lead_call(&l, &roster).trim(), "[]");
     assert!(l.hub.stop().success());
 }
@@ -1304,7 +1364,7 @@ fn spawn_calling(name: &str, args: &Value) -> String {
     format!("Spawn a worker.\nCALL task {task}")
 }
 
-/// Under the default `[lanes] eval = "on"` eval's approval is the owner's OMP setting: with OMP's
+/// Unconfigured eval uses the owner's OMP availability and approval settings: with OMP's
 /// default a lane's own eval cell and its subagent's both run, and neither opens an eval dialog.
 /// The subagent's model requests carry the shipped subagent guidance, the lane's do not.
 #[test]

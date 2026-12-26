@@ -360,7 +360,7 @@ test.each(["session_switch", "session_branch", "session_tree"])("a switch replac
 		write(line) {
 			const msg = JSON.parse(line);
 			if (msg.method !== "bridge.hello" && msg.method !== "bridge.switch") return;
-			const ok = { role, key: "key", guidance: role, shell: role !== "none", pin: role === "lane" ? "fake/primary" : null,
+			const ok = { role, key: "key", guidance: role, pin: role === "lane" ? "fake/primary" : null,
 				tools: role === "none" ? [] : [{ name: role === "lead" ? "cataly" : "cataly_work", parameters: { type: "object" } }] };
 			queueMicrotask(() => onLine(JSON.stringify({ id: msg.id, ok })));
 		},
@@ -388,7 +388,8 @@ test.each(["session_switch", "session_branch", "session_tree"])("a switch replac
 	await pi.emit(event, { reason: "resume" }, ctx);
 	await b.toolsActive;
 	expect(pi.active()).toEqual(["read", "bash"]);
-	expect([b.role, b.key, b.guidance, b.shell, b.wire]).toEqual(["none", undefined, "", false, undefined]);
+	expect([b.role, b.key, b.guidance, b.wire]).toEqual(["none", undefined, "", undefined]);
+	expect(await pi.emit("tool_call", { toolName: "bash", toolCallId: "inert", input: { command: "# ordinary input" } }, ctx)).toBeUndefined();
 	expect(closed).toBe(1);
 	expect(retries).toBe(0);
 	expect(await pi.emit("before_agent_start", { systemPrompt: ["BASE"] }, ctx)).toBeUndefined();
@@ -702,7 +703,144 @@ test("the socket path follows the hub's rule", () => {
 	expect(path({ CATALY_SOCKET: "C:\\한글\\hub.sock" }, "win32")).toBe("C:\\한글\\hub.sock");
 });
 
-test("a lane gets its tool, its shell veto fails closed, and the model barrier allows only the pin or the announced fallback", async () => {
+test.each(["lead", "lane", "tern"])("OMP owns bash and task online and offline (%s)", async role => {
+	const pi = fakePi(), sent: unknown[] = [], ctx = { ...ctxOf(pi), setTimeout: () => 0 };
+	const connect = role === "lane" ? laneHub(sent, {}) : role === "tern" ? ternHub(sent, {}) : fakeHub("lead", sent, { n: 0 });
+	const denial = { block: true, reason: "Owner policy" };
+	pi.on("tool_call", e => e.toolCallId === "denied" ? denial : undefined);
+	const b = bridge(pi, { env: { CATALY_LAUNCH: "token" }, connect, uid: () => 1 });
+	await pi.emit("session_start", {}, ctx);
+	for (const offline of [false, true]) {
+		if (offline) b.closed();
+		const before = sent.length;
+		// Inert comments exercise both ordinary input and text that previously triggered a hub decision.
+		const calls = [
+			pi.emit("tool_call", { toolName: "task", toolCallId: "spawn", input: { tasks: [{ task: "Document usage" }] } }, ctx),
+			pi.emit("tool_call", { toolName: "read", toolCallId: "read", input: {} }, ctx),
+			pi.emit("tool_call", { toolName: "bash", toolCallId: "ordinary", input: { command: "# ordinary input" } }, ctx),
+			pi.emit("tool_call", { toolName: "bash", toolCallId: "pending", input: { command: "# omp usage reset" } }, ctx),
+			pi.emit("tool_call", { toolName: "bash", toolCallId: "denied", input: { command: "# omp usage reset" } }, ctx),
+		];
+		// All calls settle in this event loop turn, without a request or a timeout.
+		const nextTurn = Promise.withResolvers<void>();
+		setImmediate(nextTurn.resolve);
+		expect(await Promise.race([Promise.all(calls), nextTurn.promise])).toEqual([undefined, undefined, undefined, undefined, denial]);
+		expect(sent.length).toBe(before);
+	}
+});
+
+type PinFrame = { method: string; params: Record<string, unknown> };
+
+function pinHub(sent: PinFrame[], wires: { close?: () => void }, policy: { local_pin: boolean; tern?: boolean }): Deps["connect"] {
+	const hub = laneHub(sent, wires);
+	return (path, onLine, onClose) => hub(path, line => {
+		const reply = JSON.parse(line);
+		if (reply.ok?.role || reply.ok?.allow) Object.assign(reply.ok, policy);
+		onLine(JSON.stringify(reply));
+	}, onClose);
+}
+
+test("an unchanged headless pin needs no verdict even during a disconnect, and replays turn events", async () => {
+	const pi = fakePi(), sent: PinFrame[] = [], wires: { close?: () => void } = {}, aborts = { n: 0 };
+	const policy = { local_pin: true };
+	const b = bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect: pinHub(sent, wires, policy), uid: () => 1 });
+	const ctx = { ...laneCtx(pi, { provider: "fake", id: "primary" }, aborts), setTimeout: () => 0 };
+	await pi.emit("session_start", {}, ctx);
+	const turn = async () => {
+		expect(await pi.emit("before_agent_start", { systemPrompt: ["BASE"] }, ctx)).toEqual({ systemPrompt: ["BASE", "LANE"] });
+		await pi.emit("turn_start", {}, ctx);
+	};
+	await turn();
+	wires.close?.();
+	await turn();
+	expect(aborts.n).toBe(0);
+	policy.local_pin = false;
+	await b.connect();
+	expect(sent.filter(m => m.params.kind === "turn_start")).toHaveLength(2);
+	expect(sent.some(m => m.method === "bridge.model")).toBe(false);
+	await turn();
+	expect(sent.filter(m => m.method === "bridge.model")).toHaveLength(2);
+});
+
+test("a local pin covers only the model and transcript that said hello", async () => {
+	const pi = fakePi(), sent: PinFrame[] = [], aborts = { n: 0 };
+	const model = { provider: "fake", id: "primary" };
+	const hub = pinHub(sent, {}, { local_pin: true });
+	const connect: Deps["connect"] = (path, onLine, onClose) => hub(path, line => {
+		if (JSON.parse(line).ok?.role) model.id = "other";
+		onLine(line);
+	}, onClose);
+	const ctx = laneCtx(pi, model, aborts);
+	bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect, uid: () => 1 });
+	await pi.emit("session_start", {}, ctx);
+	await pi.emit("turn_start", {}, ctx);
+	expect(aborts.n).toBe(1);
+	model.id = "primary";
+	await pi.emit("turn_start", {}, ctx);
+	expect(aborts.n).toBe(1);
+	ctx.sessionManager.getSessionFile = () => "/s/copy.jsonl";
+	await pi.emit("turn_start", {}, ctx);
+	expect(aborts.n).toBe(2);
+	expect(sent.filter(m => m.method === "bridge.model").map(m => m.params.model)).toEqual(["fake/other", "fake/primary"]);
+});
+
+test("a changed route, effort, mode or fallback requires a new decision; a hold retires the old pin", async () => {
+	let effort = "medium";
+	const pi = Object.assign(fakePi(), { getThinkingLevel: () => effort }), sent: PinFrame[] = [], aborts = { n: 0 };
+	const model = { provider: "fake", id: "primary", baseUrl: "https://openrouter.ai", compat: { openRouterRouting: { only: ["one"] } } };
+	const ctx = laneCtx(pi, model, aborts);
+	Object.assign(ctx.sessionManager, { getEntries: () => pi.entries });
+	bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect: pinHub(sent, {}, { local_pin: true }), uid: () => 1 });
+	await pi.emit("session_start", {}, ctx);
+	const next = async () => {
+		await pi.emit("before_agent_start", { systemPrompt: [] }, ctx);
+		await pi.emit("turn_start", {}, ctx);
+	};
+	model.compat.openRouterRouting.only = ["two"];
+	await next();
+	effort = "high";
+	await next();
+	pi.entries.push({ id: "a", type: "thinking_level_change", configured: "auto" });
+	await next();
+	await pi.emit("retry_fallback_applied", { to: "fake/other" }, ctx);
+	await next();
+	model.id = "forbidden";
+	await pi.emit("turn_start", {}, ctx);
+	expect(aborts.n).toBe(1);
+	model.id = "primary";
+	await next();
+	const checks = sent.filter(m => m.method === "bridge.model").map(m => m.params);
+	expect(checks).toHaveLength(6);
+	expect(checks[0]).toMatchObject({ upstream: "two", thinking: "medium" });
+	expect(checks[1]).toMatchObject({ thinking: "high" });
+	expect(checks[2]).toMatchObject({ thinking_journal: { changed_auto: true } });
+	expect(checks[3].fallback).toBe("fake/other");
+	expect(checks[4].model).toBe("fake/forbidden");
+	expect(checks[5].model).toBe("fake/primary");
+	expect(aborts.n).toBe(1);
+});
+
+test.each(["unverified pin", "tern", "changed pin"])("%s still needs a binding answer after disconnect", async kind => {
+	const pi = fakePi(), aborts = { n: 0 };
+	const policy = { local_pin: kind !== "unverified pin", tern: kind === "tern" };
+	const hub = pinHub([], {}, policy);
+	const connect: Deps["connect"] = async (path, onLine, onClose) => {
+		const wire = await hub(path, onLine, onClose);
+		return { write(line) {
+			if (JSON.parse(line).method === "bridge.model") return onClose();
+			wire.write(line);
+		}, close: onClose };
+	};
+	const model = { provider: "fake", id: "primary" };
+	const ctx = { ...laneCtx(pi, model, aborts), setTimeout: () => 0 };
+	bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect, uid: () => 1 });
+	await pi.emit("session_start", {}, ctx);
+	if (kind === "changed pin") model.id = "other";
+	await pi.emit("turn_start", {}, ctx);
+	expect(aborts.n).toBe(1);
+});
+
+test("a lane gets its tool and the model barrier allows only the pin or the announced fallback", async () => {
 	const pi = fakePi();
 	const sent: any[] = [];
 	const wires: { close?: () => void } = {};
@@ -712,22 +850,6 @@ test("a lane gets its tool, its shell veto fails closed, and the model barrier a
 	const ctx = laneCtx(pi, model, aborts);
 	await pi.emit("session_start", {}, ctx);
 	expect(pi.tools.map(t => t.name)).toEqual(["cataly_work"]);
-	expect(pi.handlers.has("tool_call")).toBe(true);
-	// Shell rules: the hub decides; a denied command is blocked with the hub's reason.
-	expect(await pi.emit("tool_call", { toolName: "bash", toolCallId: "c1", input: { command: "ls" } }, ctx)).toBeUndefined();
-	const denied = await pi.emit("tool_call", { toolName: "bash", toolCallId: "c2", input: { command: "git push" } }, ctx);
-	expect(denied).toEqual({ block: true, reason: "Blocked by shell rule 1 (command sha256 ab)" });
-	expect(sent.filter(m => m.method === "bridge.shell").length).toBe(2);
-	const malformed = await pi.emit("tool_call", { toolName: "bash", toolCallId: "c3", input: {} }, ctx);
-	expect(malformed.block).toBe(true);
-	// A subagent spawn is refused while the session is not on disk (EXT req. 34); the hub judges it.
-	const spawn = await pi.emit("tool_call", { toolName: "task", toolCallId: "c4", input: {} }, ctx);
-	expect(spawn.block).toBe(true);
-	expect(sent.findLast(m => m.method === "bridge.shell").params).toMatchObject({ tool: "task", saved: false });
-	// Other tools pay no round trip (EXT req. 35).
-	const before = sent.length;
-	expect(await pi.emit("tool_call", { toolName: "read", toolCallId: "c6", input: {} }, ctx)).toBeUndefined();
-	expect(sent.length).toBe(before);
 	// Model barrier: the hub judges the facts; a hold aborts the turn, the announced fallback passes.
 	await pi.emit("turn_start", {}, ctx);
 	expect(aborts.n).toBe(0);
@@ -740,7 +862,7 @@ test("a lane gets its tool, its shell veto fails closed, and the model barrier a
 	expect(aborts.n).toBe(1);
 });
 
-test("a verdict waits for a dropped connection to come back, and names the lost connection when it does not (check 7)", async () => {
+test("a model check waits for a dropped connection to come back, and names the lost connection when it does not", async () => {
 	const pi = fakePi();
 	const sent: any[] = [];
 	const wires: { close?: () => void } = {};
@@ -756,36 +878,30 @@ test("a verdict waits for a dropped connection to come back, and names the lost 
 	ctx.sessionManager.getSessionFile = () => file;
 	await pi.emit("session_start", {}, ctx);
 	const hellos = () => sent.filter(m => m.method === "bridge.hello").length;
-	// The connection drops between two calls: the command and the turn are judged on the new connection.
 	wires.close?.();
-	const pending = pi.emit("tool_call", { toolName: "bash", toolCallId: "c1", input: { command: "ls" } }, ctx);
+	const pending = pi.emit("turn_start", {}, ctx);
 	file = "/s/s1.jsonl"; // Materializing the first transcript is not a switch.
-	expect(await pending).toBeUndefined();
-	expect(hellos()).toBe(2);
-	wires.close?.();
-	await pi.emit("turn_start", {}, ctx);
-	expect([hellos(), aborts.n]).toEqual([3, 0]);
+	await pending;
+	expect([hellos(), aborts.n]).toEqual([2, 0]);
 	// The hub stays unreachable past the wait: still fail closed, with the real reason.
 	down = true;
 	wires.close?.();
 	const now = spyOn(performance, "now").mockReturnValue(0);
-	const blocked = pi.emit("tool_call", { toolName: "bash", toolCallId: "c2", input: { command: "ls" } }, ctx);
 	const stopped = pi.emit("turn_start", {}, ctx);
-	// The original deadline applies even if no connection was available to carry either question.
+	// The original deadline applies even if no connection was available to carry the question.
 	now.mockReturnValue(2_000);
 	try {
-		expect(await blocked).toEqual({ block: true, reason: "No command ran: the connection to Cataly is down. Report a blocker (kind waiting)." });
 		await stopped;
 	} finally {
 		now.mockRestore();
 	}
 	expect(aborts.n).toBe(1);
 	expect(notes).toContain("Turn stopped: the connection to Cataly is down.");
-	expect(sent.filter(m => m.method === "bridge.shell").length).toBe(1);
+	expect(sent.filter(m => m.method === "bridge.model")).toHaveLength(1);
 });
 
-test.each(["lane", "session", "live ID", "copied file", "file during wait", "session round trip", "deadline"])("a waiting shell call cannot cross a changed %s", async change => {
-	const pi = fakePi(), sent: any[] = [], wires: { close?: () => void } = {};
+test.each(["lane", "session", "live ID", "copied file", "file during wait", "session round trip", "deadline"])("a waiting model check cannot cross a changed %s", async change => {
+	const pi = fakePi(), sent: PinFrame[] = [], wires: { close?: () => void } = {}, aborts = { n: 0 };
 	const hub = laneHub(sent, wires);
 	let lane = "original", session = "s1", file = "/s/s1.jsonl";
 	const connect: Deps["connect"] = (path, onLine, onClose) => hub(path, line => {
@@ -794,7 +910,7 @@ test.each(["lane", "session", "live ID", "copied file", "file during wait", "ses
 		onLine(JSON.stringify(reply));
 	}, onClose);
 	const b = bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect, uid: () => 1 });
-	const ctx = { ...ctxOf(pi), setTimeout: () => 0 };
+	const ctx = { ...laneCtx(pi, { provider: "fake", id: "primary" }, aborts), setTimeout: () => 0 };
 	ctx.sessionManager.getSessionId = () => session;
 	ctx.sessionManager.getSessionFile = () => file;
 	await pi.emit("session_start", {}, ctx);
@@ -802,7 +918,7 @@ test.each(["lane", "session", "live ID", "copied file", "file during wait", "ses
 	const now = spyOn(performance, "now").mockReturnValue(0);
 	try {
 		if (change === "copied file") file = "/s/copy.jsonl";
-		const blocked = pi.emit("tool_call", { toolName: "bash", toolCallId: "old", input: { command: "ls" } }, ctx);
+		const pending = pi.emit("turn_start", {}, ctx);
 		if (change === "lane") lane = "other";
 		if (change === "deadline") now.mockReturnValue(2_000);
 		if (change === "live ID") session = "other";
@@ -815,14 +931,15 @@ test.each(["lane", "session", "live ID", "copied file", "file during wait", "ses
 				await pi.emit("session_switch", { reason: "resume" }, ctx);
 			}
 		} else await b.connect();
-		expect((await blocked).block).toBe(true);
-		expect(sent.some(frame => frame.method === "bridge.shell")).toBe(false);
+		await pending;
+		expect(aborts.n).toBe(1);
+		expect(sent.some(frame => frame.method === "bridge.model")).toBe(false);
 	} finally {
 		now.mockRestore();
 	}
 });
 
-test.each(["bridge.shell", "bridge.model", "bridge.tool"])("a disconnect after sending %s fails closed without replay", async method => {
+test.each(["bridge.model", "bridge.tool"])("a disconnect after sending %s fails closed without replay", async method => {
 	const pi = fakePi(), sent: any[] = [], aborts = { n: 0 };
 	const hub = laneHub(sent, {});
 	let calls = 0;
@@ -836,11 +953,7 @@ test.each(["bridge.shell", "bridge.model", "bridge.tool"])("a disconnect after s
 	const b = bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect, uid: () => 1 });
 	const ctx = { ...laneCtx(pi, { provider: "fake", id: "primary" }, aborts), setTimeout: () => 0 };
 	await pi.emit("session_start", {}, ctx);
-	if (method === "bridge.shell") {
-		const denied = await pi.emit("tool_call", { toolName: "bash", toolCallId: "lost", input: { command: "ls" } }, ctx);
-		expect(denied.block).toBe(true);
-		expect(denied.reason).toContain("No command ran");
-	} else if (method === "bridge.model") {
+	if (method === "bridge.model") {
 		await pi.emit("turn_start", {}, ctx);
 		expect(aborts.n).toBe(1);
 	} else {

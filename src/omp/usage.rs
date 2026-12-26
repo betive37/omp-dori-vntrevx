@@ -27,7 +27,8 @@ use crate::worker::Place;
 
 /// `omp usage --json`: 15 s, 1 MiB (DESIGN 9.4).
 const USAGE_TIMEOUT: Duration = Duration::from_secs(15);
-/// Maximum age of a cached account-limits answer, in milliseconds.
+/// Maximum age of a cached panel answer, in milliseconds.
+#[cfg(any(feature = "ops", all(test, unix)))]
 pub(crate) const CACHE_MS: i64 = 5 * 60 * 1_000;
 /// Least time between periodic reads while the hub rests, in milliseconds.
 const RESTING_MS: i64 = 15 * 60 * 1_000;
@@ -157,13 +158,6 @@ pub(crate) struct Usage {
 }
 
 impl Usage {
-    /// Whether an account of `provider` reports paid extra usage. omp 19.1.1's Claude usage provider
-    /// (read from its binary) lists `anthropic:extra`, `scope.windowId` `extra`, unit `usd`, exactly
-    /// while extra usage is enabled on the account.
-    pub(crate) fn extra_usage(&self, provider: &str) -> bool {
-        self.limits.iter().any(|l| l.paid && l.provider == provider)
-    }
-
     /// Names telling apart the accounts of each provider OMP reports more than one account for; a
     /// provider with one report gets none. A name is the account's `aliases` entry, else `#` and
     /// its ordinal. Matching names get the ordinal beside them (`private #2`).
@@ -477,13 +471,22 @@ pub(crate) fn parse_lease(bytes: &[u8]) -> Result<Lease, String> {
 
 /// Runs one bounded OMP read command and returns its stdout.
 async fn read_command(omp: &Path, words: &[&str], limit: Duration) -> Result<Vec<u8>, String> {
-    let done = run_read(omp, &Place::Local, None, words, limit).await?;
+    let done = run_read(omp, ReadHost::Place(&Place::Local), None, words, limit).await?;
     read_output(done, words)
 }
 
-async fn run_read(
+/// Launches on workers already have a verified link and may require workspace-bound execution.
+pub(super) enum ReadHost<'a> {
+    Place(&'a Place),
+    Worker(
+        &'a crate::worker::link::Link,
+        Option<&'a crate::worker::WorkspaceIdentity>,
+    ),
+}
+
+pub(super) async fn run_read(
     omp: &Path,
-    place: &Place,
+    host: ReadHost<'_>,
     cwd: Option<&Path>,
     words: &[&str],
     limit: Duration,
@@ -491,9 +494,9 @@ async fn run_read(
     let mut argv = Vec::with_capacity(words.len() + 1);
     argv.push(omp.display().to_string());
     argv.extend(words.iter().map(|a| (*a).to_string()));
-    let env = match place {
-        Place::Local => super::child_env(),
-        Place::Worker(_) => Vec::new(),
+    let env = match host {
+        ReadHost::Place(Place::Local) => super::child_env(),
+        ReadHost::Place(Place::Worker(_)) | ReadHost::Worker(..) => Vec::new(),
     };
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let spec = Spec {
@@ -505,7 +508,14 @@ async fn run_read(
         output_cap: OUTPUT_CAP,
         output: Output::Capture,
     };
-    place.run(&spec).await
+    match host {
+        ReadHost::Place(place) => place.run(&spec).await,
+        ReadHost::Worker(link, Some(identity)) => link.exec_in_workspace(&spec, identity).await,
+        ReadHost::Worker(link, None) => {
+            let cwd = cwd.and_then(Path::to_str).ok_or("missing worker cwd")?;
+            link.exec(&argv, Some(cwd), &[], limit).await
+        }
+    }
 }
 
 fn read_output(done: Finished, words: &[&str]) -> Result<Vec<u8>, String> {
@@ -522,7 +532,7 @@ fn read_output(done: Finished, words: &[&str]) -> Result<Vec<u8>, String> {
 }
 
 /// The accounts in OMP's JSON listing of saved resets, all or one provider's. Listing spends nothing.
-async fn reset_accounts(
+pub(crate) async fn reset_accounts(
     omp: &Path,
     provider: Option<&str>,
     timeout: Duration,
@@ -540,25 +550,29 @@ async fn reset_accounts(
     }
 }
 
+pub(crate) fn reset_expiry(credit: &Value) -> Option<jiff::Timestamp> {
+    jiff::Timestamp::from_millisecond(instant_ms(credit.get("expiresAt")?)?).ok()
+}
+
 /// Whether a saved reset is still there to spend, now or later, as OMP counts it.
 fn reset_unspent(credit: &Value, now: i64) -> bool {
     !matches!(text(credit.get("status")), Some("expired" | "redeemed"))
         && credit.get("remainingCount").and_then(Value::as_u64) != Some(0)
-        && credit
-            .get("expiresAt")
-            .and_then(instant_ms)
-            .is_none_or(|at| at > now)
+        && reset_expiry(credit).is_none_or(|at| at.as_millisecond() > now)
+}
+
+pub(crate) fn unspent_resets(row: &Value, now: i64) -> impl Iterator<Item = &Value> {
+    row.get("credits")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(move |credit| reset_unspent(credit, now))
 }
 
 /// The unspent resets of an account that holds more than one kind (sets of limits they clear),
 /// else none. OMP asks which to spend on the same condition, whether or not each is usable now.
-fn reset_kinds(row: &Value, now: i64) -> Vec<&Value> {
-    let credits = row.get("credits").and_then(Value::as_array);
-    let unspent: Vec<&Value> = credits
-        .into_iter()
-        .flatten()
-        .filter(|credit| reset_unspent(credit, now))
-        .collect();
+pub(crate) fn reset_kinds(row: &Value, now: i64) -> Vec<&Value> {
+    let unspent: Vec<&Value> = unspent_resets(row, now).collect();
     let kinds: BTreeSet<BTreeSet<&str>> = unspent
         .iter()
         .map(|credit| {
@@ -581,14 +595,14 @@ pub(crate) fn reset_id_accepted(id: &str) -> bool {
 }
 
 /// The ID that names this reset in a spend, if it has one. Untrimmed: OMP compares it exactly.
-fn reset_id(credit: &Value) -> Option<&str> {
+pub(crate) fn reset_id(credit: &Value) -> Option<&str> {
     let id = credit.get("id").and_then(Value::as_str);
     id.filter(|id| reset_id_accepted(id))
 }
 
 /// Whether this reset can be named and OMP would spend it now. Claude lets only the one it offers
 /// next be spent.
-fn reset_usable(row: &Value, credit: &Value, now: i64) -> bool {
+pub(crate) fn reset_usable(row: &Value, credit: &Value, now: i64) -> bool {
     let id = reset_id(credit);
     id.is_some()
         && reset_unspent(credit, now)
@@ -656,14 +670,12 @@ fn reset_refusal(row: Option<&Value>, account: &str, id: Option<&str>, now: i64)
 }
 
 /// Refuses a spend that OMP's listing rules out or leaves open (which kind of reset).
-pub(crate) async fn check_reset(
-    omp: &Path,
+pub(crate) fn check_reset(
+    rows: &[Value],
     provider: &str,
     credential: u64,
     id: Option<&str>,
-    timeout: Duration,
 ) -> Result<(), String> {
-    let rows = reset_accounts(omp, Some(provider), timeout).await?;
     let row = rows.iter().find(|row| {
         text(row.get("provider")) == Some(provider)
             && row.get("credentialId").and_then(Value::as_u64) == Some(credential)
@@ -707,16 +719,25 @@ pub(crate) async fn saved_resets(
             "expires": row.get("soonestExpiry"),
             "reason": row.get("error").or_else(|| row.get("unavailableReason")),
         });
-        let kinds = if named {
-            reset_kinds(row, now)
-        } else {
-            Vec::new()
-        };
-        if let Some(line) = line.as_object_mut().filter(|_| !kinds.is_empty()) {
-            let kinds = kinds
+        if named && let Some(fields) = line.as_object_mut() {
+            let kinds = reset_kinds(row, now);
+            if !kinds.is_empty() {
+                let choices = kinds
+                    .into_iter()
+                    .map(|credit| reset_kind(row, &account, credit, now))
+                    .collect();
+                fields.insert("kinds".into(), choices);
+            } else if let Some(credit) = row
+                .get("credits")
+                .and_then(Value::as_array)
                 .into_iter()
-                .map(|credit| reset_kind(row, &account, credit, now));
-            line.insert("kinds".into(), kinds.collect());
+                .flatten()
+                .find(|credit| reset_unspent(credit, now))
+            {
+                // Even a single kind may clear only a model-specific limit.
+                fields.insert("title".into(), credit["title"].clone());
+                fields.insert("clears".into(), credit["clears"].clone());
+            }
         }
         let _ = writeln!(out, "{line}");
     }
@@ -740,7 +761,14 @@ pub(crate) async fn lease_once(omp: &Path, ids: &[&str]) -> Result<Option<Lease>
     let mut args = Vec::with_capacity(4 + ids.len());
     args.extend(["session", "lease", "--json", "--"]);
     args.extend_from_slice(ids);
-    let done = run_read(omp, &Place::Local, None, &args, LEASE_TIMEOUT).await?;
+    let done = run_read(
+        omp,
+        ReadHost::Place(&Place::Local),
+        None,
+        &args,
+        LEASE_TIMEOUT,
+    )
+    .await?;
     if done.timed_out && done.exit != Exit::Unknown && !done.cancelled && !done.pipes_held {
         return Ok(None);
     }
@@ -812,7 +840,14 @@ pub(crate) async fn model_suggestions(omp: &Path, place: &Place, cwd: &Path) -> 
         key: &str,
     ) -> Result<Vec<String>, String> {
         let args = ["config", "get", key, "--json"];
-        let done = run_read(omp, place, Some(cwd), &args, Duration::from_secs(2)).await?;
+        let done = run_read(
+            omp,
+            ReadHost::Place(place),
+            Some(cwd),
+            &args,
+            Duration::from_secs(2),
+        )
+        .await?;
         let bytes = read_output(done, &args)?;
         let parsed: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let roles = parsed
@@ -889,8 +924,6 @@ pub(crate) struct Read {
     pub(crate) snapshot: Option<Snapshot>,
     /// Why this read could not refresh it.
     pub(crate) error: Option<String>,
-    /// The answer is older than the cache period, dated in the future, or the fetch failed.
-    pub(crate) stale: bool,
 }
 
 impl Reader {
@@ -900,11 +933,6 @@ impl Reader {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-    }
-
-    /// Returns a fresh cached answer unless `force`, otherwise fetches.
-    pub(crate) async fn read(&self, omp: Option<&Path>, force: bool) -> Read {
-        self.read_within(omp, (!force).then_some(CACHE_MS)).await
     }
 
     /// Returns the cached answer while it is younger than `max_age_ms`, otherwise fetches; `None`
@@ -923,7 +951,6 @@ impl Reader {
                 return Read {
                     snapshot: Some(snapshot),
                     error: None,
-                    stale: false,
                 };
             }
         }
@@ -943,11 +970,9 @@ impl Reader {
                 Read {
                     snapshot: Some(snapshot),
                     error: None,
-                    stale: false,
                 }
             }
             Err(error) => Read {
-                stale: true,
                 snapshot: self.last(),
                 error: Some(error),
             },
@@ -999,7 +1024,7 @@ pub(crate) mod tests {
         .unwrap();
         make_executable(&bad);
 
-        for force in [false, true] {
+        for max_age in [Some(CACHE_MS), None] {
             let fetched_ms = now_ms();
             let reader = Reader {
                 last: Mutex::new(Some(Snapshot {
@@ -1007,28 +1032,27 @@ pub(crate) mod tests {
                     fetched_ms,
                 })),
             };
-            let cached = reader.read(None, false).await;
-            assert!(!cached.stale && cached.error.is_none());
+            let cached = reader.read_within(None, Some(CACHE_MS)).await;
+            assert_eq!(cached.error, None);
             assert_eq!(cached.snapshot.unwrap().fetched_ms, fetched_ms);
-            if !force {
-                reader.last.lock().unwrap().as_mut().unwrap().fetched_ms -= CACHE_MS;
+            if let Some(ms) = max_age {
+                age(&reader, ms);
             }
 
             // Start the failing refresh before a second caller publishes its good result.
-            let failed = reader.read(Some(&bad), force);
+            let failed = reader.read_within(Some(&bad), max_age);
             tokio::pin!(failed);
             assert!(
                 poll_fn(|cx| Poll::Ready(failed.as_mut().poll(cx)))
                     .await
                     .is_pending()
             );
-            let refreshed = reader.read(Some(&good), true).await;
-            assert!(!refreshed.stale && refreshed.error.is_none());
+            let refreshed = reader.read_within(Some(&good), None).await;
+            assert_eq!(refreshed.error, None);
             let refreshed = refreshed.snapshot.unwrap();
             std::fs::write(&release, "").unwrap();
 
             let result = failed.await;
-            assert!(result.stale);
             assert!(result.error.unwrap().starts_with("omp usage --json failed"));
             let snapshot = result.snapshot.unwrap();
             assert_eq!(snapshot.usage, refreshed.usage);
@@ -1351,21 +1375,51 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn paid_extra_usage_is_told_apart_per_provider() {
+    fn paid_limits_are_distinct_from_quota_windows() {
         let text = r#"{"reports":[
           {"provider":"anthropic","limits":[
             {"id":"anthropic:5h","label":"5h","scope":{"provider":"anthropic","windowId":"5h"},"amount":{"used":10,"limit":100,"unit":"percent"}},
             {"id":"anthropic:extra","label":"Claude Extra Usage","scope":{"provider":"anthropic","windowId":"extra"},"amount":{"used":3,"limit":50,"unit":"usd"}}]},
           {"provider":"openai-codex","limits":[{"id":"w","label":"7d","amount":{"used":1,"limit":2,"unit":"percent"}}]}]}"#;
         let u = parse_usage(text.as_bytes()).unwrap();
-        assert!(!u.limits[0].paid && u.limits[1].paid);
-        assert!(u.extra_usage("anthropic"));
-        assert!(!u.extra_usage("openai-codex"));
-        assert!(
-            !parse_usage(VERIFIED.as_bytes())
-                .unwrap()
-                .extra_usage("cyfake")
+        assert!(!u.limits[0].paid && u.limits[1].paid && !u.limits[2].paid);
+    }
+
+    /// OMP asks which reset to spend by the limits the unspent ones clear, usable now or not.
+    #[test]
+    fn saved_resets_differ_in_kind_by_what_the_unspent_ones_clear() {
+        let row = |credits: Value| serde_json::json!({"provider": "openai-codex", "redeemableCount": 1, "credits": credits});
+        let now = 1_800_000_000_000;
+        let kinds = |second: Value| {
+            let row = row(serde_json::json!([{"id": "a", "clears": ["5h", "7d"]}, second]));
+            reset_kinds(&row, now).len()
+        };
+        assert_eq!(kinds(serde_json::json!({"id": "b", "clears": ["7d"]})), 2);
+        assert_eq!(kinds(serde_json::json!({"id": "b"})), 2);
+        assert_eq!(
+            kinds(
+                serde_json::json!({"id": "b", "clears": ["7d"], "usable": false, "status": "paused"})
+            ),
+            2
         );
+        for same in [
+            serde_json::json!({"id": "b", "clears": ["7d", "5h", "5h"]}),
+            serde_json::json!({"id": "b", "clears": ["7d"], "status": "redeemed"}),
+            serde_json::json!({"id": "b", "clears": ["7d"], "status": "expired"}),
+            serde_json::json!({"id": "b", "clears": ["7d"], "remainingCount": 0}),
+            serde_json::json!({"id": "b", "clears": ["7d"], "expiresAt": "2027-01-15T07:59:59Z"}),
+        ] {
+            assert_eq!(kinds(same.clone()), 0, "{same}");
+        }
+        // Codex reports no limits: several resets there are one kind, spent by account.
+        let codex = row(serde_json::json!([{"id": "a"}, {"id": "b"}]));
+        assert_eq!(reset_refusal(Some(&codex), "codex/1", None, now), None);
+        assert_eq!(reset_refusal(Some(&codex), "codex/1", Some("b"), now), None);
+        let failed = serde_json::json!({"provider": "openai-codex", "error": "offline"});
+        for id in [None, Some("a")] {
+            assert!(reset_refusal(Some(&failed), "codex/1", id, now).is_some());
+            assert!(reset_refusal(None, "codex/1", id, now).is_some());
+        }
     }
 
     #[test]
@@ -1409,43 +1463,6 @@ pub(crate) mod tests {
         );
         assert_eq!(parse_chat_models(br#"{"models":[]}"#), Vec::<String>::new());
         assert_eq!(parse_chat_models(b"invalid"), Vec::<String>::new());
-    }
-
-    /// OMP asks which reset to spend by the limits the unspent ones clear, usable now or not.
-    #[test]
-    fn saved_resets_differ_in_kind_by_what_the_unspent_ones_clear() {
-        let row = |credits: Value| serde_json::json!({"provider": "openai-codex", "redeemableCount": 1, "credits": credits});
-        let now = 1_800_000_000_000;
-        let kinds = |second: Value| {
-            let row = row(serde_json::json!([{"id": "a", "clears": ["5h", "7d"]}, second]));
-            reset_kinds(&row, now).len()
-        };
-        assert_eq!(kinds(serde_json::json!({"id": "b", "clears": ["7d"]})), 2);
-        assert_eq!(kinds(serde_json::json!({"id": "b"})), 2);
-        assert_eq!(
-            kinds(
-                serde_json::json!({"id": "b", "clears": ["7d"], "usable": false, "status": "paused"})
-            ),
-            2
-        );
-        for same in [
-            serde_json::json!({"id": "b", "clears": ["7d", "5h", "5h"]}),
-            serde_json::json!({"id": "b", "clears": ["7d"], "status": "redeemed"}),
-            serde_json::json!({"id": "b", "clears": ["7d"], "status": "expired"}),
-            serde_json::json!({"id": "b", "clears": ["7d"], "remainingCount": 0}),
-            serde_json::json!({"id": "b", "clears": ["7d"], "expiresAt": "2027-01-15T07:59:59Z"}),
-        ] {
-            assert_eq!(kinds(same.clone()), 0, "{same}");
-        }
-        // Codex reports no limits: several resets there are one kind, spent by account.
-        let codex = row(serde_json::json!([{"id": "a"}, {"id": "b"}]));
-        assert_eq!(reset_refusal(Some(&codex), "codex/1", None, now), None);
-        assert_eq!(reset_refusal(Some(&codex), "codex/1", Some("b"), now), None);
-        let failed = serde_json::json!({"provider": "openai-codex", "error": "offline"});
-        for id in [None, Some("a")] {
-            assert!(reset_refusal(Some(&failed), "codex/1", id, now).is_some());
-            assert!(reset_refusal(None, "codex/1", id, now).is_some());
-        }
     }
 
     #[test]

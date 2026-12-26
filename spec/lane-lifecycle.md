@@ -50,7 +50,7 @@ supervision ceilings; time and cost limits are set in OMP.
 | LANE-27 | Reconcile records with reality after a crash or restart; drift report | daemon, lead | SIMPLIFY | One pass at daemon start plus an on-demand report. |
 | LANE-28 | Same-host control of any OMP session (read, follow, send, interrupt, model, close, open) | operator | MERGE into LANE-13 | Useful verbs become lane controls; control of unregistered sessions goes. |
 | LANE-29 | Wake an unregistered saved session, with its own on/off policy file | operator | DROP | Bypasses the lane record; reopen covers registered lanes. |
-| LANE-30 | Per-lane shell command rules with one-time exceptions | owner, lanes | DROP | Removed in 0.2.9; rule 0 remains in the hub. Retired record fields stay written for rollback. |
+| LANE-30 | Per-lane shell command rules with one-time exceptions | owner, lanes | DROP | OMP owns command permissions. |
 | LANE-31 | Observe a lane and answer its pending dialog | lead | KEEP | Small, bound to the current session; needed when a lane asks a question. |
 | LANE-32 | Support for non-OMP agents (screen goal markers, argv/env session discovery) | launch, close | DROP | OMP is the engine; this doubles every path. |
 | LANE-33 | Execution journal replayed to prove which run wrote a report | reports | MERGE into LANE-07 | Two fields on the lane record carry the same facts. |
@@ -73,13 +73,12 @@ seven-day retention from confirmation and per-session receipt cap apply.
 Neither a channel named as a thread nor a category assignment
 qualifies. This grants no authority to the work session.
 
-- Close accepts the owner's decision despite unsent work or failing completion checks, and records
-  that decision without claiming the checks passed. Worktree preservation still applies.
-- A clean repository with no remote has nothing to send; uncommitted tracked changes still hold
-  a writing lane, not a look-only lane.
+- Close accepts the owner's decision despite failing completion checks and records that decision
+  without claiming the checks passed. Worktree preservation still applies.
 - Open bypasses lane/session counts and pressure holds on the owner's word, not identity, placement,
   file ownership or spending checks. Worker-offline queues reauthenticate the citation at start.
   Changed in 0.2.11: the owner's word bypasses the session or worker cap; there is no pressure hold.
+  Refusing an invalid local worktree path before any effect leaves the override available.
 - `lane.ceiling` takes `ceilings: {cost: <higher number or "off">}` and the owner's `message`.
   The new cap and reopen intent are recorded together, then the same conversation is reopened so
   OMP receives its new launch cap. It does not merely resume under the old `--max-cost`.
@@ -90,7 +89,7 @@ qualifies. This grants no authority to the work session.
 ### Opening a lane (LANE-01, LANE-02, LANE-04, LANE-05, LANE-06, LANE-07)
 
 1. Only the lead session or the owner may open a lane. A lane session may not open, close or reopen other lanes.
-2. Inputs: key, title, brief (a file path or inline text), completion condition, and optionally messenger thread,
+2. Inputs: key, title, request, and optionally completion checks, messenger thread,
    working directory (default: configured default directory), model (required unless `[work]` sets a default), origin
    message ID, a new git worktree to create (path, branch, base), runtime (headless default, or tern), supervision
    ceilings (wall minutes, tokens, cost; empty means the configured default, an explicit "off" disables one), and
@@ -99,10 +98,10 @@ qualifies. This grants no authority to the work session.
 3. Key rule: 2 to 61 characters, lowercase letters, digits, dot, underscore and hyphen, starting with a letter or
    digit. The word "lead" is reserved. A key already used by any lane record (open or closed) or by a live queued
    launch is refused.
-4. The completion condition must parse as a list of machine-checkable signals (see the completion-signal area).
-   An unparseable or empty condition is refused at open time, never discovered at close time.
+4. Validate declared command and owner checks at open. Omitted `checks` and `[]` both mean no checks.
 5. The origin message ID, when given, must have the exact form of a Discord, Telegram or Slack message reference.
-   Anything else is refused. It is metadata: it never proves delivery or completion.
+   Telegram forum messages include the topic (`telegram:<chat>:<topic>/<message>`).
+   Anything else is refused. A well-formed reference alone never proves delivery or completion.
 6. Ceilings must be finite and non-negative; anything else is refused. Removed in 0.2.11.
 7. The working directory must exist and is stored in canonical form (symlinks resolved).
 8. A preview option runs every validation and prints the assembled brief and warnings, then stops. It writes no
@@ -116,17 +115,12 @@ qualifies. This grants no authority to the work session.
     outcome, never the brief text.
 11. Every start (first open and each reopen) gets a fresh random run ID, stored on the lane record and passed to
     the lane process, so reports can be tied to the run that wrote them.
-12. Brief assembly: the daemon builds the text the lane receives as owner brief, then a fixed lane instruction
-    block, plus standing rules supplied by the lessons area. It stores this assembled text in its own state and
-    never writes to the owner's brief file. A brief file that is missing or unreadable refuses the open.
-13. The instruction block tells the lane: its key, thread and completion condition; where its brief is; that the
-    lead owns the thread's title and finished state; to keep to the recorded repository, branch and acceptance; to
-    ask the lead about missing or conflicting facts instead of inventing them; never to redeem coupons, spend or buy
-    credits, enable overage or change account, provider or model to evade limits; to relay an explicit
-    model selection from the owner to the hub and to stop and report when a quota is reached;
-    how to report and claim completion through the extension's tools; its ceilings; and the git identity to use
-    per repository when one is configured. It must not contain secrets or channel/user IDs beyond the thread
-    reference. Changed in 0.2.11: no ceilings or git identity in the block.
+12. Use the supplied request or the text of a verified source message. A request file is read
+    without modifying it; a missing or unreadable file refuses the open.
+13. The kickoff supplies the work request and session facts, including any declared checks.
+    Role guidance covers behaviour, including stopping and reporting at quota rather than
+    spending, enabling overage or changing account, provider or model to evade a limit.
+    Tool schemas describe report and submission arguments.
 14. Model rule: the model must be one exact provider/model pair, optionally with one of OMP's thinking-level
     suffixes. Aliases, lists and wildcards are refused before any process starts.
 15. A headless lane uses the lead's start rule (a 60 s attempt, one notice at 15 s, exact-session retries
@@ -205,8 +199,9 @@ qualifies. This grants no authority to the work session.
     lane's revision. Every lifecycle action notes the revision it observed and commits only if the revision is
     unchanged; otherwise it reports "the lane moved on" and records nothing. Bookkeeping fields do not change the
     revision.
-31. Actions on one lane are serialised in the daemon. An action that cannot get its turn within 30 s fails with
-    "busy" and names what holds the lane.
+31. Actions on one lane are serialised in the daemon. A request that cannot get its turn within
+    30 s fails with "busy" without consuming a stop instruction. A process exit is not a request:
+    the daemon handles it when the current action finishes, only for the same live session.
 32. Listing shows key, title, thread, state, outcome, opened and closed times, filterable by thread and by open/closed.
     A held or parked filter adds the reason, the free-text resume condition (default "explicit instruction") and
     whether continuing needs resume or reopen.
@@ -275,6 +270,8 @@ qualifies. This grants no authority to the work session.
     paused, the daemon may resume the goal only if no reopen intent or in-doubt input remains. A budget-blocked
     goal is never resumed this way. Tern cannot prove who paused a goal and never automatically resumes it for
     an answer. While a paused or blocked goal keeps messages out, the lead is told once with the reason.
+    Keep an accepted answer pending through a transient resume failure, including after
+    submission. A terminal resume can release pending input without starting another turn first.
     The owner can explicitly resume an idle paused Tern goal in its terminal or with the native
     `/work-resume` command in its watched Discord thread. The command must come from the owner,
     be acknowledged once by Discord, and select exactly one open lane and its same live Tern
@@ -293,38 +290,36 @@ qualifies. This grants no authority to the work session.
     the session is quiet (goal paused, absent or finished, no running turn); close only this lane's session; confirm
     the process is gone; record closed with outcome parked or abandoned and a receipt: reason, time, "worktrees
     kept", whether the session was live, and any unsent-work warnings.
+    A lead stop consumes its owner message in the same commit as the stop intent. A refusal
+    before that commit leaves the instruction available for the same work.
 52. Worktrees and files are never removed. If any step fails after the intent is recorded, the lane stays held with
     the intent, and repeating the same command finishes it without changing the reason or condition. A different
     outcome than the recorded intent is refused.
 
 ### Completion claim and close (LANE-21, LANE-22, LANE-23, LANE-24)
 
-53. Only the lane itself (through the extension tool) or the lead may claim completion. A claim needs evidence text
-    (report ID and shareable receipts; local paths are masked as in a thread post). It is allowed from running and
-    rejected, and refused while a close is in progress.
-54. On a claim the daemon records the claimed state with the evidence, tells the lead once, and tells the lane that it
-    will close automatically at a stated UTC time unless the lead objects, and that it must stay idle.
-55. The lead may object with one or more reasons. The lane goes to rejected and is told the reasons and to claim again
-    after fixing them. An objection after the close intent is recorded is refused.
-56. When the objection window (default 5 minutes after the claim) passes with no objection, the daemon settles the
-    claim. Before closing it checks, in order: no unsent work when required (60); every completion signal
-    reads back live now; no undelivered accepted messages. Unsent work or a failing signal turns into an automatic
-    objection naming the reasons. Undelivered messages or a busy lane postpone the settle; it is retried every 30 s.
-57. A lead close runs exactly the same checks, without the window. It may attach a lesson (rule plus evidence) that
-    is handed to the lessons area only after a successful close. Removed in 0.2.11: the close lesson.
-58. Close commit: confirm the session is idle with no open dialog and matches the record, then record the close intent
-    (note, check results, identity including process start time) in the lane record. From then on no claim,
-    objection or message changes the decision. Then ask OMP to shut the session down, wait up to 30 s for the process
+53. A submission is refused while a close is in progress. Mask local paths as in a thread post.
+54. On submission, evaluate declared checks. Interrupted proof is not a successful submission.
+55. Failed proof returns to the same session. A declared owner check waits for the owner's decision.
+56. Successful submission needs no objection period. A busy session or undelivered accepted messages
+    postpone closure. A goal's budget stop alone is not activity: require a fresh, settled
+    readback with no work or dialogs pending and never lift the budget stop to close.
+57. An ordinary close never cancels startup or recovery. Before binding it reports busy;
+    once the session is live it waits for startup to finish. A lead close
+    respects declared checks unless the owner explicitly overrides them. Before running new
+    checks, verify the session is ready to close. Check again before committing.
+58. Ordinary close: confirm the session is idle with no open dialog and matches the record, then record the close
+    intent (note, check results, identity including process start time). The final readiness check and recording
+    the intent are indivisible with respect to thread input. An undelivered message accepted first postpones
+    close. If close commits first, even an earlier routing decision cannot admit a message to the closing run.
+    An explicit owner override does not wait for delivery. Then ask OMP to shut the session down, wait up to 30 s for the process
     to exit, then terminate it. The close is final only when the process with that identity is gone (or the boot ID
     changed); an unreadable process table holds it.
 59. After the process is gone: run the thread-finished hook (42), ask the supervision area to record cost (failure
     noted, never blocking), remove worktrees (61), and write the receipt: completed, signal results, note, and one
     line per cleanup step. Then report the close to the lead.
-60. Unsent work: for each owned worktree (or, if none, the working directory when it is a git checkout), tracked
-    uncommitted changes or commits on no remote count. Untracked files do not. Git state that cannot be read counts
-    as unsent work. Git commands run with inherited git override variables removed and the C locale.
-    An explicitly look-only lane skips this implicit Git check at submission, settlement and lead close.
-    Empty workspace identity, declared checks, message delivery and worktree preservation (61) still apply.
+60. No implicit Git check blocks submission or close. Unsent changes protect the worktree from
+    deletion (61). Verify an empty workspace's identity and contents before removing it.
 61. Worktree ownership: worktrees created at open, plus worktrees the lane registers through the extension. (The old
     name-prefix guess is a fallback only for lanes migrated without a list; see questions.) Removal has one boundary:
     it needs a durable close intent (or the rollback of a fresh attempt's own unused allocation), the writer proven
@@ -359,7 +354,7 @@ qualifies. This grants no authority to the work session.
     condition and history. Continue (45); send the optional note once, retaining its receipt even if
     unconfirmed. Hub shutdown cancels the active attempt. A restart continues the same episode from
     its recorded step without creating another run or repeating the note. A preflight refusal leaves
-    the original record unchanged.
+    the original record unchanged and cannot cancel another accepted startup or recovery.
 66. After a non-retryable start or identity failure, the lane stays registered in held state with its
     session, run, thread, mailbox, goal and worktree ownership. The reason is reported for inspection.
     A failed resume never removes a record or a worktree. Removed worktrees are not recreated.
@@ -368,9 +363,9 @@ qualifies. This grants no authority to the work session.
 
 ### Death, crash and reconciliation (LANE-26, LANE-27)
 
-67. Headless: when a lane's OMP process exits or its rpc channel closes while the lane is not closing, the daemon marks
-    the lane lost at once (keeping its state underneath) and tells the lead once, with the exit status and the last
-    few transcript lines.
+67. Headless: keep an unexpected process exit even if a slow action owns the lane (31).
+    After the action, mark only the same open session lost. Schedule eligible local recovery
+    (69); otherwise tell the lead. A close, stop or replacement invalidates the old exit.
 68. Tern: the extension keeps a connection to the daemon. If it closes, or tern reports the block gone, the lane is
     marked lost the same way. A connection that misses heartbeats for 45 s is treated as closed.
 69. A lost lane is never deleted and its worktrees are kept. Recovery is a reopen-style restart of the same session
@@ -388,8 +383,9 @@ qualifies. This grants no authority to the work session.
     record with no confirmed kickoff, mark start failed or unconfirmed by the rule in 16. A worker that reconnects
     brings its lanes back the same way. Report a summary line per lane to the lead. Batches written to a lane before
     the restart follow the session-host delivery rule (107): a batch on a worker whose connection dropped is never
-    written again automatically.
-    If local OMP or the bridge was unavailable before launch, resume the same active run once it is ready,
+    written again automatically. Worker starts and restarts depend on the worker's OMP and bridge,
+    not discovery of OMP on the hub.
+    For local work, if OMP or the bridge was unavailable before launch, resume the same active run once it is ready,
     subject to normal admission and ownership checks. A failed goal resume does not make a live session lost.
     Owner-paused or held lanes without a pending explicit reopen intent stay down. A pending reopen continues
     its recorded episode and step (65), not a new reopen. An idle gap resets the retry delay, not the
@@ -397,21 +393,20 @@ qualifies. This grants no authority to the work session.
     journals may resume only when no attempt ownership was recorded and a fresh lease check proves the saved
     session free; recorded unknown ownership holds instead.
 71. On demand the lead can ask for a drift report: lanes whose session is gone, lanes whose live session ID differs
-    from the record, tern blocks running OMP that belong to no lane, and lanes with an empty completion condition.
+    from the record, and tern blocks running OMP that belong to no lane.
     The report changes nothing.
 
 ### Per-lane shell command rules (LANE-30)
 
 72.–75. Per-lane deny, allow and grant were removed in 0.2.9. Settings stay accepted and ignored; old record
-    fields are ignored on read and no longer written. The hub's rule 0 still vetoes spending commands, without taking the
-    lane's lifecycle turn. A concurrent lifecycle operation no longer causes a spurious shell "busy" refusal.
+    fields are ignored on read and no longer written. Shell calls need no lane turn or hub decision.
 
 ## Third-party interfaces used
 
 - OMP: rpc-ui protocol over a child's stdio (ready, session ID and file, model readback, prompt, steer, interrupt,
   model switch, dialogs, events, shutdown); the goal feature (set, pause, resume, read back); CLI flags for model,
   thinking level and resuming a session file; session file header format; extension API for the tern path, the
-  report and claim tools, the shell tool-call hook and worktree registration.
+  report and claim tools and worktree registration.
 - Tern: create a block, run the initial command line, list and close blocks.
 - git: worktree list, add and remove; status; rev-list against remotes.
 - Linux procfs and cgroup files (process cgroup, mount info, memory limit, usage and stat files, available memory,
@@ -475,6 +470,8 @@ qualifies. This grants no authority to the work session.
 
 ## Naming correspondence in 0.2.11
 
-A lane is now a **work session**, and the lead is **Cataly**. Configure work sessions under `[work]`. Current ops include `work.open`, `work.send`, `work.status`, `work.stop`, `work.close`, and `work.reopen`. Supply task context with `request` or `request_file`.
+A lane is now a **work session**, and the lead is **Cataly**. Configure work sessions under `[work]`.
+`work.open` can use a `request` or a verified `origin` or `thread_from`, including a message
+handed directly to a Discord work thread. The command line also accepts `request_file`.
 
 See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

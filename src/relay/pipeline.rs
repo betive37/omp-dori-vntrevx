@@ -23,6 +23,7 @@ use super::intake::{AnswerLatency, LeadAnswer, Shared};
 use super::review;
 use super::stop::{self, Aim, Refusal};
 use super::superkit::Command;
+use super::usage_reset::Command as UsageReset;
 use super::{Inbound, PartOutcome, Relay};
 use crate::config::{Config, Language};
 use crate::host::inbox::{self, Message, Receipt, ReceiptState};
@@ -33,7 +34,7 @@ use crate::lanes::MadeThread;
 use crate::log;
 use crate::omp::transcript::{self, Reply};
 use crate::store::Store;
-use crate::store::lead::{LeadWrite, SuperkitSource};
+use crate::store::lead::{LeadWrite, OwnerAdmission, SuperkitSource};
 use crate::store::relay::{
     Arrived, FINAL_SUFFIX, HandoffRow, OWED_WINDOW_MS, OwnerWords, PROGRESS_SUFFIX, PartRow,
     QueueKey, QueueRow, RESTART_RESULT_SUFFIX, Recall, RelayDone, RelayWrite, STOP_TARGET,
@@ -44,8 +45,6 @@ use crate::sys::{now_ms, secrets};
 
 /// Delivered text over this size goes to a private file (DISC-IN req. 45).
 const SPILL_BYTES: usize = 64 * 1024;
-/// The owed reply keeps this much of the request (DISC-OUT req. 32).
-const OWED_UNITS: usize = 500;
 /// A work session has a day from inbox admission to take a category message into its journal.
 const DESK_WAIT_MS: i64 = 24 * 60 * 60 * 1000;
 /// Lookups of an answer room that may fail per request before its answer stays in the request's
@@ -97,7 +96,7 @@ pub(crate) enum Step {
     Waiting,
     /// A new message reached the lead and advanced the owner's last-seen time (OJ req. 50).
     OwnerInterval { previous_ms: i64, at_ms: i64 },
-    /// Failed or conflicting: the room is held.
+    /// A hand-off failed: the room is held.
     Held(String),
     /// Not handed yet and to be tried again next round; later messages of its room wait behind it.
     Deferred,
@@ -119,23 +118,20 @@ enum LaneRoute {
     Deferred,
 }
 
-fn bounded_words(text: &str) -> String {
-    let mut units = 0;
-    text.chars()
-        .take_while(|c| {
-            units += c.len_utf16();
-            units <= OWED_UNITS
-        })
-        .collect()
-}
-
 impl LaneRoute {
     fn thread_words(&self, inbound: &Inbound, source: &HandoffSource<'_>) -> Option<String> {
-        (matches!(self, Self::Thread(..))
+        if matches!(self, Self::Thread(..))
             && matches!(source, HandoffSource::Thread)
             && inbound.authenticated_owner
-            && !inbound.edited)
-            .then(|| bounded_words(&inbound.text))
+            && !inbound.edited
+        {
+            return Some(
+                crate::store::relay::owner_preview(inbound.control_text()?)
+                    .0
+                    .to_owned(),
+            );
+        }
+        None
     }
 }
 
@@ -444,6 +440,8 @@ struct PostPolicy {
 /// values here and its calls go through [`super::AnyRelay`], so this is built once for every relay.
 pub(crate) struct Core<T: Runtime> {
     relay: Arc<dyn super::AnyRelay>,
+    /// A binding reset waits for this intake's last writer, including detached tasks.
+    _intake: watch::Receiver<()>,
     /// [`Relay::NAME`].
     pub(super) name: &'static str,
     post: PostPolicy,
@@ -506,6 +504,7 @@ impl<T: Runtime> Core<T> {
     pub(super) fn new<R: Relay>(relay: Arc<R>, parts: Parts<T>, shared: &Shared) -> Arc<Self> {
         Arc::new(Self {
             relay,
+            _intake: shared.writer(),
             name: R::NAME,
             post: PostPolicy {
                 repeatable: R::REPEATABLE,
@@ -566,15 +565,27 @@ impl<T: Runtime> Core<T> {
         if let Some(step) = self.resume(row, &inbound, read_at).await? {
             return Ok(Break(step));
         }
-        if let Some(step) = self.superkit(row, &inbound).await? {
+        // Recognize direct examples too, so even an ineligible reset never becomes a model
+        // request. Only the platform's own control text can authorize the command.
+        let text = inbound
+            .control_text()
+            .unwrap_or_else(|| self.relay.unaddressed(&inbound.text));
+        if let Some(command) = UsageReset::message(text, self.relay.bot_username()) {
+            self.usage_reset_message(row, &inbound, command).await?;
+            return Ok(Break(Step::Done));
+        }
+        // Discord checks explicit replies against its open cards first. Standalone
+        // controls still precede an implicit match on a choice label.
+        if (inbound.reply_to.is_none() || self.name != super::discord::intake::NAME)
+            && let Some(step) = self.superkit(row, &inbound).await?
+        {
             return Ok(Break(step));
         }
         Ok(Continue((inbound, read_at)))
     }
 
-    /// Local controls precede question answers, lane routing and lead wakes. The source message
-    /// has already gone through the relay's owner gate (Slack also admits allowlisted senders).
-    async fn superkit(
+    /// The message has passed the relay's owner gate (Slack also admits allowlisted senders).
+    pub(super) async fn superkit(
         self: &Arc<Self>,
         row: &QueueRow,
         inbound: &Inbound,
@@ -1655,18 +1666,31 @@ impl<T: Runtime> Core<T> {
             .map_err(|e| e.to_string())
     }
 
+    fn owner_control_text(inbound: &Inbound) -> Option<&str> {
+        if inbound.authenticated_owner && !inbound.edited {
+            inbound.control_text()
+        } else {
+            None
+        }
+    }
+
     fn owed_reply(inbound: &Inbound) -> OwnerWords {
         let proof = if inbound.authenticated_owner && !inbound.edited {
-            inbound.control_text().zip(inbound.sent_ms)
+            inbound
+                .control_text()
+                .or(inbound.citation_only.as_deref())
+                .zip(inbound.sent_ms)
         } else {
             None
         };
+        // Preview the same words we attest. At exactly 499 or 500 UTF-16 units the two
+        // copies must agree to distinguish a complete message from a legacy preview.
+        let text = proof.map_or(inbound.text.as_str(), |(control, _)| control);
+        let (preview, boundary) = crate::store::relay::owner_preview(text);
         OwnerWords::Lead {
-            text: bounded_words(&inbound.text),
+            text: preview.to_owned(),
             original_owner_sent_ms: proof.map(|(_, sent)| sent),
-            superkit_text: proof
-                .filter(|(control, _)| *control != inbound.text.as_str())
-                .map(|(control, _)| bounded_words(control)),
+            superkit_text: (proof.is_some() && boundary).then(|| text.to_owned()),
         }
     }
 
@@ -1801,11 +1825,14 @@ impl<T: Runtime> Core<T> {
             {
                 return Ok(Step::Deferred);
             }
-            self.mark_seen(&row.room, &row.message);
             let message =
                 Self::owner_message(self.handoff_text(inbound, &routing).await, request_id);
             return match self.lanes.hand_off(&key, message).await {
-                Ok(r) => self.apply(row, &r, &key).await,
+                Ok(Some(r)) => {
+                    self.mark_seen(&row.room, &row.message);
+                    self.apply(row, &r, &key).await
+                }
+                Ok(None) => Ok(Step::Deferred),
                 Err(refused) => self.hold(&row.room, &row.message, &refused).await,
             };
         }
@@ -1840,8 +1867,8 @@ impl<T: Runtime> Core<T> {
             && self.lanes.snapshot(key).is_none()
     }
 
-    /// As for `Lanes::owner`: a read error retries, an unowned room goes to Cataly, a conflict
-    /// or unavailable original session holds the room (DISC-IN req. 41-42).
+    /// A fresh message can wait for a unique recipient. Only an unavailable recipient
+    /// already pinned by a hand-off holds the room (DISC-IN req. 41-42).
     async fn lane_route(
         &self,
         room: &str,
@@ -1868,20 +1895,22 @@ impl<T: Runtime> Core<T> {
             }
             return Ok(LaneRoute::Work(h.target.clone()));
         }
-        let mut route = self.lanes.thread_route(self.name, room).await?;
-        let in_work_thread = route.is_some();
-        // With `[lead] lane_threads = "lead"` the lead takes a lane's thread too, told whose it is
-        // (or which lanes claim it), and passes the lane its part with `lane.send`; a
-        // `[cataly.categories.<id>]` decides it for the Discord threads of its category.
-        if in_work_thread
-            && self.lanes.cataly_takes(self.discord_room(room)).await
-            && let Some(owner) = route.take()
-        {
-            text.push_str(&lane_line(owner.map(|(key, _)| key)));
+        if let Some(owner) = self.lanes.thread_route(self.name, room).await? {
+            // When Cataly takes work threads it needs to know all the claimants.
+            if self.lanes.cataly_takes(self.discord_room(room)).await {
+                text.push_str(&lane_line(owner.map(|(key, _)| key)));
+                return Ok(LaneRoute::Lead);
+            }
+            return Ok(match owner {
+                Ok((key, run_id)) => LaneRoute::Thread(key, run_id),
+                // Nothing has been handed off. Leave this message at the head of its room
+                // so the next round can resolve the thread again.
+                Err(_) => LaneRoute::Deferred,
+            });
         }
         // A Discord message no work session's thread takes goes to the work session its category
         // names (`answer_work`), if open; it answers in this room with its turn's last words.
-        if !in_work_thread && let Some(key) = self.answer_work_for(room).await? {
+        if let Some(key) = self.answer_work_for(room).await? {
             // A category's desk may fail recovery. Leave new requests unpinned so the
             // next round can resolve the category again instead of retrying a dead desk.
             if self.awaiting_resume(&key) {
@@ -1890,11 +1919,7 @@ impl<T: Runtime> Core<T> {
             text.push_str(ANSWER_WORK_LINE);
             return Ok(LaneRoute::Work(key));
         }
-        Ok(match route {
-            Some(Ok((key, run_id))) => LaneRoute::Thread(key, run_id),
-            Some(Err(why)) => LaneRoute::Hold(why),
-            None => LaneRoute::Lead,
-        })
+        Ok(LaneRoute::Lead)
     }
 
     /// The work session the category of Discord `room` hands its messages to (`answer_work`);
@@ -1913,15 +1938,104 @@ impl<T: Runtime> Core<T> {
 
     /// Whether the message is only one of `[cataly] stop_words`, with no file and not an edit of an
     /// earlier message: a stop, not a request.
-    fn stop_word(&self, inbound: &Inbound) -> bool {
+    pub(super) fn stop_word(&self, inbound: &Inbound) -> bool {
+        let Some(text) = Self::owner_control_text(inbound) else {
+            return false;
+        };
         inbound.attachments.is_empty()
-            && !inbound.edited
             && self
                 .config
                 .borrow()
                 .lead
                 .as_ref()
-                .is_some_and(|l| l.is_stop_word(&inbound.text))
+                .is_some_and(|l| l.is_stop_word(text))
+    }
+
+    /// Claim the local control before starting OMP. The local hand-off marker also blocks
+    /// Slack redeliveries and makes a restart between these writes finish without executing.
+    async fn usage_reset_message(
+        self: &Arc<Self>,
+        row: &QueueRow,
+        inbound: &Inbound,
+        command: UsageReset,
+    ) -> Result<(), String> {
+        self.store
+            .relay(RelayWrite::Handed {
+                relay: self.name.into(),
+                room: row.room.clone(),
+                message: row.message.clone(),
+                seq: row.seq,
+                target: SUPERKIT_TARGET.into(),
+                request_id: self.request_id(&row.room, &row.message),
+                digest: inbox::digest("relay", &inbound.stable),
+                words: None,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        self.finish(&row.room, &row.message, Some("delivered"))
+            .await?;
+        let standalone = inbound.plain
+            && !inbound.edited
+            && inbound.control_text().is_some()
+            && inbound.reply_to.is_none()
+            && inbound.attachments.is_empty()
+            && inbound.data.is_empty();
+        let me = Arc::clone(self);
+        let (room, message) = (row.room.clone(), row.message.clone());
+        let (sent_ms, owner) = (inbound.sent_ms, inbound.authenticated_owner);
+        crate::sys::spawn_detached(async move {
+            let text = if standalone {
+                me.usage_reset_reply(command, &room, &message, sent_ms, owner)
+                    .await
+            } else {
+                match me.config.borrow().hub.language {
+                    Language::English => {
+                        "No reset: /usage-reset requires an original, standalone text message."
+                    }
+                    Language::Korean => {
+                        "리셋권을 사용하지 않았습니다. /usage-reset은 새 텍스트 메시지로만 보낼 수 있습니다."
+                    }
+                }
+                .into()
+            };
+            me.control_reply(&room, &message, "usage-reset", &text)
+                .await;
+        });
+        Ok(())
+    }
+
+    pub(super) async fn usage_reset_reply(
+        &self,
+        command: UsageReset,
+        room: &str,
+        message: &str,
+        sent_ms: Option<i64>,
+        owner: bool,
+    ) -> String {
+        let config = Arc::clone(&self.config.borrow());
+        if !owner {
+            return match config.hub.language {
+                Language::English => "Only the owner can use /usage-reset.",
+                Language::Korean => "소유자만 /usage-reset을 사용할 수 있습니다.",
+            }
+            .into();
+        }
+        if command.spend() && !stop::fresh(sent_ms, now_ms()) {
+            return match config.hub.language {
+                Language::English => "No reset: the request is too old or has no send time.",
+                Language::Korean => {
+                    "요청이 너무 오래되었거나 전송 시각이 없어 초기화하지 않았습니다."
+                }
+            }
+            .into();
+        }
+        let source = OwnerAdmission {
+            identity: format!("omp.reset:{}:{room}/{message}", self.name),
+            admitted_ms: sent_ms.unwrap_or_else(now_ms),
+        };
+        command
+            .execute(&self.store, &self.lead.reset_in_progress, &config, source)
+            .await
     }
 
     pub(super) fn superkit_language(&self) -> Language {
@@ -3834,7 +3948,7 @@ mod tests {
             LaneRoute::Lead,
             LaneRoute::Thread("w-3".into(), "run".into()),
             LaneRoute::Work("w-3".into()),
-            LaneRoute::Hold("conflict".into()),
+            LaneRoute::Hold("original work session unavailable".into()),
             LaneRoute::Deferred,
         ];
         let mut cases = Vec::new();
@@ -3859,6 +3973,7 @@ mod tests {
                 reply_to: Some("earlier".into()),
                 text: text.into(),
                 control_start: Some(0),
+                citation_only: None,
                 data: vec!["not the owner".into()],
                 attachments: vec!["file".into()],
                 plain: false,

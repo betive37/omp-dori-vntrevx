@@ -53,10 +53,14 @@ struct Recoveries {
 impl Recoveries {
     fn start<R: Runtime>(&mut self, lanes: &Arc<Lanes<R>>, key: String, run: String, why: Resume) {
         self.active.insert(key.clone(), false);
-        let initial = matches!(why, Resume::Restart);
+        let initial = matches!(why, Resume::Restart { .. });
         self.initial += usize::from(initial);
         let lanes = Arc::clone(lanes);
         self.tasks.spawn(async move {
+            // Only local restarts need the hub's first probe. Wait outside the lane turn.
+            if matches!(why, Resume::Restart { local: true }) {
+                lanes.env.omp.first_probe().await;
+            }
             let waiting = Box::pin(lanes.recover_one(&key, &run, why)).await;
             if initial {
                 let (this, key) = (Arc::clone(&lanes), key.clone());
@@ -80,6 +84,7 @@ impl<R: Runtime> Lanes<R> {
         let uploads = attach::of_report(rec, &r.attach)?;
         let needs = r.needs.map(evidence::Needs::as_str);
         let text = r.text.trim();
+        // Only input OMP actually took can be covered, regardless of any report citation.
         let thread_input = self.owner_input(rec, 0, now_ms()).await?.map(|(_, id)| id);
         let cataly = self.cataly_thread(rec).await;
         let relay = if cataly {
@@ -500,13 +505,7 @@ impl<R: Runtime> Lanes<R> {
         mut stop: watch::Receiver<bool>,
         restart_notice: super::RestartNotice,
     ) -> Result<(), String> {
-        // The probe owns retry timing. A bad first result defers only dependent lanes.
         let mut probes = self.env.omp.report_changes();
-        tokio::select! {
-            biased;
-            _ = stop.wait_for(|stopped| *stopped) => return Ok(()),
-            () = self.env.omp.first_probe() => {}
-        }
         let mut recoveries = Recoveries::default();
         let mut first = Some(restart_notice);
         // A worker that connects or drops wakes the sweep: a lost lane reattaches, a queued one
@@ -604,7 +603,10 @@ impl<R: Runtime> Lanes<R> {
                 continue;
             };
             if first.is_some() {
-                recoveries.start(self, row.key, rec.run_id, Resume::Restart);
+                let restart = Resume::Restart {
+                    local: rec.worker.is_none(),
+                };
+                recoveries.start(self, row.key, rec.run_id, restart);
                 continue;
             }
             self.oversee(&rec).await;
@@ -629,7 +631,6 @@ impl<R: Runtime> Lanes<R> {
         }
         if rec.state == State::Claimed {
             self.start_proof(rec);
-            return;
         }
         let Some(session) = self.session(&rec.key) else {
             return;
@@ -638,12 +639,13 @@ impl<R: Runtime> Lanes<R> {
             return;
         }
         let snap = session.snapshot();
-        self.dialogs(rec, &snap.dialogs).await;
-        if !matches!(rec.state, State::Running | State::Rejected) {
-            return;
+        if rec.state != State::Claimed {
+            self.dialogs(rec, &snap.dialogs).await;
         }
-        self.held_back(rec, &session).await;
-        self.goal_idle(rec, &session).await;
+        self.check_answers(rec, &snap).await;
+        if matches!(rec.state, State::Running | State::Rejected) {
+            self.goal_idle(rec, &session).await;
+        }
     }
 
     /// A session whose goal is active takes turns by itself; settled idle past
@@ -694,16 +696,63 @@ impl<R: Runtime> Lanes<R> {
         self.keep(&rec.key, |r| r.watch.dialogs = set).await;
     }
 
-    /// Messages from the owner or the lead that the lane's goal keeps out (HOST req. 50). A goal
-    /// the lane paused itself is resumed for them and they are delivered ([`Lanes::flush_inbox`]);
-    /// when the goal still refuses (blocked by its budget, or the resume failed) the lead hears
-    /// the real reason once, and again only when it changes (LANE req. 47).
-    async fn held_back(&self, rec: &Record, session: &R::Session) {
-        let goal = || session.snapshot().goal.as_ref().map(|g| g.status);
-        if matches!(goal(), Some(GoalStatus::Paused)) {
-            self.flush_inbox(&rec.key, session, false).await;
+    /// The sweep only signals the lane's watch. Neither proof nor a slow resume
+    /// may hold up another lane, and pending answers have no sent-batch beat.
+    pub(super) async fn check_answers(&self, rec: &Record, snap: &crate::host::Snapshot) {
+        if !matches!(rec.state, State::Running | State::Rejected | State::Claimed) {
+            return;
         }
-        let why = match goal() {
+        if rec.watch.held_back.is_some()
+            || (matches!(
+                snap.goal.as_ref().map(|g| g.status),
+                Some(GoalStatus::Paused | GoalStatus::Blocked)
+            ) && self
+                .mailbox(&rec.key)
+                .list()
+                .await
+                .is_ok_and(|rows| rows.iter().any(|(_, row)| super::life::answers(row))))
+        {
+            self.inboxes.gate(&rec.key).paused_answer.notify_one();
+        }
+    }
+
+    /// Keep the wake behind even a long proof. Recheck the binding and pending
+    /// answers under the turn, not the snapshot that first saw the pause.
+    pub(super) async fn flush_answer(
+        &self,
+        key: &str,
+        session: &Arc<R::Session>,
+    ) -> Option<tokio::time::Instant> {
+        let turn = self.wait_turn(key).await;
+        let (rec, _, live) = self.control_session(key, None).await.ok()?;
+        if !Arc::ptr_eq(session, &live)
+            || !matches!(rec.state, State::Running | State::Rejected | State::Claimed)
+            || rec.intent.is_some()
+            || rec.model_request.is_some()
+            || rec.pending_reopen.is_some()
+            || rec.lost.is_some()
+        {
+            return None;
+        }
+        let waiting = self
+            .mailbox(key)
+            .list()
+            .await
+            .ok()?
+            .iter()
+            .filter(|(_, row)| super::life::answers(row))
+            .count();
+        let goal = || session.snapshot().goal.as_ref().map(|g| g.status);
+        let mut status = goal();
+        if waiting > 0
+            && status != Some(GoalStatus::Blocked)
+            && !(status == Some(GoalStatus::Paused)
+                && rec.runtime == crate::config::session::RuntimeKind::Tern)
+        {
+            self.flush_inbox(key, session, true).await;
+            status = goal();
+        }
+        let why = match status {
             Some(GoalStatus::Paused)
                 if rec.runtime == crate::config::session::RuntimeKind::Tern =>
             {
@@ -713,21 +762,19 @@ impl<R: Runtime> Lanes<R> {
             Some(GoalStatus::Blocked) => Some("the goal is blocked by its budget"),
             _ => None,
         };
-        let waiting = match why {
-            Some(_) => self.mailbox(&rec.key).list().await.map_or(0, |rows| {
-                rows.iter()
-                    .filter(|(_, row)| super::life::answers(row))
-                    .count()
-            }),
-            None => 0,
-        };
         let why = why.filter(|_| waiting > 0);
-        if rec.watch.held_back.as_deref() == why {
-            return;
+        let changed = rec.watch.held_back.as_deref() != why;
+        if changed {
+            self.keep_locked(key, |r| r.watch.held_back = why.map(str::to_owned))
+                .await;
         }
-        if let Some(why) = why {
+        drop(turn);
+        if why.is_none() && (changed || waiting > 0) {
+            self.nudge.notify_one();
+        }
+        if changed && let Some(why) = why {
             let next = if rec.runtime == crate::config::session::RuntimeKind::Tern
-                && goal() == Some(GoalStatus::Paused)
+                && status == Some(GoalStatus::Paused)
             {
                 if rec.thread.as_deref().is_some_and(|t| t.starts_with("discord:")) {
                     "The owner can run /work-resume in this work session's Discord thread, or \
@@ -755,8 +802,7 @@ impl<R: Runtime> Lanes<R> {
             )
             .await;
         }
-        let why = why.map(str::to_string);
-        self.keep(&rec.key, |r| r.watch.held_back = why).await;
+        why.map(|_| tokio::time::Instant::now() + BACKSTOP)
     }
 }
 

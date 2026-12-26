@@ -102,16 +102,16 @@ impl Tern {
         spec: &StartSpec,
         token: &str,
         package: Option<&Path>,
+        overlay: &Path,
     ) -> Result<Vec<String>, String> {
-        let overlay = crate::omp::launch::overlay_path(&self.state, spec.tool_role());
-        let mut pins = crate::omp::launch::policy_env(&overlay)?;
+        let mut pins = crate::omp::launch::policy_env(overlay)?;
         pins.push(crate::omp::launch::superkit_pin(package.is_some()));
         let mut omp = Launch {
             exe: &self.omp,
             model: &spec.model,
             thinking: spec.thinking.as_deref(),
             target: &spec.target,
-            overlay: &overlay,
+            overlay,
             instructions: spec.instructions.as_deref(),
             superkit: package,
             extra: &self.extra_flags,
@@ -163,6 +163,7 @@ impl Tern {
         spec: &StartSpec,
         token: &str,
         package: Option<&Path>,
+        overlay: &Path,
     ) -> Result<Option<String>, StartError> {
         // The command may have opened a block before failing to acknowledge it.
         let failed = |detail| StartError::Startup {
@@ -172,7 +173,7 @@ impl Tern {
             detail,
         };
         let argv = self
-            .argv(tern, spec, token, package)
+            .argv(tern, spec, token, package, overlay)
             .map_err(StartError::Refused)?;
         let done = command::run(&Spec {
             argv: &argv,
@@ -228,6 +229,10 @@ impl Runtime for Tern {
             return Err(StartError::Refused(INSTALL_HINT.into()));
         };
         let role = spec.tool_role();
+        let overlay =
+            crate::omp::launch::session_overlay(&self.state, role, &self.omp, &spec.cwd, None)
+                .await;
+        super::startup::check_spawn_cancel(&cancel)?;
         let (package, deadline) = super::startup::outside_stock_budget(
             deadline,
             superkit::selected_for_omp(
@@ -262,7 +267,10 @@ impl Runtime for Tern {
         );
         self.links.add_port(&spec.handle, Arc::clone(&port));
         let package = package.as_ref().map(|p| p.path.as_path());
-        let block = match self.open_block(tern, &spec, &token, package).await {
+        let block = match self
+            .open_block(tern, &spec, &token, package, &overlay)
+            .await
+        {
             Ok(block) => block,
             Err(error) => {
                 self.links.remove_port(&spec.handle);
@@ -545,12 +553,14 @@ impl Port {
             requested_model: self.requested_model.clone(),
             turn_started_ms: st.turn.started_ms,
             turn_ended_ms: st.turn.ended_ms,
+            wake_refusal: None,
             // The bridge steers only a turn OMP streams: between its start and its end.
             activity: match st.idle {
                 Some(false) if st.turn.started_ms.is_some() => Activity::Streaming,
                 Some(true) if st.turn.awaiting && st.async_pending == Some(true) => {
                     Activity::Awaiting
                 }
+                Some(true) if st.async_pending == Some(false) => Activity::Settled,
                 _ => Activity::Other,
             },
             background_pending: st.turn.background(),
@@ -845,7 +855,9 @@ impl Port {
         st.last_rx = Some(Instant::now());
         match kind {
             "snapshot" => {
-                if text_of(params, "session").is_some_and(|id| st.current_id() != Some(id)) {
+                if (params.get("session").is_some() || params.get("goal").is_some())
+                    && text_of(params, "session") != st.current_id()
+                {
                     return;
                 }
                 Self::read_facts(&mut st, params);
@@ -882,7 +894,15 @@ impl Port {
                 self.close_dialog(&mut st, text_of(params, "call").unwrap_or(kind));
             }
             "goal_updated" => {
-                st.goal = dialogs::goal_mode(params);
+                // A waiting inbox may flush on this snapshot alone. A stale or
+                // unreadable update is not evidence that a pause has ended.
+                if text_of(params, "session") != st.current_id() {
+                    return;
+                }
+                let Some(goal) = dialogs::goal_mode(params) else {
+                    return;
+                };
+                st.goal = Some(goal);
             }
             "session_switch" | "session_branch" | "session_tree" | "session_current" => {
                 if let (Some(id), Some(file)) =

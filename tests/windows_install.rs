@@ -383,7 +383,7 @@ fn reply_to_prompt(
         Prompt::Field(Field::DiscordOwner) => support::discord::APP_OWNER.into(),
         Prompt::Secret(Credential::OpenAiKey | Credential::GeminiKey) => VOICE_KEY.into(),
         Prompt::Secret(Credential::DiscordToken { .. }) => TEST_BOT_TOKEN.into(),
-        Prompt::Apply { yes, no } => {
+        Prompt::Apply { yes, no, .. } => {
             if apply {
                 yes
             } else {
@@ -1116,6 +1116,17 @@ fn native_onboarding_finds_stock_omp_outside_path_and_answers_in_the_home_channe
         .unwrap();
     assert_eq!(Path::new(saved["omp"]["path"].as_str().unwrap()), exe);
     assert_eq!(saved["cataly"]["model"].as_str(), Some("fake/primary"));
+    assert!(
+        saved
+            .get("work")
+            .and_then(|work| work.get("model"))
+            .is_none()
+    );
+    assert!(!lines.iter().any(|s| matches!(
+        option_record(s),
+        Some(Choice(Label::Model, model) | Choice(Label::DefaultChat(model), _))
+            if model == prompt::RECOMMENDED_CHAT
+    )));
     let wait = Duration::from_secs(60);
     hub.until(wait, || {
         (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())

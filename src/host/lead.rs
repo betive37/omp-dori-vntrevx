@@ -66,11 +66,25 @@ const QUOTA_KEY: &str = "lead_quota_blocked";
 /// keeps its TERM grace in full instead of being dropped, and so killed, before its KILL is due.
 pub(crate) const STOP_BUDGET: Duration = Duration::from_secs(30);
 
-/// Builds the runtime of one start from the config in force, the resolved OMP executable and the
-/// runtime the session runs on: the config's for a new session, the stored one for a resume.
+/// Builds one start from the current config, the local executable or worker command, and the
+/// runtime the session runs on: the config's for a new local session, the stored one for a resume.
 pub(crate) type Factory<R> = Box<dyn Fn(&Config, &Path, RuntimeKind) -> R + Send + Sync>;
 /// Records a hub event.
 pub(crate) type Events = Arc<dyn Fn(Emit) + Send + Sync>;
+
+/// A configured cancellation is a receipt for the owner, not a request for another turn.
+/// Keep the template fields without taking the dialog or the matched phrase.
+pub(crate) fn spend_offer(role: Role, subject: &str) -> Emit {
+    let role = match role {
+        Role::Lead => "lead",
+        Role::Lane => "work",
+    };
+    Emit::new(EventKind::SpendOffer, Severity::Warning, false, subject)
+        .with("role", role)
+        .with("dialog", "matched a configured spend phrase")
+        .with("count", 1)
+        .for_owner()
+}
 
 /// What the lead needs from the hub.
 pub(crate) struct Env<R: Runtime> {
@@ -691,6 +705,8 @@ pub(crate) struct Lead<R: Runtime> {
     /// Relays share this guard while committing the proof of an early wake.
     /// A tool citing that message waits for those commits, not for its own turn.
     pub(crate) handoffs: tokio::sync::RwLock<()>,
+    /// The lead tool and direct relay commands must not spend saved resets concurrently.
+    pub(crate) reset_in_progress: AsyncMutex<()>,
     wake: Notify,
     recovered: AtomicBool,
     overlay: OnceLock<PathBuf>,
@@ -738,6 +754,7 @@ impl<R: Runtime> Lead<R> {
             startup_cancel: watch::channel(false).0,
             flushing: AsyncMutex::new(()),
             handoffs: tokio::sync::RwLock::new(()),
+            reset_in_progress: AsyncMutex::new(()),
             wake: Notify::new(),
             recovered: AtomicBool::new(false),
             overlay: OnceLock::new(),
@@ -1750,8 +1767,7 @@ impl<R: Runtime> Lead<R> {
         delay
     }
 
-    /// Writes the lead's overlay once per hub run (DESIGN 4.2): goal mode off (OPC-36), with the
-    /// configured eval and memory settings.
+    /// Writes the lead's overlays once per hub run with the configured eval and memory settings.
     fn overlay(&self, config: &Config) -> Result<PathBuf, String> {
         if let Some(path) = self.overlay.get() {
             return Ok(path.clone());
@@ -1819,7 +1835,7 @@ impl<R: Runtime> Lead<R> {
             .admit(&Message {
                 sender: HUB_SENDER.into(),
                 text: format!(
-                    "[quota exhausted] {message}. OMP's configured fallback is exhausted or absent. \
+                    "[quota exhausted] {message}. Do not switch models to bypass the limit. \
                      Stop, save progress and report; only owner requests reach you until it clears."
                 ),
                 urgent: false,
@@ -1907,12 +1923,7 @@ impl<R: Runtime> Lead<R> {
                 event @ (SessionEvent::Fallback { .. }
                 | SessionEvent::FallbackRecovered { .. }
                 | SessionEvent::ModelUnexpected { .. }) => self.model_event(event),
-                SessionEvent::SpendOffer { title, count } => self.emit(
-                    Emit::new(EventKind::SpendOffer, Severity::Warning, true, "lead")
-                        .with("role", "lead")
-                        .with("dialog", title)
-                        .with("count", count),
-                ),
+                SessionEvent::SpendOffer => self.emit(spend_offer(Role::Lead, "lead")),
                 SessionEvent::QuotaBlocked { message } => {
                     quota = true;
                     self.quota_blocked(&handle, &message).await;
@@ -2048,7 +2059,7 @@ impl<R: Runtime> Lead<R> {
         let sending = Instant::now();
         let notes = self
             .mailbox
-            .flush_with(session.as_deref(), self.limits(session.as_deref()))
+            .flush_with(session.as_deref(), self.limits())
             .await
             .map_err(|e| e.to_string())?;
         self.report(notes, sending).await;
@@ -2182,12 +2193,7 @@ impl<R: Runtime> Lead<R> {
             let sending = Instant::now();
             let (receipt, stored, notes) = self
                 .mailbox
-                .deliver_as(
-                    &request,
-                    session.as_deref(),
-                    self.limits(session.as_deref()),
-                    live,
-                )
+                .deliver_as(&request, session.as_deref(), self.limits(), live)
                 .await?;
             self.track_wake(stored, &request, Wake { called, relay });
             self.report(notes, sending).await;

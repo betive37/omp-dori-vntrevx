@@ -83,7 +83,7 @@ pub(crate) struct SessionSettings {
     pub(crate) credentials: Vec<String>,
     /// Owner-approved extra flags, each `--name` or `--name=value`.
     pub(crate) extra_flags: Vec<String>,
-    /// Owner phrases that mark a dialog as a spend offer, besides the built-in ones.
+    /// Owner-supplied phrases for cancelling matching dialogs. No built-in matches.
     pub(crate) spend_phrases: Vec<String>,
     /// The runtime of new sessions (HOST-30): `headless` (default) or `tern`.
     pub(crate) runtime: RuntimeKind,
@@ -228,8 +228,7 @@ pub(crate) struct LeadSettings {
     pub(crate) lane_threads: LaneThreads,
     /// `[cataly.categories.<id>]`: what differs in one Discord category, by its ID.
     pub(crate) categories: BTreeMap<Snowflake, CategorySettings>,
-    /// The lead's eval setting: `on` (default) offers it under the owner's OMP approvals, `ask`
-    /// holds every cell for the owner, `deny` hides eval.
+    /// The lead's eval setting. OMP controls both kernels and approvals unless overridden.
     pub(crate) eval: Eval,
     /// Owner messages that stop the current turn of the room's session instead of reaching it,
     /// lowercased; empty (the default) turns the stop off.
@@ -419,22 +418,22 @@ fn categories(
     out
 }
 
-/// `[cataly] eval` and `[work] eval`: `on` (the default), `ask` or `deny`. An invalid value refuses
-/// the whole file, so none is ever guessed.
+/// `[cataly] eval` and `[work] eval`: `omp` (the default), `on`, `ask` or `deny`.
 pub(super) fn eval(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Eval {
     match s.string(errors, "eval") {
-        None | Some("on") => Eval::On,
+        None | Some("omp") => Eval::Omp,
+        Some("on") => Eval::On,
         Some("ask") => Eval::Ask,
         Some("deny") => Eval::Deny,
         Some(_) => {
-            errors.push(s.error("eval", "expected on, ask or deny"));
+            errors.push(s.error("eval", "expected omp, on, ask or deny"));
             Eval::Deny
         }
     }
 }
 
-/// Translate `[fallback]` once. Even an empty section pinned these two settings in 0.2.10;
-/// omitted triggers and chains must still come from OMP.
+/// Legacy chains and reversion still apply, but never turn model fallback on. A usage-only
+/// trigger has no overlap with the failures eligible for hosted fallback.
 fn retry(
     errors: &mut Vec<ConfigError>,
     root: &mut Section<'_>,
@@ -442,17 +441,17 @@ fn retry(
 ) -> Option<Value> {
     let mut f = root.table(errors, "fallback")?;
     warnings.push(
-        "[fallback] overrides OMP only for hosted sessions: retry.modelFallback, \
-         retry.fallbackRevertPolicy and, when set, retry.fallbackOn and retry.fallbackChains"
+        "[fallback] sets hosted retry.fallbackRevertPolicy and any retry.fallbackChains. \
+         Hosted retry.fallbackOn excludes usage limits; usage-limit alone disables \
+         retry.modelFallback, and a disabled OMP fallback stays off."
             .into(),
     );
     let mut retry = serde_json::Map::new();
-    retry.insert("modelFallback".into(), true.into());
     retry.insert("fallbackRevertPolicy".into(), "cooldown-expiry".into());
     if let Some(on) = f.string(errors, "on") {
-        if FALLBACK_ON.contains(&on) {
-            retry.insert("fallbackOn".into(), on.into());
-        } else {
+        if on == "usage-limit" {
+            retry.insert("modelFallback".into(), false.into());
+        } else if !FALLBACK_ON.contains(&on) {
             errors.push(f.error("on", &format!("expected one of {}", FALLBACK_ON.join(", "))));
         }
     }
@@ -814,11 +813,7 @@ mod tests {
         assert!(
             crate::config::parse("[lead]\nmodel = \"p/m\"\nlane_threads = \"both\"\n").is_err()
         );
-        assert_eq!(config.lead.as_ref().unwrap().eval, Eval::On);
-        for (value, eval) in [("on", Eval::On), ("ask", Eval::Ask), ("deny", Eval::Deny)] {
-            let set = format!("[lead]\nmodel = \"p/m\"\neval = \"{value}\"\n");
-            assert_eq!(crate::config::parse(&set).unwrap().lead.unwrap().eval, eval);
-        }
+        assert_eq!(config.lead.as_ref().unwrap().eval, Eval::Omp);
         for bad in ["\"allow\"", "\"yolo\"", "true"] {
             let errors = crate::config::parse(&format!("[lead]\nmodel = \"p/m\"\neval = {bad}\n"))
                 .unwrap_err();
@@ -831,6 +826,27 @@ mod tests {
         let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
         for p in ["sessions.cap", "sessions.credentials", "lead.model"] {
             assert!(paths.contains(&p), "{p}: {paths:?}");
+        }
+    }
+
+    #[test]
+    fn eval_inherits_omp_unless_overridden_per_role() {
+        for (value, eval) in [
+            ("omp", Eval::Omp),
+            ("on", Eval::On),
+            ("ask", Eval::Ask),
+            ("deny", Eval::Deny),
+        ] {
+            let lead = crate::config::parse(&format!("[cataly]\nmodel = 'p/m'\neval = '{value}'"))
+                .unwrap();
+            assert_eq!(lead.lead.unwrap().eval, eval);
+            assert_eq!(lead.lanes.eval, Eval::Omp);
+            let work = crate::config::parse(&format!(
+                "[cataly]\nmodel = 'p/m'\n[work]\neval = '{value}'"
+            ))
+            .unwrap();
+            assert_eq!(work.lead.unwrap().eval, Eval::Omp);
+            assert_eq!(work.lanes.eval, eval);
         }
     }
 
