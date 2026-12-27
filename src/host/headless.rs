@@ -1497,11 +1497,26 @@ impl Session {
             })
         };
         let prompt = command.kind == PromptCommand::NAME;
+        // Keep the refusal from the write gate: a later snapshot may be idle for another reason.
+        let mut withdrawn = None;
         let (result, written) = inner
             .rpc
             .call_at(command, RESPONSE_TIMEOUT, |request| {
                 let mut st = inner.lock();
-                if !d.timing.permits(&inner.snapshot.borrow(), d.steer) {
+                if d.steer && d.timing == super::Timing::Working {
+                    let status = Inner::status_of(&st).0;
+                    if let Err(reason) = ready_for(&st, &d.expected_session) {
+                        withdrawn = Some(DeliverOutcome::NotReady(status, reason));
+                    } else if status != Status::Working {
+                        withdrawn = Some(DeliverOutcome::wrong_timing(status));
+                    }
+                } else {
+                    let current = inner.snapshot.borrow();
+                    if !d.timing.permits(&current, d.steer) {
+                        withdrawn = Some(DeliverOutcome::wrong_timing(current.status));
+                    }
+                }
+                if withdrawn.is_some() {
                     return false;
                 }
                 // OMP may end the run it starts before the reply is read here.
@@ -1513,6 +1528,9 @@ impl Session {
                 true
             })
             .await;
+        if let Some(outcome) = withdrawn {
+            return outcome;
+        }
         let outcome = result.and_then(|reply| {
             if !reply.success {
                 return Ok(DeliverOutcome::Refused(
@@ -1542,7 +1560,6 @@ impl Session {
         });
         match outcome {
             Ok(outcome) => outcome,
-            Err(RpcError::Withdrawn) => DeliverOutcome::wrong_timing(self.snapshot().status),
             Err(RpcError::TooLarge) => DeliverOutcome::TooLarge("over OMP's frame limit".into()),
             Err(e) if written.is_none() && matches!(e, RpcError::Closed) => {
                 DeliverOutcome::NotReady(Status::Error, format!("nothing was written: {e}"))
@@ -1924,7 +1941,7 @@ impl Inner {
         selection: Option<&mut Resolution>,
         since: u64,
     ) -> Result<bool, String> {
-        let (fault, confirmed) = {
+        let confirmed = {
             let mut st = self.lock();
             let mut fault = None;
             let settled = state.idle();
@@ -1967,16 +1984,15 @@ impl Inner {
                 _ => Ok(()),
             };
             self.track_model(&mut st, changed);
-            self.publish(&mut st);
-            (fault, confirmed)
-        };
-        match fault {
-            Some(reason) => {
-                self.fault(&reason);
-                Err(reason)
+            // Publish the completed readback with its fault, never ready under the old binding.
+            if let Some(reason) = fault {
+                self.fault_locked(&mut st, &reason);
+                return Err(reason);
             }
-            None => confirmed.map(|()| true),
-        }
+            self.publish(&mut st);
+            confirmed
+        };
+        confirmed.map(|()| true)
     }
 
     fn before_model_write(
@@ -3846,6 +3862,98 @@ mod tests {
         std::fs::remove_file(fake.file()).unwrap();
         session.inner.on_frame(failed).await;
         fake.wait_for(&session, |s| s.status == Status::Error).await;
+    }
+
+    /// Change the live state after delivery checks pass but before the RPC can write.
+    #[tokio::test]
+    async fn a_steer_waiting_for_the_writer_uses_the_state_at_write_time() {
+        let cases = [
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+            (true, true, true),
+            (false, false, false),
+            (false, true, false),
+            (false, false, true),
+            (false, true, true),
+        ];
+        for &(ended, paused, switched) in cases.iter().chain(cases.iter().rev()) {
+            let fake = Fake::start();
+            let session = started(&fake).await;
+            let inner = &session.inner;
+            let idle = inner.lock().latest.clone().unwrap();
+            fake.set(|s| s.streaming = true);
+            session.refresh().await.unwrap();
+            assert_eq!(session.snapshot().status, Status::Working);
+            let steer = Delivery {
+                expected_session: fake.session_id(),
+                text: "change course".into(),
+                timing: Timing::Working,
+                steer: true,
+                fresh: true,
+            };
+            let writer = inner.rpc.hold_writer().await;
+            let (out, ()) = tokio::join!(
+                biased;
+                session.deliver(steer),
+                async {
+                    let mut state = if ended {
+                        idle
+                    } else {
+                        inner.lock().latest.clone().unwrap()
+                    };
+                    if paused {
+                        state.goal.status = dialogs::GoalStatus::Paused;
+                    }
+                    if switched {
+                        state.session_id = "another session".into();
+                    }
+                    inner.lock().fresh = false;
+                    let since = inner.lock().log.last();
+                    assert_eq!(inner.apply(state, None, since).is_err(), switched);
+                    let snap = session.snapshot();
+                    assert!(snap.fresh);
+                    assert_eq!(snap.status == Status::Error, switched);
+                    assert_eq!(snap.session_id.is_none(), switched);
+                    assert_eq!(inner.lock().settled(), ended);
+                    drop(writer);
+                }
+            );
+            let sent = !ended && !paused && !switched;
+            assert_eq!(fake.seen("steer").len(), usize::from(sent), "{out:?}");
+            assert_eq!(matches!(out, DeliverOutcome::Delivered { .. }), sent);
+            assert_eq!(
+                out == DeliverOutcome::wrong_timing(Status::Idle),
+                ended && !paused && !switched,
+                "{out:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_steer_waiting_at_agent_end_does_not_assume_idle_before_readback() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        fake.set(|s| s.streaming = true);
+        session.refresh().await.unwrap();
+        let writer = session.inner.rpc.hold_writer().await;
+        let (out, ()) = tokio::join!(
+            biased;
+            session.deliver(Delivery {
+                expected_session: fake.session_id(),
+                text: "change course".into(),
+                timing: Timing::Working,
+                steer: true,
+                fresh: true,
+            }),
+            async {
+                fake.set(|s| s.streaming = false);
+                session.inner.on_agent_end(&json!({"type":"agent_end", "isTerminal":true}));
+                drop(writer);
+            }
+        );
+        assert_eq!(out, DeliverOutcome::wrong_timing(Status::Unknown));
+        assert_eq!(fake.seen("steer"), Vec::<Value>::new());
     }
 
     #[tokio::test]
