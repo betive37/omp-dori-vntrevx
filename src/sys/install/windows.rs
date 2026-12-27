@@ -4,9 +4,8 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Read};
-use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode};
 
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +27,8 @@ use crate::sys::tree::make_writable_and_remove;
 mod desktop;
 #[path = "windows_purge.rs"]
 mod purge;
+#[path = "windows_retire.rs"]
+mod retire;
 
 pub(crate) use desktop::register_setup;
 
@@ -392,7 +393,6 @@ fn repair_version(layout: &Layout, old: &Record, staged: &Staged) -> Result<(), 
     let candidate = &staged.record;
     if old.version != candidate.version
         || old.target != TARGET
-        || old.edition != candidate.edition
         || old.commit != candidate.commit
         || old.binary_sha256 != candidate.binary_sha256
         || old.extension_sha256 != candidate.extension_sha256
@@ -440,53 +440,16 @@ fn repair_version(layout: &Layout, old: &Record, staged: &Staged) -> Result<(), 
     verify_files(layout, old)
 }
 
-/// After rolling back from B to A, updating A can select B's other edition. Replace only
-/// that inactive image, and only when the same signed manifest authenticates both images.
-fn replace_retained_edition(
-    layout: &Layout,
-    old: &Record,
-    staged: &mut Staged,
-) -> Result<(), String> {
-    let candidate = &mut staged.record;
-    let version = &old.version;
-    let suffix = match (old.edition.as_str(), candidate.edition.as_str()) {
-        ("core", "full") => "-core",
-        ("full", "core") => "",
-        _ => return Err(format!("unknown edition of version {version}")),
-    };
-    let other = format!("cataly-{version}-{TARGET}{suffix}");
-    if old.target != TARGET
-        || old.commit != candidate.commit
-        || old.extension_sha256 != candidate.extension_sha256
-        || staged.sums.one(&other)? != old.binary_sha256
-        || !current(layout)?.is_some_and(|active| {
-            !active.eq_ignore_ascii_case(version)
-                && release::Version::parse(&active) < release::Version::parse(version)
-        })
-    {
-        return Err(format!(
-            "version {version} does not match an inactive release; nothing changed"
-        ));
+/// A retry may find the digest published just before a crash, but must never
+/// overwrite another file in its place.
+pub(super) fn ensure_core_digest(layout: &Layout, record: &Record) -> Result<(), String> {
+    let marker = layout.record_file(&record.version).with_extension("core");
+    let digest = record.binary_sha256.as_bytes();
+    match read_private(&marker, 64).map_err(|e| e.to_string())? {
+        Some(bytes) if bytes == digest => Ok(()),
+        Some(_) => Err(format!("{} does not match its record", marker.display())),
+        None => create_atomic(&marker, digest).map_err(|e| e.to_string()),
     }
-
-    check_private_dir(&layout.records()).map_err(|e| e.to_string())?;
-    let versions = canonical_private_directory(&layout.versions()).map_err(|e| e.to_string())?;
-    let _parent = pin_workspace_dir(&versions, true).map_err(|e| e.to_string())?;
-    let dir = versions.join(version);
-    let _pin = pin_workspace_dir(&dir, true).map_err(|e| e.to_string())?;
-    verify_files(layout, old)?;
-    let copy = publication_copy(&staged.dir, BINARY, &candidate.binary_sha256, BINARY_MAX)?;
-
-    // Keep the rollback role until activation. Publishing the receipt first also leaves
-    // ordinary signed repair able to finish the copy after an interruption.
-    candidate.role.clone_from(&old.role);
-    layout.write_record(candidate)?;
-    let dest = dir.join(BINARY);
-    if let Err(error) = atomicwrites::replace_atomic(&copy, &dest) {
-        layout.write_record(old)?;
-        return Err(format!("{}: {error}", dest.display()));
-    }
-    Ok(())
 }
 
 /// Prepare an inactive version under the install lock. The just-probed image can still
@@ -517,11 +480,17 @@ fn prepare_version(layout: &Layout, staged: &Staged) -> Result<(), String> {
     let (_pin, empty) = release_folder(&dest)?;
     if !empty {
         verify_files(layout, &staged.record)?;
-        return layout.write_record(&staged.record);
     }
 
-    // The directory is pinned before we record ownership and start the recoverable copy.
+    // After a rollback the 0.3.0 updater must recognize the same image even if it is
+    // still running. Publish its digest first, so an interrupted copy is repairable too.
+    if super::upgrading_core_030(layout) {
+        ensure_core_digest(layout, &staged.record)?;
+    }
     layout.write_record(&staged.record)?;
+    if !empty {
+        return Ok(());
+    }
     for (name, want, cap) in staged.record.files().into_iter().rev() {
         let source = staged.dir.join(name);
         let got = copy_hashed(&source, &dest.join(name), cap)
@@ -534,18 +503,13 @@ fn prepare_version(layout: &Layout, staged: &Staged) -> Result<(), String> {
 }
 
 /// Reuse a receipt without changing its role or provenance.
-pub(crate) fn place(layout: &Layout, mut staged: Staged) -> Result<Record, String> {
+pub(crate) fn place(layout: &Layout, staged: Staged) -> Result<Record, String> {
     let result = match layout.record(&staged.record.version) {
-        Some(old) if old.edition == staged.record.edition => {
-            let result = repair_version(layout, &old, &staged);
-            staged.discard();
-            return result.map(|()| old);
-        }
-        Some(old) => replace_retained_edition(layout, &old, &mut staged),
-        None => prepare_version(layout, &staged),
+        Some(old) => repair_version(layout, &old, &staged).map(|()| old),
+        None => prepare_version(layout, &staged).map(|()| staged.record),
     };
     let _ = make_writable_and_remove(&staged.dir);
-    result.map(|()| staged.record)
+    result
 }
 
 /// Under the install lock, after signature and payload checks. Never let a lost pointer turn
@@ -978,7 +942,6 @@ fn check_program_dir(
                 }
             }
             "records" if name.strip_suffix(".json").and_then(known).is_some() => {}
-            // A switch back to Full can leave the prior Core digest beside its receipt.
             "records" => {
                 let path = entry.path();
                 let record = name
@@ -987,9 +950,7 @@ fn check_program_dir(
                     .ok_or_else(|| unrelated(&path))?;
                 let digest = read_private(&path, 64).map_err(|e| e.to_string())?;
                 if !digest.is_some_and(|d| {
-                    d.len() == 64
-                        && d.iter().all(u8::is_ascii_hexdigit)
-                        && (record.edition == "full" || d == record.binary_sha256.as_bytes())
+                    super::owns_core_digest(&path.with_extension("json"), record, &d)
                 }) {
                     return Err(unrelated(&path));
                 }
@@ -1014,9 +975,43 @@ fn retirement_token(marker: &Path) -> Result<Option<String>, String> {
     Ok(Some(token))
 }
 
+// Approval visits children first. Store the stack backwards so the helper can commit
+// each deletion with just a truncation, including across a timeout and a fresh Setup.
+fn removal_plan(layout: &Layout) -> Result<(Entries, String, bool), String> {
+    let mut stack = Vec::new();
+    let entries = removal_entries(layout, &mut |parts| {
+        // PATH removal consumes its own receipt. A later file there isn't ours.
+        if parts != [RETIRING] && parts != [windows_path::RECEIPT] {
+            stack.push(parts.join("\\"));
+        }
+    })?;
+    let token = retirement_token(&layout.root.join(RETIRING))?;
+    let pending = retire::pending(&layout.root)?;
+    if let Some((plan, moved)) = &pending
+        && (*moved || token.as_deref() != plan.split('|').next())
+    {
+        return Err(format!(
+            "Finish the previous removal before uninstalling {}",
+            layout.root.display()
+        ));
+    }
+    let token = match token {
+        Some(token) => token,
+        None => retire::new_token(&layout.root, &crate::sys::unique_stem())?,
+    };
+    stack.push(token);
+    stack.reverse();
+    let plan = stack.join("|");
+    if plan.len() as u64 > retire::PLAN_MAX {
+        return Err("Too many program entries for Windows removal".into());
+    }
+    absent(&retire::destination(&layout.root, &plan)?)?;
+    Ok((entries, plan, pending.is_some()))
+}
+
 /// Under the install lock, before stopping a hub or disabling sign-in startup.
 pub(crate) fn preflight_remove(layout: &Layout, purge: Option<&Paths>) -> Result<(), String> {
-    removal_entries(layout, &mut |_| {})?;
+    removal_plan(layout)?;
     if let Some(paths) = purge {
         purge::check(layout, paths)?;
     }
@@ -1032,18 +1027,9 @@ pub(crate) fn remove_all(
     purge: Option<&Paths>,
     release_startup_locks: impl FnOnce(),
 ) -> Result<(), String> {
-    // Only retire names checked under the install lock. An unrelated file may arrive
-    // while Windows waits for the mapped images to exit. '|' cannot occur in a Win32 name.
-    let mut approved = String::from(RETIRING);
-    let e = removal_entries(layout, &mut |parts| {
-        approved.push('|');
-        let mut separator = "";
-        for part in parts {
-            approved.push_str(separator);
-            approved.push_str(part);
-            separator = "\\";
-        }
-    })?;
+    let (e, plan, replace) = removal_plan(layout)?;
+    let notify = std::env::var_os("CATALY_SETUP_REMOVAL").as_deref() == Some(OsStr::new("1"));
+    let mut cleanup = retire::command(&layout.root, &plan, false, notify)?;
     windows_path::remove_user_path(layout)?;
     if hash_if_present(&e.extension, EXTENSION_MAX)
         .ok()
@@ -1053,17 +1039,12 @@ pub(crate) fn remove_all(
         fs::remove_file(&e.extension)
             .map_err(|error| format!("{}: {error}", e.extension.display()))?;
     }
-    let parent = layout
-        .root
-        .parent()
-        .ok_or("the install has no parent folder")?;
     let marker = layout.root.join(RETIRING);
-    let token = retirement_token(&marker)?
-        .unwrap_or_else(|| format!("{}-{}", std::process::id(), crate::sys::unique_stem()));
-    let retired = parent.join(format!(".cataly-retired-{token}"));
-    let system = PathBuf::from(winsafe::GetSystemDirectory().map_err(|e| e.to_string())?);
-    let powershell = system.join(r"WindowsPowerShell\v1.0\powershell.exe");
+    let token = plan.split('|').next().unwrap_or_default();
     write_atomic(&marker, token.as_bytes()).map_err(|e| e.to_string())?;
+    let ticket = layout.root.with_added_extension(RETIRING);
+    let publish = if replace { write_atomic } else { create_atomic };
+    publish(&ticket, plan.as_bytes()).map_err(|e| e.to_string())?;
     if let Some(paths) = purge {
         // Keep the state and startup locks through deletion. Once the tombstone
         // excludes all new starts, unlink only the two guards and empty parents.
@@ -1072,128 +1053,35 @@ pub(crate) fn remove_all(
         purge::finish(layout, paths)?;
     }
     desktop::unregister(layout, true)?;
-    let notify = std::env::var_os("CATALY_SETUP_REMOVAL").as_deref() == Some(OsStr::new("1"));
-    Command::new(&powershell)
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            RETIRE_SCRIPT,
-        ])
-        .env_clear()
-        .env(
-            "SystemRoot",
-            system
-                .parent()
-                .ok_or("Windows system directory has no parent")?,
-        )
-        .env("CATALY_RETIRE_ROOT", &layout.root)
-        .env("CATALY_RETIRE_DEST", retired)
-        .env("CATALY_RETIRE_TOKEN", token)
-        .env("CATALY_RETIRE_NAMES", approved)
-        .env("CATALY_NOTIFY_REMOVAL", if notify { "1" } else { "0" })
-        .current_dir(parent)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+    cleanup
         .spawn()
         .map(drop)
         .map_err(|e| format!("could not start Windows cleanup: {e}; retry `cataly uninstall`"))
 }
 
-// A directory rename may succeed even when one of its files is locked. Don't strand a
-// partly deleted tree there: probe the images (including Setup) and the install lock first.
-// On timeout, the original layout and its tombstone remain available for a retry.
-const RETIRE_SCRIPT: &str = r"
-$ErrorActionPreference = 'Stop'
-function Assert-Unlocked([string] $folder) {
-    foreach ($path in [IO.Directory]::EnumerateFileSystemEntries($folder)) {
-        $relative = $path.Substring($root.Length + 1)
-        if (-not $allowed.Contains($relative)) { throw 'Unexpected program entry' }
-        $attributes = [IO.File]::GetAttributes($path)
-        if ($attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected link' }
-        if ($attributes -band [IO.FileAttributes]::Directory) {
-            Assert-Unlocked $path
-        } else {
-            [IO.File]::Open($path, 'Open', 'ReadWrite', 'None').Dispose()
-        }
-        $entries.Add($relative)
-    }
-}
-function Remove-Program {
-    $root = $env:CATALY_RETIRE_ROOT.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
-    $allowed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    $allowed.UnionWith($env:CATALY_RETIRE_NAMES.Split('|'))
-    $entries = [Collections.Generic.List[string]]::new()
-    $dest = $env:CATALY_RETIRE_DEST
-    $marker = [IO.Path]::Combine($root, 'uninstalling')
-    $moved = $false
-    for ($i = 0; $i -lt 80; $i++) {
-        try {
-            if (-not $moved) {
-                if ([IO.File]::GetAttributes($root) -band [IO.FileAttributes]::ReparsePoint) { return $false }
-                if ([IO.File]::ReadAllText($marker) -cne $env:CATALY_RETIRE_TOKEN) { return $false }
-                $entries.Clear()
-                Assert-Unlocked $root
-                if ([IO.File]::ReadAllText($marker) -cne $env:CATALY_RETIRE_TOKEN) { return $false }
-                [IO.Directory]::Move($root, $dest)
-                $moved = $true
-            }
-            # Children precede parents. Do not recursively sweep up a later arrival.
-            foreach ($relative in $entries) {
-                $path = [IO.Path]::Combine($dest, $relative)
-                if ([IO.Directory]::Exists($path)) { [IO.Directory]::Delete($path) }
-                else { [IO.File]::Delete($path) }
-            }
-            [IO.Directory]::Delete($dest)
-            return $true
-        } catch [IO.IOException] {
-            [Threading.Thread]::Sleep(250)
-        } catch [UnauthorizedAccessException] {
-            [Threading.Thread]::Sleep(250)
-        }
-    }
-    return $false
-}
-$ok = $false
-try { $ok = Remove-Program } catch { $ok = $false }
-if ($env:CATALY_NOTIFY_REMOVAL -eq '1') {
-    $ko = [Globalization.CultureInfo]::CurrentCulture.TwoLetterISOLanguageName -eq 'ko'
-    if ($ok) {
-        $message = if ($ko) { 'Cataly를 제거했어요.' } else { 'Cataly has been uninstalled.' }
-        $icon = 64
-    } else {
-        $message = if ($ko) { '제거가 끝나지 않았어요. 다른 Cataly 창을 닫고 다운로드한 설치 파일을 다시 열어 제거를 마치세요.' }
-                   else { 'Removal did not finish. Close other Cataly windows and reopen the downloaded Setup to finish removal.' }
-        $icon = 48
-    }
-    $shell = [Activator]::CreateInstance([type]::GetTypeFromProgID('WScript.Shell'))
-    [void]$shell.Popup($message, 60, 'Cataly', $icon)
-}
-if (-not $ok) { exit 1 }
-";
-
 #[cfg(test)]
 mod tests {
     use std::os::windows::fs::OpenOptionsExt as _;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
 
     use super::{
         BINARY, EXTENSION, Layout, Record, TARGET, check_program_dir, claim_native_root, current,
-        fs, switch, sync_runtime, write_atomic,
+        fs, retire, switch, sync_runtime, write_atomic,
     };
     use crate::sys::fs::ensure_private_dir;
     use crate::sys::fs::tests::scratch;
     use crate::sys::install::{Staged, clear_staging, fresh_staging, settle_records};
-    use crate::sys::release::{self, Sums, sha256};
+    use crate::sys::release::{self, sha256};
 
     #[test]
     fn cleanup_rejects_late_arrivals_and_a_replaced_tombstone_before_moving_anything() {
         let dir = scratch("late-uninstall");
         let root = dir.join("Cataly");
-        let retired = dir.join("retired");
+        let plan = r"1-2|bin|bin\cataly.exe";
+        let retired = retire::destination(&root, plan).unwrap();
+        let ticket = root.with_added_extension("uninstalling");
+        write_atomic(&ticket, plan.as_bytes()).unwrap();
         let marker = root.join("uninstalling");
         let exe = root.join("bin/cataly.exe");
         let note = root.join("bin/notes.txt");
@@ -1202,19 +1090,8 @@ mod tests {
         write_atomic(&marker, b"1-2").unwrap();
         write_atomic(&note, b"keep").unwrap();
         let cleanup = || {
-            let system = std::path::PathBuf::from(winsafe::GetSystemDirectory().unwrap());
-            std::process::Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"))
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    super::RETIRE_SCRIPT,
-                ])
-                .env("CATALY_RETIRE_ROOT", &root)
-                .env("CATALY_RETIRE_DEST", &retired)
-                .env("CATALY_RETIRE_NAMES", r"uninstalling|bin|bin\cataly.exe")
-                .env("CATALY_RETIRE_TOKEN", "1-2")
-                .env("CATALY_NOTIFY_REMOVAL", "0")
+            retire::command(&root, plan, false, false)
+                .unwrap()
                 .status()
                 .unwrap()
         };
@@ -1227,7 +1104,286 @@ mod tests {
         assert!(exe.exists() && !retired.exists());
         write_atomic(&marker, b"1-2").unwrap();
         assert!(cleanup().success());
-        assert!(!root.exists() && !retired.exists());
+        assert!(!root.exists() && !retired.exists() && !ticket.exists());
+    }
+
+    const PLAN: &str = r"1-2|current|bin|bin\cataly.exe";
+
+    fn moved_program(root: &Path) -> PathBuf {
+        let retired = retire::destination(root, PLAN).unwrap();
+        ensure_private_dir(&root.join("bin")).unwrap();
+        write_atomic(&root.join("bin/cataly.exe"), b"old program").unwrap();
+        write_atomic(&root.join("current"), b"1.0.0").unwrap();
+        write_atomic(&root.join("uninstalling"), b"1-2").unwrap();
+        write_atomic(&root.with_added_extension("uninstalling"), PLAN.as_bytes()).unwrap();
+        fs::rename(root, &retired).unwrap();
+        retired
+    }
+
+    #[test]
+    fn cleanup_retries_a_locked_file_after_deleting_a_sibling_directory() {
+        let dir = scratch("retired-locked");
+        let root = dir.join("Cataly");
+        let retired = moved_program(&root);
+        let lock = reader_without_delete_sharing(&retired.join("current"));
+        let mut helper = retire::command(&root, PLAN, true, false)
+            .unwrap()
+            .spawn()
+            .unwrap();
+        let bin = retired.join("bin");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while bin.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let partial = !bin.exists() && retired.join("current").exists();
+        drop(lock);
+        let status = helper.wait().unwrap();
+        assert!(partial && status.success());
+        assert!(!retired.exists() && !root.with_added_extension("uninstalling").exists());
+    }
+
+    #[test]
+    fn cleanup_timeout_preserves_only_remaining_names_and_never_retires_a_reinstall() {
+        let dir = scratch("retired-timeout");
+        let root = dir.join("Cataly");
+        let retired = moved_program(&root);
+        let lock = reader_without_delete_sharing(&retired.join("current"));
+        let timeout = retire::command(&root, PLAN, true, false)
+            .unwrap()
+            .arg("1")
+            .status()
+            .unwrap();
+        assert!(!timeout.success());
+        assert!(!retired.join("bin").exists());
+        assert_eq!(fs::read(retired.join("current")).unwrap(), b"1.0.0");
+        drop(lock);
+
+        // A fresh Setup reads the reduced ticket, not the initial approval. Even a
+        // later arrival with the exact name of the removed executable is unrelated.
+        ensure_private_dir(&root).unwrap();
+        write_atomic(&root.join("current"), b"new program").unwrap();
+        let late = retired.join("bin/cataly.exe");
+        ensure_private_dir(&retired.join("bin")).unwrap();
+        write_atomic(&late, b"keep").unwrap();
+        let retry = || {
+            let (plan, moved) = retire::pending(&root).unwrap().unwrap();
+            assert!(moved);
+            retire::command(&root, &plan, moved, false)
+                .unwrap()
+                .status()
+                .unwrap()
+        };
+        assert!(!retry().success());
+        assert_eq!(fs::read(&late).unwrap(), b"keep");
+        fs::remove_file(late).unwrap();
+        fs::remove_dir(retired.join("bin")).unwrap();
+        assert!(retry().success());
+        assert_eq!(fs::read(root.join("current")).unwrap(), b"new program");
+        assert!(!retired.exists() && retire::pending(&root).unwrap().is_none());
+    }
+
+    #[test]
+    fn cleanup_refuses_a_replaced_retired_marker_or_junction() {
+        let dir = scratch("retired-replaced");
+        let root = dir.join("Cataly");
+        let retired = moved_program(&root);
+        let marker = retired.join("uninstalling");
+        write_atomic(&marker, b"3-4").unwrap();
+        assert!(retire::pending(&root).is_err());
+        let retry = || {
+            retire::command(&root, PLAN, true, false)
+                .unwrap()
+                .status()
+                .unwrap()
+        };
+        assert!(!retry().success());
+        assert_eq!(fs::read(retired.join("current")).unwrap(), b"1.0.0");
+        write_atomic(&marker, b"1-2").unwrap();
+        let outside = dir.join("outside");
+        fs::rename(retired.join("bin"), &outside).unwrap();
+        let system = PathBuf::from(winsafe::GetSystemDirectory().unwrap());
+        let junction = std::process::Command::new(system.join("cmd.exe"))
+            .args(["/D", "/C", "mklink", "/J", "bin"])
+            .arg(&outside)
+            .current_dir(&retired)
+            .output()
+            .unwrap();
+        assert!(junction.status.success(), "{junction:?}");
+        assert!(!retry().success());
+        assert_eq!(fs::read(outside.join(BINARY)).unwrap(), b"old program");
+        fs::remove_dir(retired.join("bin")).unwrap();
+    }
+
+    fn moved_with_only_marker(root: &Path) -> (String, PathBuf) {
+        ensure_private_dir(root).unwrap();
+        let token = retire::new_token(root, &crate::sys::unique_stem()).unwrap();
+        let retired = retire::destination(root, &token).unwrap();
+        write_atomic(&root.join("uninstalling"), token.as_bytes()).unwrap();
+        write_atomic(&root.with_added_extension("uninstalling"), token.as_bytes()).unwrap();
+        fs::rename(root, &retired).unwrap();
+        (token, retired)
+    }
+
+    #[test]
+    fn cleanup_resumes_after_deleting_the_last_marker_before_the_directory() {
+        // A second interruption can leave just a prefix of the restored marker.
+        for (label, written) in [
+            ("retired-last-marker", None),
+            ("retired-empty-marker", Some(0)),
+            ("retired-partial-marker", Some(1)),
+        ] {
+            let dir = scratch(label);
+            let root = dir.join("Cataly");
+            let (token, retired) = moved_with_only_marker(&root);
+            let marker = retired.join("uninstalling");
+            if let Some(written) = written {
+                write_atomic(&marker, &token.as_bytes()[..written]).unwrap();
+            } else {
+                fs::remove_file(&marker).unwrap();
+            }
+            ensure_private_dir(&root).unwrap();
+            write_atomic(&root.join("current"), b"replacement").unwrap();
+
+            let (plan, moved) = retire::pending(&root).unwrap().unwrap();
+            assert!(moved);
+            assert_eq!(plan, token);
+            assert_eq!(fs::read(&marker).unwrap(), token.as_bytes());
+            let status = retire::command(&root, &plan, true, false)
+                .unwrap()
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(!retired.exists() && !root.with_added_extension("uninstalling").exists());
+            assert_eq!(fs::read(root.join("current")).unwrap(), b"replacement");
+        }
+    }
+
+    #[test]
+    fn cleanup_refuses_a_wrong_final_marker_or_a_partial_marker_with_other_entries() {
+        let dir = scratch("retired-marker-conflict");
+        let root = dir.join("Cataly");
+        let (token, retired) = moved_with_only_marker(&root);
+        let marker = retired.join("uninstalling");
+        let ticket = root.with_added_extension("uninstalling");
+        let refused = |bytes: &[u8]| {
+            write_atomic(&marker, bytes).unwrap();
+            assert!(retire::pending(&root).is_err());
+            assert_eq!(fs::read(&marker).unwrap(), bytes);
+            assert_eq!(fs::read(&ticket).unwrap(), token.as_bytes());
+        };
+        refused(if token.starts_with('1') { b"2" } else { b"1" });
+
+        let late = retired.join("notes.txt");
+        write_atomic(&late, b"keep").unwrap();
+        refused(&token.as_bytes()[..token.len() - 1]);
+        assert_eq!(fs::read(late).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn cleanup_requires_the_original_empty_directory_and_exhausted_ticket_without_a_marker() {
+        let dir = scratch("retired-unmarked");
+        let root = dir.join("Cataly");
+        let (token, retired) = moved_with_only_marker(&root);
+        let ticket = root.with_added_extension("uninstalling");
+        let marker = retired.join("uninstalling");
+        let refused = |plan: &str, helper: &mut std::process::Command| {
+            assert!(retire::pending(&root).is_err());
+            assert!(!helper.status().unwrap().success());
+            assert!(retired.is_dir() && !marker.exists());
+            assert_eq!(fs::read(&ticket).unwrap(), plan.as_bytes());
+        };
+
+        let unfinished = format!("{token}|current");
+        write_atomic(&ticket, unfinished.as_bytes()).unwrap();
+        let mut helper = retire::command(&root, &unfinished, true, false).unwrap();
+        fs::remove_file(&marker).unwrap();
+        refused(&unfinished, helper.arg("1"));
+
+        // Even a helper prepared before the change must recheck the directory.
+        write_atomic(&ticket, token.as_bytes()).unwrap();
+        let mut retry = retire::command(&root, &token, true, false).unwrap();
+        retry.arg("1");
+        let late = retired.join("notes.txt");
+        write_atomic(&late, b"keep").unwrap();
+        refused(&token, &mut retry);
+        assert_eq!(fs::read(&late).unwrap(), b"keep");
+        fs::remove_file(late).unwrap();
+
+        fs::rename(&retired, dir.join("original")).unwrap();
+        ensure_private_dir(&retired).unwrap();
+        refused(&token, &mut retry);
+    }
+
+    #[test]
+    fn cleanup_finishes_an_exhausted_ticket_before_or_after_a_reinstall() {
+        let dir = scratch("retired-finished");
+        let root = dir.join("program");
+        let token = "1700000000000-0-123-42";
+        let retired = retire::destination(&root, token).unwrap();
+        let ticket = root.with_added_extension("uninstalling");
+        write_atomic(&ticket, token.as_bytes()).unwrap();
+        assert!(retire::pending(&root).unwrap().is_none());
+        assert!(!root.exists() && !retired.exists() && !ticket.exists());
+
+        let layout = layout_with(&dir, &["2.0.0"]);
+        switch(&layout, "2.0.0").unwrap();
+        write_atomic(&ticket, token.as_bytes()).unwrap();
+        super::preflight_remove(&layout, None).unwrap();
+        assert!(!ticket.exists() && !retired.exists());
+        assert_eq!(fs::read(layout.runtime()).unwrap(), IMAGE);
+        assert_eq!(current(&layout).unwrap().as_deref(), Some("2.0.0"));
+    }
+
+    #[test]
+    fn cleanup_preserves_an_active_ticket_and_a_concurrent_replacement_removal() {
+        let dir = scratch("retired-concurrent");
+        let root = dir.join("Cataly");
+        ensure_private_dir(&root).unwrap();
+        let token = retire::new_token(&root, &crate::sys::unique_stem()).unwrap();
+        let ticket = root.with_added_extension("uninstalling");
+        let retired = retire::destination(&root, &token).unwrap();
+        write_atomic(&ticket, token.as_bytes()).unwrap();
+        write_atomic(&root.join("uninstalling"), token.as_bytes()).unwrap();
+        let (active, moved) = retire::pending(&root).unwrap().unwrap();
+        assert!(!moved);
+        assert_eq!(active, token);
+        fs::rename(&root, &retired).unwrap();
+        let (plan, moved) = retire::pending(&root).unwrap().unwrap();
+        assert!(moved);
+        fs::remove_file(retired.join("uninstalling")).unwrap();
+        fs::remove_dir(&retired).unwrap();
+
+        // Another finisher gets there first, and a subsequent uninstall has
+        // published its own plan before the delayed helper acquires the ticket.
+        assert!(retire::pending(&root).unwrap().is_none());
+        ensure_private_dir(&root).unwrap();
+        write_atomic(&root.join("current"), b"replacement").unwrap();
+        write_atomic(&root.join("uninstalling"), b"1-2").unwrap();
+        write_atomic(&ticket, PLAN.as_bytes()).unwrap();
+        let delayed = retire::command(&root, &plan, moved, false)
+            .unwrap()
+            .arg("1")
+            .status()
+            .unwrap();
+        assert!(!delayed.success());
+        assert_eq!(fs::read(&ticket).unwrap(), PLAN.as_bytes());
+        assert_eq!(fs::read(root.join("current")).unwrap(), b"replacement");
+        assert!(!retired.exists());
+    }
+
+    #[test]
+    fn cleanup_will_not_claim_an_unrelated_sibling_receipt() {
+        let dir = scratch("retirement-collision");
+        let layout = layout_with(&dir, &["2.0.0"]);
+        switch(&layout, "2.0.0").unwrap();
+        let ticket = layout.root.with_added_extension("uninstalling");
+        for receipt in [PLAN, "123", "123-1700000000000-0|current"] {
+            write_atomic(&ticket, receipt.as_bytes()).unwrap();
+            assert!(super::preflight_remove(&layout, None).is_err());
+            assert_eq!(fs::read(&ticket).unwrap(), receipt.as_bytes());
+        }
+        assert!(!layout.root.join("uninstalling").exists());
+        assert_eq!(fs::read(layout.runtime()).unwrap(), IMAGE);
     }
 
     #[test]
@@ -1246,18 +1402,42 @@ mod tests {
     #[test]
     fn removal_accepts_core_receipts_but_not_unrelated_markers() {
         let dir = scratch("windows-core-removal");
-        let layout = two_releases(&dir);
+        let layout = layout_with(&dir, &["0.3.0", "2.0.0"]);
         switch(&layout, "2.0.0").unwrap();
+        let receipt = layout.record_file("0.3.0");
+        let marker = receipt.with_extension("core");
+        let old = layout.record("0.3.0").unwrap();
+        let mut legacy = serde_json::to_value(&old).unwrap();
+        legacy["edition"] = "core".into();
+        write_atomic(&receipt, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+        write_atomic(&marker, old.binary_sha256.as_bytes()).unwrap();
         super::preflight_remove(&layout, None).unwrap();
-        let marker = layout.records().join("1.0.0.core");
+
+        let stale = sha256(b"another build");
+        write_atomic(&marker, stale.as_bytes()).unwrap();
+        assert!(super::preflight_remove(&layout, None).is_err());
+        assert_eq!(fs::read(&marker).unwrap(), stale.as_bytes());
+
+        // Switching to Full left the old digest, even after a role rewrite.
+        legacy["edition"] = "full".into();
+        write_atomic(&receipt, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+        super::preflight_remove(&layout, None).unwrap();
+        layout.write_record(&old).unwrap();
+        super::preflight_remove(&layout, None).unwrap();
         write_atomic(&marker, b"personal notes").unwrap();
         assert!(super::preflight_remove(&layout, None).is_err());
-        assert_eq!(fs::read(marker).unwrap(), b"personal notes");
+        assert_eq!(fs::read(&marker).unwrap(), b"personal notes");
+
+        write_atomic(&marker, stale.as_bytes()).unwrap();
+        settle_records(&layout, None).unwrap();
+        crate::sys::install::retain(&layout).unwrap();
+        assert!(!marker.exists() && !receipt.exists());
+        assert_eq!(fs::read(layout.runtime()).unwrap(), IMAGE);
     }
 
-    const FULL: &[u8] = b"binary 2.0.0";
+    const IMAGE: &[u8] = b"binary 2.0.0";
 
-    fn layout_with(dir: &Path, releases: &[(&str, &str)]) -> Layout {
+    fn layout_with(dir: &Path, releases: &[&str]) -> Layout {
         let root = dir.join("program");
         let layout = Layout {
             command: root.join("bin").join(BINARY),
@@ -1267,7 +1447,7 @@ mod tests {
         };
         ensure_private_dir(&layout.root).unwrap();
         claim_native_root(&layout).unwrap();
-        for &(version, edition) in releases {
+        for &version in releases {
             let dir = layout.version_dir(version);
             ensure_private_dir(&dir).unwrap();
             let bin = format!("binary {version}");
@@ -1279,7 +1459,6 @@ mod tests {
                     version: version.into(),
                     commit: "test".into(),
                     target: TARGET.into(),
-                    edition: edition.into(),
                     binary_sha256: sha256(bin.as_bytes()),
                     extension_sha256: sha256(ext.as_bytes()),
                     source: "test".into(),
@@ -1291,46 +1470,27 @@ mod tests {
         layout
     }
 
-    fn two_releases(dir: &Path) -> Layout {
-        layout_with(dir, &[("1.0.0", "core"), ("2.0.0", "full")])
-    }
-
-    fn stage_core(layout: &Layout, full: &[u8]) -> Staged {
-        stage_core_with_tag(layout, full, "core")
-    }
-
-    fn stage_core_with_tag(layout: &Layout, full: &[u8], tag: &str) -> Staged {
+    fn stage(layout: &Layout, tag: &str, image: &[u8]) -> Staged {
         let dir = fresh_staging(layout, tag).unwrap();
-        let core = b"Core 2.0.0";
         let bridge = b"extension 2.0.0";
-        write_atomic(&dir.join(BINARY), core).unwrap();
+        write_atomic(&dir.join(BINARY), image).unwrap();
         write_atomic(&dir.join(EXTENSION), bridge).unwrap();
-        let sums = Sums::parse(&format!(
-            "{}  cataly-2.0.0-{TARGET}\n{}  cataly-2.0.0-{TARGET}-core\n{}  cataly-2.0.0.ts\n",
-            sha256(full),
-            sha256(core),
-            sha256(bridge)
-        ))
-        .unwrap();
         let mut report = release::report();
         report.version = "2.0.0".into();
         report.commit = "test".into();
-        report.edition = Some("core".into());
         Staged {
             dir,
             record: Record {
                 version: report.version.clone(),
                 commit: report.commit.clone(),
                 target: TARGET.into(),
-                edition: "core".into(),
-                binary_sha256: sha256(core),
+                binary_sha256: sha256(image),
                 extension_sha256: sha256(bridge),
                 source: "update".into(),
                 installed_ms: 1,
                 role: "kept".into(),
             },
             report,
-            sums,
         }
     }
 
@@ -1346,7 +1506,7 @@ mod tests {
     fn fresh_install_activates_while_the_staged_executable_is_open() {
         let dir = scratch("windows-open-candidate");
         let layout = layout_with(&dir, &[]);
-        let staged = stage_core(&layout, FULL);
+        let staged = stage(&layout, "install", IMAGE);
         let expected = staged.record.clone();
         let original = staged.dir.clone();
         let reader = reader_without_delete_sharing(&original.join(BINARY));
@@ -1363,22 +1523,22 @@ mod tests {
         switch(&layout, &placed.version).unwrap();
         assert_eq!(current(&layout).unwrap().as_deref(), Some("2.0.0"));
         assert_eq!(layout.record("2.0.0").unwrap(), expected);
-        assert_eq!(fs::read(layout.runtime()).unwrap(), b"Core 2.0.0");
+        assert_eq!(fs::read(layout.runtime()).unwrap(), IMAGE);
         assert_eq!(fs::read(&layout.extension).unwrap(), b"extension 2.0.0");
 
         let stale = fresh_staging(&layout, "stale").unwrap();
         write_atomic(&stale.join("partial"), b"unfinished").unwrap();
         clear_staging(&layout).unwrap();
         assert!(!stale.try_exists().unwrap());
-        assert_eq!(fs::read(original.join(BINARY)).unwrap(), b"Core 2.0.0");
+        assert_eq!(fs::read(original.join(BINARY)).unwrap(), IMAGE);
 
-        let retry = stage_core_with_tag(&layout, FULL, "retry");
+        let retry = stage(&layout, "retry", IMAGE);
         let placed = super::place(&layout, retry).unwrap();
         assert_eq!(placed, expected);
         switch(&layout, &placed.version).unwrap();
         assert_eq!(current(&layout).unwrap().as_deref(), Some("2.0.0"));
         assert_eq!(layout.record("2.0.0").unwrap(), expected);
-        assert_eq!(fs::read(layout.runtime()).unwrap(), b"Core 2.0.0");
+        assert_eq!(fs::read(layout.runtime()).unwrap(), IMAGE);
         assert_eq!(fs::read(&layout.extension).unwrap(), b"extension 2.0.0");
 
         drop(reader);
@@ -1392,10 +1552,10 @@ mod tests {
         let layout = layout_with(&dir, &[]);
         ensure_private_dir(&layout.version_dir("2.0.0")).unwrap();
 
-        let placed = super::place(&layout, stage_core(&layout, FULL)).unwrap();
+        let placed = super::place(&layout, stage(&layout, "install", IMAGE)).unwrap();
         assert_eq!(layout.record("2.0.0").unwrap(), placed);
         switch(&layout, &placed.version).unwrap();
-        assert_eq!(fs::read(layout.runtime()).unwrap(), b"Core 2.0.0");
+        assert_eq!(fs::read(layout.runtime()).unwrap(), IMAGE);
         assert_eq!(fs::read(&layout.extension).unwrap(), b"extension 2.0.0");
     }
 
@@ -1408,7 +1568,7 @@ mod tests {
         let notes = version.join("notes");
         write_atomic(&notes, b"keep").unwrap();
 
-        assert!(super::place(&layout, stage_core(&layout, FULL)).is_err());
+        assert!(super::place(&layout, stage(&layout, "install", IMAGE)).is_err());
         assert_eq!(fs::read(notes).unwrap(), b"keep");
         assert!(!version.join(BINARY).try_exists().unwrap());
         assert!(!version.join(EXTENSION).try_exists().unwrap());
@@ -1421,10 +1581,10 @@ mod tests {
         let layout = layout_with(&dir, &[]);
         let version = layout.version_dir("2.0.0");
         ensure_private_dir(&version).unwrap();
-        write_atomic(&version.join(BINARY), b"Core 2.0.0").unwrap();
+        write_atomic(&version.join(BINARY), IMAGE).unwrap();
 
-        assert!(super::place(&layout, stage_core(&layout, FULL)).is_err());
-        assert_eq!(fs::read(version.join(BINARY)).unwrap(), b"Core 2.0.0");
+        assert!(super::place(&layout, stage(&layout, "install", IMAGE)).is_err());
+        assert_eq!(fs::read(version.join(BINARY)).unwrap(), IMAGE);
         assert!(!version.join(EXTENSION).try_exists().unwrap());
         assert!(!layout.record_file("2.0.0").try_exists().unwrap());
     }
@@ -1436,15 +1596,15 @@ mod tests {
             ("windows-truncated-binary", true),
         ] {
             let dir = scratch(case);
-            let layout = layout_with(&dir, &[("1.0.0", "core")]);
+            let layout = layout_with(&dir, &["1.0.0"]);
             switch(&layout, "1.0.0").unwrap();
-            let staged = stage_core(&layout, FULL);
+            let staged = stage(&layout, "update", IMAGE);
             layout.write_record(&staged.record).unwrap();
             let version = layout.version_dir("2.0.0");
             ensure_private_dir(&version).unwrap();
             write_atomic(&version.join(EXTENSION), b"extension 2.0.0").unwrap();
             if truncated {
-                write_atomic(&version.join(BINARY), b"Core").unwrap();
+                write_atomic(&version.join(BINARY), b"binary").unwrap();
             }
             let unrelated = version.join("notes");
             write_atomic(&unrelated, b"keep").unwrap();
@@ -1456,15 +1616,52 @@ mod tests {
             assert_eq!(current(&layout).unwrap().as_deref(), Some("1.0.0"));
             assert_eq!(fs::read(&layout.extension).unwrap(), b"extension 1.0.0");
             switch(&layout, &placed.version).unwrap();
-            assert_eq!(fs::read(layout.runtime()).unwrap(), b"Core 2.0.0");
+            assert_eq!(fs::read(layout.runtime()).unwrap(), IMAGE);
             assert_eq!(fs::read(unrelated).unwrap(), b"keep");
         }
     }
 
     #[test]
-    fn rollback_allows_only_the_authenticated_other_edition_of_an_inactive_release() {
-        let dir = scratch("windows-retained-edition");
-        let layout = two_releases(&dir);
+    fn setup_over_core_preserves_the_030_updaters_identity_after_rollback() {
+        let dir = scratch("windows-core-rollback");
+        let layout = layout_with(&dir, &["0.3.0"]);
+        let original = layout.record("0.3.0").unwrap();
+        let marker = |version| layout.record_file(version).with_extension("core");
+        write_atomic(&marker("0.3.0"), original.binary_sha256.as_bytes()).unwrap();
+        switch(&layout, "0.3.0").unwrap();
+        settle_records(&layout, None).unwrap();
+
+        let next = marker("2.0.0");
+        write_atomic(&next, b"personal notes").unwrap();
+        assert!(super::place(&layout, stage(&layout, "blocked", IMAGE)).is_err());
+        assert_eq!(fs::read(&next).unwrap(), b"personal notes");
+        fs::remove_file(next).unwrap();
+
+        let placed = super::place(&layout, stage(&layout, "setup", IMAGE)).unwrap();
+        switch(&layout, &placed.version).unwrap();
+        settle_records(&layout, Some("0.3.0")).unwrap();
+        let _live = reader_without_delete_sharing(&layout.runtime());
+        switch(&layout, "0.3.0").unwrap();
+        settle_records(&layout, Some(&placed.version)).unwrap();
+
+        // With no edition in the JSON, 0.3.0 only reuses a retained executable
+        // when the companion digest matches. Replacing this open image would fail.
+        let retained = layout.record(&placed.version).unwrap();
+        assert_eq!(retained.role, "previous");
+        assert_eq!(
+            fs::read_to_string(marker(&placed.version)).unwrap(),
+            retained.binary_sha256
+        );
+        assert_eq!(fs::read(layout.runtime()).unwrap(), b"binary 0.3.0");
+        assert_eq!(fs::read(layout.binary_of(&placed.version)).unwrap(), IMAGE);
+        assert!(crate::sys::install::upgrading_core_030(&layout));
+        super::preflight_remove(&layout, None).unwrap();
+    }
+
+    #[test]
+    fn rollback_allows_repair_but_not_replacement_of_a_retained_release() {
+        let dir = scratch("windows-retained-release");
+        let layout = layout_with(&dir, &["1.0.0", "2.0.0"]);
         let activate = |version| {
             let was = current(&layout).unwrap();
             switch(&layout, version).unwrap();
@@ -1472,34 +1669,36 @@ mod tests {
         };
         activate("1.0.0");
         activate("2.0.0");
-        assert!(super::place(&layout, stage_core(&layout, FULL)).is_err());
-        assert_eq!(fs::read(layout.runtime()).unwrap(), FULL);
+        let replacement = || stage(&layout, "replacement", b"another build");
+        assert!(super::place(&layout, replacement()).is_err());
+        assert_eq!(fs::read(layout.runtime()).unwrap(), IMAGE);
 
         activate("1.0.0");
         let retained = layout.binary_of("2.0.0");
         let previous = layout.record("2.0.0").unwrap();
-        assert!(super::place(&layout, stage_core(&layout, b"another build")).is_err());
-        let locked = reader_without_delete_sharing(&retained);
-        assert!(super::place(&layout, stage_core(&layout, FULL)).is_err());
+        assert!(super::place(&layout, replacement()).is_err());
         assert_eq!(layout.record("2.0.0").unwrap(), previous);
-        assert_eq!(fs::read(&retained).unwrap(), FULL);
-        drop(locked);
+        assert_eq!(fs::read(&retained).unwrap(), IMAGE);
 
-        let staged = stage_core(&layout, FULL);
-        let _reader = reader_without_delete_sharing(&staged.dir.join(BINARY));
-        super::place(&layout, staged).unwrap();
+        // Repair the extension without replacing the open image or rewriting its receipt.
+        let _reader = reader_without_delete_sharing(&retained);
+        let bridge = layout.version_dir("2.0.0").join(EXTENSION);
+        write_atomic(&bridge, b"damaged").unwrap();
+        let placed = super::place(&layout, stage(&layout, "repair", IMAGE)).unwrap();
+        assert_eq!(placed, previous);
+        assert_eq!(layout.record("2.0.0").unwrap(), previous);
+        assert_eq!(fs::read(bridge).unwrap(), b"extension 2.0.0");
+        assert_eq!(current(&layout).unwrap().as_deref(), Some("1.0.0"));
         activate("2.0.0");
-        assert_eq!(fs::read(layout.runtime()).unwrap(), b"Core 2.0.0");
-        assert_eq!(layout.record("2.0.0").unwrap().edition, "core");
+        assert_eq!(fs::read(layout.runtime()).unwrap(), IMAGE);
         activate("1.0.0");
         assert_eq!(fs::read(layout.runtime()).unwrap(), b"binary 1.0.0");
-        assert_eq!(layout.record("1.0.0").unwrap().edition, "core");
     }
 
     #[test]
     fn activation_and_rollback_keep_the_facade_and_repair_the_selected_extension() {
         let dir = scratch("windows-activation");
-        let layout = two_releases(&dir);
+        let layout = layout_with(&dir, &["1.0.0", "2.0.0"]);
         switch(&layout, "1.0.0").unwrap();
         let facade = fs::read(&layout.command).unwrap();
         let bridge_in_use = reader_without_delete_sharing(&layout.extension);
@@ -1509,7 +1708,7 @@ mod tests {
         drop(bridge_in_use);
         switch(&layout, "2.0.0").unwrap();
         assert_eq!(current(&layout).unwrap().as_deref(), Some("2.0.0"));
-        assert_eq!(fs::read(layout.runtime()).unwrap(), b"binary 2.0.0");
+        assert_eq!(fs::read(layout.runtime()).unwrap(), IMAGE);
         assert_eq!(fs::read(&layout.extension).unwrap(), b"extension 2.0.0");
         assert_eq!(fs::read(&layout.command).unwrap(), facade);
 

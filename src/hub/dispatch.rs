@@ -218,6 +218,11 @@ const METHODS: &[Method] = &[
         mutating: false,
     },
     Method {
+        name: method::HUB_STOP_FOR_UNINSTALL,
+        needs: Needs::Owner,
+        mutating: false,
+    },
+    Method {
         name: method::WHOAMI,
         needs: Needs::Any,
         mutating: false,
@@ -439,7 +444,7 @@ async fn handle(hub: &Hub, name: &str, raw: Value, caller: &Authority) -> Result
         }
         // The stop begins once this acceptance is written (`socket::connection`); the answer says
         // how long a voice call may keep the hub winding down.
-        method::HUB_STOP => hub
+        method::HUB_STOP | method::HUB_STOP_FOR_UNINSTALL => hub
             .may_stop()
             .map_err(refused)
             .and_then(|()| ok(&hub.stopping())),
@@ -673,23 +678,8 @@ async fn worker_method(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failu
     }
 }
 
-#[cfg(feature = "voice")]
 async fn voice_method(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure> {
     hub.voice.call_method(name, raw).await.map_err(refused)
-}
-
-/// A build without voice answers status with why voice is off and refuses the rest.
-#[cfg(not(feature = "voice"))]
-#[allow(clippy::unused_async)]
-async fn voice_method(hub: &Hub, name: &str, _raw: Value) -> Result<Value, Failure> {
-    let config = hub.config();
-    let reason = config.voice.refusal().unwrap_or_else(|| {
-        "this build has no voice support (build with the `voice` feature)".into()
-    });
-    if name == method::VOICE_STATUS {
-        return ok(&serde_json::json!({ "state": "off", "reason": reason }));
-    }
-    Err(refused(format!("voice is off: {reason}")))
 }
 
 fn refused(message: String) -> Failure {
