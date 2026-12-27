@@ -29,9 +29,8 @@ use serde_json::Value;
 use support::discord::FakeDiscord;
 use support::github::FakeGithub;
 use support::release::{
-    EDITION, SEED, V1, binary_name, bump, command_link, copy_tree, hub_version, installed_hub,
-    release, root, run, sha256, sign_folder, stop_hub, target, text, trust_test_key, variant,
-    with_env,
+    SEED, V1, binary_name, bump, command_link, copy_tree, hub_version, installed_hub, release,
+    root, run, sha256, sign_folder, stop_hub, target, text, trust_test_key, variant, with_env,
 };
 use support::{ADMISSION, BIN, TestHub};
 
@@ -105,7 +104,6 @@ fn status_install(hub: &TestHub) -> (Output, Value) {
 fn install_sh(hub: &TestHub, folder: &Path) -> Output {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh");
     with_env(hub, Path::new("sh"))
-        .env("CATALY_EDITION", EDITION)
         .arg(script)
         .arg(folder)
         .output()
@@ -137,7 +135,6 @@ fn install_sh_refuses_intel_macos_before_staging_or_downloading() {
         let out = with_env(&hub, Path::new("sh"))
             .env("PATH", &path)
             .env("LOG", &log)
-            .env("CATALY_EDITION", EDITION)
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh"))
             .args(source)
             .output()
@@ -723,6 +720,43 @@ fn rollback_config_accepts_a_valid_config_with_more_warnings_than_the_report_kee
     assert_eq!(rollback_backups(&hub), Vec::<PathBuf>::new());
 }
 
+fn fake_service_path(hub: &TestHub) -> PathBuf {
+    hub.install_fake("omp");
+    let bin = hub.root.join("bin");
+    for manager in ["systemctl", "launchctl"] {
+        let script = bin.join(manager);
+        let refuse = "#!/bin/sh\necho called >> \"$HOME/calls\"\nexit 1\n";
+        std::fs::write(&script, refuse).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut path = bin.into_os_string();
+    path.push(":");
+    path.push(support::path_without_omp());
+    path.into()
+}
+
+#[test]
+fn rollback_refuses_another_service_before_stopping_the_hub_or_switching_files() {
+    let config = "[update]\ncheck = false\n";
+    let mut hub = sandbox(config);
+    rollback_config_layout(&hub, V1, "0.0.0", Some(config));
+    let path = fake_service_path(&hub);
+    hub.env.push(("PATH".into(), path));
+    hub.start();
+    let other = hub.root.join("other/cataly.service");
+    std::fs::write(root(&hub).join("service"), other.to_str().unwrap()).unwrap();
+    let before = snapshot(&hub);
+    for args in [&["rollback"][..], &["rollback", "--no-restart"]] {
+        let out = hub.cli(args);
+        assert_eq!(out.status.code(), Some(6), "{}", text(&out));
+        let message = text(&out);
+        assert!(message.contains(other.to_str().unwrap()), "{message}");
+        assert_eq!(rollback_hub_pid(&hub), Some(u64::from(hub.pid())));
+        assert_eq!(snapshot(&hub), before);
+        assert!(!hub.root.join("home/calls").exists());
+    }
+}
+
 #[test]
 fn rollback_config_refusal_keeps_the_live_hub_and_install_untouched() {
     let mut hub = sandbox(ROLLBACK_CANONICAL);
@@ -913,6 +947,23 @@ fn a_files_only_update_is_finished_by_the_next_update() {
         assert_eq!(hub_version(&hub).as_deref(), Some(V1));
 
         if local {
+            // Reinstalling the same version would repair the runtime even before the restart.
+            let marker = root(&hub).join("service");
+            let runtime = root(&hub).join("runtime/cataly");
+            let other = hub.root.join("other/cataly.service");
+            std::fs::write(&marker, other.to_str().unwrap()).unwrap();
+            std::fs::remove_file(&runtime).unwrap();
+            let held = with_env(&hub, &command_link(&hub))
+                .env("PATH", fake_service_path(&hub))
+                .args(["update", "--from", two])
+                .output()
+                .unwrap();
+            assert_eq!(held.status.code(), Some(6), "{}", text(&held));
+            assert!(text(&held).contains(other.to_str().unwrap()));
+            assert_eq!(rollback_hub_pid(&hub), Some(pid));
+            assert!(!runtime.exists());
+            assert!(!hub.root.join("home/calls").exists());
+            std::fs::remove_file(marker).unwrap();
             cli(&["update", "--from", two]);
         } else {
             // The online path must verify the installed files before stopping A.
@@ -1208,6 +1259,36 @@ fn restart_holds_while_a_session_is_busy() {
     );
 }
 
+#[test]
+fn failed_asset_download_leaves_no_partial_installation() {
+    let github = FakeGithub::start();
+    let hub = sandbox(&format!("[update]\napi_base = \"{}\"\n", github.base()));
+    let current = release(&hub.root.join("current"), &variant(V1, false), V1);
+    let out = install_sh(&hub, &current);
+    assert!(out.status.success(), "{}", text(&out));
+    let next = bump(V1, 1);
+    let dir = hub.root.join("assets");
+    // Listed in metadata, but the signature download returns 404 after the manifest.
+    std::fs::create_dir_all(dir.join("SHA256SUMS.sig")).unwrap();
+    for asset in [
+        "SHA256SUMS".into(),
+        binary_name(&next),
+        format!("cataly-{next}.ts"),
+    ] {
+        std::fs::write(dir.join(asset), "fixture").unwrap();
+    }
+    github.publish(&format!("v{next}"), dir);
+    let out = run(&hub, &command_link(&hub), &["update"]);
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out));
+    assert!(github.seen().iter().any(|p| p == "/storage/SHA256SUMS.sig"));
+    let program = root(&hub);
+    assert_eq!(
+        std::fs::read_dir(program.join("staging")).unwrap().count(),
+        0
+    );
+    assert_runtime(&hub, V1);
+}
+
 /// Check 7: one notice per newer stable release, never for a version rolled back from, no request
 /// with the check off; `cataly check` and `cataly update` read the same release and download its
 /// assets through GitHub's redirect.
@@ -1422,7 +1503,6 @@ fn install_sh_picks_the_newest_stable_cataly_release() {
         with_env(&hub, Path::new("sh"))
             .env("PATH", &path)
             .env("CHUNKED", if chunked { "1" } else { "0" })
-            .env("CATALY_EDITION", EDITION)
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh"))
             .args(tag)
             .output()

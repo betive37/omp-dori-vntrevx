@@ -318,7 +318,6 @@ pub(crate) struct Press {
     pub(crate) application: Snowflake,
     pub(crate) channel: Snowflake,
     /// The server it came from; `None` in a direct message.
-    #[cfg(feature = "ops")]
     pub(crate) guild: Option<Snowflake>,
     pub(crate) message: Snowflake,
     pub(crate) custom_id: String,
@@ -390,7 +389,6 @@ impl Press {
             token: interaction_token(raw)?.to_string(),
             application: id_of(raw.get("application_id"))?,
             channel: id_of(raw.get("channel_id"))?,
-            #[cfg(feature = "ops")]
             guild: id_of(raw.get("guild_id")),
             message: id_of(raw.get("message").and_then(|m| m.get("id")))?,
             custom_id: text_of(data, "custom_id")?.chars().take(100).collect(),
@@ -648,6 +646,11 @@ mod tests {
         assert!(matches!(
             parse(json!([count, account])),
             usage_reset::Command::Use(id) if id == "openai-codex/2"
+        ));
+        let named = json!({"name": "account", "type": 3, "value": "codex/02:Full-1"});
+        assert!(matches!(
+            parse(json!([named, count])),
+            usage_reset::Command::Use(id) if id == "openai-codex/2:Full-1"
         ));
         for options in [
             Value::Null,
