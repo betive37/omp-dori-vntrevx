@@ -74,7 +74,8 @@ fn sandbox(installed: bool) -> (TestHub, FakeDiscord) {
         let path = hub.root.join("bin").join(manager);
         std::fs::write(
             &path,
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/manager.log\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/manager.log\"\n\
+             if [ \"$1\" = print ]; then exit 113; fi\n",
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -123,15 +124,21 @@ fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
-/// The service definition and the manager's log.
-fn service(hub: &TestHub) -> (String, String) {
-    let unit = if cfg!(target_os = "macos") {
+fn service_file(hub: &TestHub) -> PathBuf {
+    if cfg!(target_os = "macos") {
         hub.root
             .join("home/Library/LaunchAgents/dev.cataly.hub.plist")
     } else {
         hub.root.join("config/systemd/user/cataly.service")
-    };
-    (read(&unit), read(&hub.root.join("bin/manager.log")))
+    }
+}
+
+/// The service definition and the manager's log.
+fn service(hub: &TestHub) -> (String, String) {
+    (
+        read(&service_file(hub)),
+        read(&hub.root.join("bin/manager.log")),
+    )
 }
 
 /// The service runs the runtime, the installed binary's copy at a path every version shares.
@@ -167,6 +174,8 @@ fn item<'a>(report: &'a Value, name: &str) -> &'a Value {
 
 fn invite_permissions(output: &str) -> bool {
     const VOICE: u64 = (1 << 20) | (1 << 21);
+    const PIN_MESSAGES: u64 = 1 << 51;
+    const REQUIRED: u64 = VOICE | PIN_MESSAGES;
     let Some((_, query)) = output.split_once("permissions=") else {
         return false;
     };
@@ -176,8 +185,7 @@ fn invite_permissions(output: &str) -> bool {
         .unwrap()
         .parse()
         .unwrap();
-    bits & VOICE == if cfg!(feature = "voice") { VOICE } else { 0 }
-        && (bits & (1 << 51) != 0) == cfg!(feature = "ops")
+    bits & REQUIRED == REQUIRED
 }
 
 #[test]
@@ -196,7 +204,6 @@ fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
                 None
             }),
         ),
-        #[cfg(feature = "voice")]
         ("Discord voice:", Box::new(|| Some("\n".into()))),
         (
             "Apply these changes? [Y/n]",
@@ -691,6 +698,107 @@ fn gone_configured_channels_are_made_again() {
 }
 
 #[test]
+fn a_service_from_another_home_refuses_before_setup_or_runtime_repair() {
+    let (hub, _fake) = sandbox(true);
+    let config = "[telegram]\nowner = 7\n[cataly]\nmodel = 'fake/chat'\n\
+                  [setup]\nbackup = false\nservice = false\n";
+    hub.write_config(config);
+    std::fs::set_permissions(config_dir(&hub), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink("omp", hub.root.join("bin/bun")).unwrap();
+    let enabled = hub.cli(&["service", "enable"]);
+    assert!(enabled.status.success(), "{enabled:?}");
+    let original = service(&hub);
+    assert_runs_the_runtime(&hub, &original.0);
+    let data = hub.root.join("home/.local/share");
+    std::fs::set_permissions(data.join("cataly"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let marker = data.join("cataly/service");
+    let runtime = data.join("cataly/runtime/cataly");
+    let recorded = read(&marker);
+    std::fs::remove_file(&runtime).unwrap();
+    std::fs::remove_file(config_dir(&hub).join("secrets/service.env")).unwrap();
+
+    // Keep the installation (and thus its marker) but change where the shell puts the unit.
+    let other = hub.root.join("other");
+    let (key, home, config_dir) = if cfg!(target_os = "macos") {
+        ("HOME", hub.root.join("home"), config_dir(&hub))
+    } else {
+        (
+            "XDG_CONFIG_HOME",
+            hub.root.join("config"),
+            other.join("cataly"),
+        )
+    };
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = config_dir.join("config.toml");
+    std::fs::write(&file, config).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let run = |args: &[&str], dir: &Path| {
+        hub.command(args)
+            .env("XDG_DATA_HOME", &data)
+            .env(key, dir)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &["service", "enable"][..],
+        &["service", "refresh"],
+        &["service", "disable"],
+        &["setup", "--yes", "--service", "on"],
+        &["setup", "--yes", "--service", "off"],
+        &["uninstall"],
+    ] {
+        let out = run(args, &other);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && error.contains(&recorded),
+            "{out:?}"
+        );
+        assert!(error.contains(other.to_str().unwrap()), "{error}");
+        assert_eq!(read(&file), config);
+        assert!(!config_dir.join("secrets/service.env").exists());
+        assert!(!runtime.exists());
+        assert_eq!(read(&marker), recorded);
+        assert_eq!(service(&hub), original);
+    }
+
+    // A different spelling of the same home is not a different installation.
+    let alias = hub.root.join("alias");
+    std::os::unix::fs::symlink(home, &alias).unwrap();
+    let refreshed = run(&["service", "refresh"], &alias);
+    assert!(refreshed.status.success(), "{refreshed:?}");
+    assert_eq!(read(&marker), recorded);
+    assert_runs_the_runtime(&hub, &service(&hub).0);
+}
+
+#[test]
+fn a_foreign_definition_blocks_enable_but_not_setup_with_service_off() {
+    let (hub, _fake) = sandbox(true);
+    hub.write_config(
+        "[telegram]\nowner = 7\n[cataly]\nmodel = 'fake/chat'\n[setup]\nbackup = false\n",
+    );
+    let config = read(&hub.config_path());
+    let unit = service_file(&hub);
+    std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    std::fs::write(&unit, "not Cataly's").unwrap();
+    for args in [["service", "enable"], ["setup", "--yes"]] {
+        let out = hub.cli(&args);
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("was not written by Cataly"),
+            "{out:?}"
+        );
+        assert_eq!(read(&hub.config_path()), config);
+        assert!(!config_dir(&hub).join("secrets/service.env").exists());
+        assert!(!hub.root.join("home/.local/share/cataly/runtime").exists());
+    }
+    let off = hub.cli(&["setup", "--yes", "--service", "off"]);
+    assert!(off.status.success(), "{off:?}");
+    assert!(read(&hub.config_path()).contains("service = false"));
+    assert_eq!(service(&hub), ("not Cataly's".into(), String::new()));
+}
+
+#[test]
 fn a_service_turned_off_stays_off() {
     let (hub, fake) = sandbox(true);
     let secrets = config_dir(&hub).join("secrets");
@@ -1084,7 +1192,6 @@ fn run_with(hub: &TestHub, base: &[String], more: &[&str]) -> (bool, Value, Stri
     json_run(hub, &args)
 }
 
-#[cfg(feature = "voice")]
 /// Saves the voice key where setup looks for it, owner-only.
 fn voice_key(hub: &TestHub) -> PathBuf {
     let secrets = config_dir(hub).join("secrets");
@@ -1095,7 +1202,6 @@ fn voice_key(hub: &TestHub) -> PathBuf {
     key
 }
 
-#[cfg(feature = "voice")]
 fn config_warnings(hub: &TestHub) -> Value {
     let check = hub.cli(&["config", "check", "--json"]);
     assert!(check.status.success(), "{check:?}");
@@ -1104,7 +1210,6 @@ fn config_warnings(hub: &TestHub) -> Value {
     report["warnings"].clone()
 }
 
-#[cfg(feature = "voice")]
 #[test]
 fn terminal_voice_keeps_a_ready_key_idle_and_respects_explicit_flags() {
     let (hub, fake) = sandbox(false);
@@ -1141,7 +1246,6 @@ fn terminal_voice_keeps_a_ready_key_idle_and_respects_explicit_flags() {
     assert!(read(&hub.config_path()).contains("[voice]"));
 }
 
-#[cfg(feature = "voice")]
 #[test]
 fn terminal_voice_api_key_and_channel_wait_for_confirmation() {
     const KEY: &str = "private-test-voice-key";
@@ -1194,7 +1298,6 @@ fn terminal_voice_api_key_and_channel_wait_for_confirmation() {
     }
 }
 
-#[cfg(feature = "voice")]
 #[test]
 fn terminal_voice_codex_defaults_to_manual_without_a_key_or_usd_cap() {
     let (hub, fake) = sandbox(false);
@@ -1235,7 +1338,6 @@ fn terminal_voice_codex_defaults_to_manual_without_a_key_or_usd_cap() {
     assert_eq!(config_warnings(&hub), json!([]));
 }
 
-#[cfg(feature = "voice")]
 #[test]
 fn voice_auto_join_requires_codex_and_tracks_the_saved_provider() {
     let (hub, fake) = sandbox(false);
@@ -1304,7 +1406,6 @@ fn voice_auto_join_requires_codex_and_tracks_the_saved_provider() {
     assert_eq!(config_warnings(&hub), json!([]));
 }
 
-#[cfg(feature = "voice")]
 #[test]
 fn first_discord_setup_enables_voice_only_when_the_key_is_ready() {
     let (hub, fake) = sandbox(false);
@@ -1376,7 +1477,6 @@ fn first_discord_setup_enables_voice_only_when_the_key_is_ready() {
     assert_eq!(again["action"], "keep", "{again}");
 }
 
-#[cfg(feature = "voice")]
 #[test]
 fn first_discord_setup_with_tuning_and_no_default_key_finishes_text_setup() {
     let (hub, fake) = sandbox(false);
@@ -1463,7 +1563,6 @@ fn first_discord_setup_with_tuning_and_no_default_key_finishes_text_setup() {
     assert!(stderr.contains("voice is off; add --voice on"), "{stderr}");
 }
 
-#[cfg(feature = "voice")]
 #[test]
 fn first_discord_setup_keeps_an_explicit_voice_opt_out() {
     let (hub, fake) = sandbox(false);
@@ -1480,7 +1579,6 @@ fn first_discord_setup_keeps_an_explicit_voice_opt_out() {
     assert!(!creates(&fake).iter().any(|name| name == "Cataly"));
 }
 
-#[cfg(feature = "voice")]
 #[test]
 fn voice_on_keeps_the_keys_already_set() {
     let (hub, fake) = sandbox(false);
@@ -1529,7 +1627,6 @@ fn voice_on_keeps_the_keys_already_set() {
 /// `--voice on` after the ops panel's channel picker rewrote `[discord]` through the same writer
 /// (another watched channel as home): setup keeps the picked lines, takes the call's text channel
 /// from the home the picker chose and writes the file owner-only.
-#[cfg(feature = "voice")]
 #[test]
 fn voice_on_follows_the_home_the_channel_picker_wrote() {
     let (hub, fake) = sandbox(false);
@@ -1564,7 +1661,6 @@ fn voice_on_follows_the_home_the_channel_picker_wrote() {
 
 /// `--voice-provider gemini` fills in Gemini's starting values; naming `openai` later moves the
 /// models, voice and prices back and drops what only Gemini takes, keeping the caps.
-#[cfg(feature = "voice")]
 #[test]
 fn voice_provider_gemini_and_back() {
     let (hub, fake) = sandbox(false);
@@ -1674,7 +1770,6 @@ fn voice_off_keeps_the_other_keys() {
     assert_eq!(creates(&fake), ["cataly-ops", "cataly-work"]);
 }
 
-#[cfg(feature = "voice")]
 #[test]
 fn voice_on_stops_when_the_bot_cannot_join() {
     let (hub, fake) = sandbox(false);
@@ -1715,7 +1810,6 @@ fn voice_on_stops_when_the_bot_cannot_join() {
 
 /// A first Discord setup turns voice on by itself only when it can: a key file open to others or a
 /// voice channel the bot may not join is shown, and the text setup still applies.
-#[cfg(feature = "voice")]
 #[test]
 fn first_discord_setup_goes_on_without_voice_when_voice_cannot_start() {
     for loose_key in [true, false] {

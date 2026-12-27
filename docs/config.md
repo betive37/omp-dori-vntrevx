@@ -183,8 +183,8 @@ asks only what Discord forces, then fills in defaults without asking:
    Portal, your application, **Bot**, **Privileged Gateway Intents**, **Message Content Intent**.
 3. **Invite link**: setup asks the bot to manage channels and threads, view and send messages,
    read message history, add reactions, embed links, attach files and create public threads.
-   Voice builds also request Connect and Speak. Builds with the live ops panel ask for Pin
-   Messages; the panel works unpinned if the permission is refused. Setup
+   It also requests Connect and Speak for voice and Pin Messages for the live ops panel.
+   The panel works unpinned if that permission is refused. Setup
    reads the bot's servers every 3 s until it joins (10 minutes at a terminal; `--wait 5m` in a
    script, none by default). With several servers it asks which (`--guild <id>`).
 
@@ -258,13 +258,18 @@ does not see your shell's environment, so it:
   repeats and folders with `:`, `"`, `\` or control characters are left out. The line is printed;
 - keeps absolute `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `XDG_DATA_HOME` values from the current
   environment in both the systemd unit and launchd agent, so the hub uses the same config, store
-  and program folder. OMP child processes also follow these XDG homes from the shell.
-  Unset, empty and relative values are ignored; explicit service commands refuse absolute non-UTF-8
-  values before writing the definition. Refresh captures these values again;
+  and program folder. Local OMP sessions use these homes too. Unset, empty and relative values
+  are ignored; explicit service commands refuse absolute non-UTF-8 values before writing the
+  definition. Refresh captures these values again;
 - reads provider keys from `secrets/service.env` next to the config file (owner-only, mode `600`).
   A new file gets each `[sessions] credentials` name found in your current environment as
   `NAME=value`, and the others as commented lines to fill in. An existing file is never changed;
   the names it lacks are printed. Restart the service after editing it.
+
+On Unix, OMP processes the hub starts directly inherit `XDG_RUNTIME_DIR` when absolute and
+`DBUS_SESSION_BUS_ADDRESS` when non-empty, so OMP can use provider sign-ins in your keyring.
+A managed hub gets these from the service manager, not the generated unit or agent. Tern
+sessions keep the terminal's own values. The hub sends neither variable to remote workers.
 
 On Linux, a shell-only custom `XDG_CONFIG_HOME` remains unsupported. The shell and systemd user
 manager must agree on the config home: the unit is written below the shell's config home, but the
@@ -433,7 +438,7 @@ usable by hosted code. See [the safety limits](../DESIGN.md#92-accidental-spend-
 | `cap` | integer | `8` | 1–32 | Live OMP sessions at most, all roles together. |
 | `superkit_auto_update` | boolean | `true` | | After the owner enables Superkit, fetch and install verified stable releases. `false` keeps the existing installation without making release requests. |
 | `memory_backend` | string | `"omp"` | `omp`, `mnemopi`, `off` | Memory for normal hosted sessions; `omp` leaves the choice to the running OMP profile and project settings. |
-| `credentials` | list of strings | `[]` | environment variable names: upper-case letters, digits, `_`, not starting with a digit, not starting with `CATALY_` | Variables passed from the hub's environment to OMP (provider keys). Nothing else is passed. A name the hosted policy pins (`PI_PY`, `PI_JS`) gets the overlay's value instead. |
+| `credentials` | list of strings | `[]` | environment variable names: upper-case letters, digits, `_`, not starting with a digit, not starting with `CATALY_` | Additional variables (provider keys) the hub passes to local headless OMP sessions. A name the hosted policy pins (`PI_PY`, `PI_JS`) gets the overlay's value instead. |
 | `extra_flags` | list of strings | `[]` | `--name` or `--name=value` only | Extra OMP command-line flags. Refused: flags the hub sets itself (`--mode`, `--session-dir`, `--resume`/`-r`, `--continue`/`-c`, `--restore`, `--fork`, `--print`/`-p`, `--goal`, `--plan`, `--approval-mode`, `--auto-approve`, `--yolo`, `--cwd`, `--config`, `--model`, `--thinking`, `--append-system-prompt`, `--system-prompt`, `--tools`, `--no-session`), `--extension`, and anything starting with `approval` or containing `approve`. |
 | `spend_phrases` | list of strings | `[]` | any; matched case-insensitively, blanks dropped | Cancel a headless OMP dialog only if it matches a phrase you list. No built-in spending phrases. Repeated matches do not stop the session. |
 | `runtime` | string | `"headless"` | `headless`, `tern` | Where new sessions on this machine run. Work sessions on remote workers always run headless, independent of this setting. A stored session keeps the runtime selected when it started. |
@@ -478,7 +483,12 @@ doesn't do that. If you are already at quota, use a text command without a model
 `/usage-reset` asks OMP for the saved and usable counts by account. No model turn or
 redemption is needed. On Discord, use the command picker in a watched room for a private
 reply. A text reply is visible to that conversation and contains provider IDs, local account
-numbers and counts, not emails, account names or credentials.
+numbers, counts and reset options, not emails, account names or credentials.
+
+On OMP 19.8.10 or newer, if resets clear different limits, use the full selector
+shown for the kind you want, for example `anthropic/2:full-reset`. Use that selector
+in place of the account below, including for schedules. Cataly checks your choice
+before it reserves or uses a reset. It never substitutes another kind.
 
 Only the configured owner can use this command. To spend **one** saved reset, give the
 listed account and the explicit count `1`. For example, `/usage-reset openai-codex/2 1`
@@ -976,8 +986,8 @@ facts = true
 `[voice]` is the Discord voice assistant. It is off unless `enabled = true`; while off, its other
 keys are not read, but a key that is not in the table below is an error at load time either way.
 When enabled, a missing or invalid setting turns voice off and names the
-field, but the rest of the configuration still applies. A build without the `voice` feature refuses
-`enabled = true` the same way. Voice also needs `[discord] guild` and `[discord] owner`.
+field, but the rest of the configuration still applies. Voice also needs `[discord] guild`
+and `[discord] owner`.
 
 For `openai` and `gemini`, the bot joins `voice_channel` when you join it and leaves when you leave.
 At hub start, after an update, or after you ask Cataly to restart voice, it joins only if the Gateway
@@ -1154,8 +1164,6 @@ No longer used: `[transcribe]` and the `cataly transcribe` command are removed. 
 accepted and ignored, `cataly config check` warns once, and it can be deleted.
 
 ## `[phone]`
-
-Core leaves carrier calls inactive and does not use the saved credentials.
 
 `[phone]` lets Cataly phone you through Twilio or 한국AI통신 and OpenAI's GPT-Live when a blocking question goes
 unanswered. It is off unless `enabled = true`. The guide is [phone.md](phone.md); the usual way to
@@ -1465,6 +1473,14 @@ call defers installation to the next daily check. If an update switches back or 
 attention, that version is not retried automatically. The same applies after a downgrade.
 You can still request an update manually. Remove `auto` before
 rolling back to 0.2.30 or earlier, which rejects it as an unknown setting.
+
+**Updating from 0.3.0 Core.** On the first start after the update, the hub keeps voice,
+phone and the live panel off. It changes saved `enabled = true` settings for voice and
+phone to `false` and sets `[ops] destination = ""` if the panel would start, including
+when a `cataly-ops` Discord destination already exists. Other settings and credentials
+stay in place. You can turn these features on afterward. This applies to manual and
+automatic updates alike. Updating from Full leaves your settings as they were.
+
 After the hub first runs a different version than its previous run, it says once that it was
 updated (or rolled back) and which sessions it resumed; an ordinary restart says nothing. Both go
 out like any job post (no mentions) and are not sent to Cataly as work. Without `destinations`
@@ -1553,8 +1569,6 @@ check = true
 ---
 
 ## `[ops]`
-
-In Core there is no live panel. A job routed to this destination posts an ordinary notice.
 
 The ops room, `#cataly-ops` after setup: one status panel and the few alerts worth a ping, kept
 apart from your talks with Cataly. Events a job routes to this destination are not posted as

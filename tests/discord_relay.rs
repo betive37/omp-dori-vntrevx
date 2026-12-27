@@ -22,7 +22,6 @@ mod fresh_restart;
 mod lane_questions;
 #[path = "discord_relay/migration.rs"]
 mod migration;
-#[cfg(feature = "phone")]
 #[path = "discord_relay/phone.rs"]
 mod phone;
 #[path = "discord_relay/proof.rs"]
@@ -5539,7 +5538,6 @@ fn an_unconfirmed_press_does_not_reopen_a_locally_answered_question() {
 }
 
 #[test]
-#[cfg(feature = "ops")]
 fn a_delayed_model_acknowledgement_applies_once_in_its_private_reply() {
     use std::os::unix::fs::PermissionsExt as _;
     use support::panel_models::{ModelPanel, original_path, submission_result, target_binding};
@@ -7920,6 +7918,38 @@ fn discord_usage_reset_native_is_private_and_requires_both_owner_options() {
     assert_eq!(
         std::fs::read_to_string(log).unwrap(),
         "usage reset --json\nusage reset openai-codex/2\nusage reset --json\n"
+    );
+}
+
+#[test]
+fn reset_control_replies_mask_credential_shaped_ids_and_limits() {
+    let fake = FakeDiscord::start();
+    let mut hub = usage_reset_hub(&fake);
+    let token = format!("xoxb-{}", "a".repeat(24));
+    let inventory = json!({"accounts":[{"provider":"openai-codex","credentialId":2,
+    "availableCount":2, "redeemableCount":1, "credits":[
+        {"id":token, "clears":["5h"], "usable":false},
+        {"id":"week", "clears":[token], "usable":true}
+    ]}]});
+    hub.fixture("omp", "version", Some("19.8.14"));
+    hub.fixture("omp", "reset-accounts.json", Some(&inventory.to_string()));
+    let base = id_now(0);
+    for (id, text) in [
+        (base, "/usage-reset".to_string()),
+        (base + 1, format!("/usage-reset codex/2:{token} 1")),
+    ] {
+        fake.say(FakeDiscord::message(CH, id, OWNER, &text));
+        let reply = bot_reply(&fake, id);
+        assert!(
+            reply.contains("[masked]") && !reply.contains(&token),
+            "{reply}"
+        );
+    }
+    assert!(hub.stop().success());
+    let calls = std::fs::read_to_string(hub.root.join("bin/omp-data/resets")).unwrap();
+    assert!(
+        calls.lines().all(|line| line == "usage reset --json"),
+        "{calls}"
     );
 }
 
